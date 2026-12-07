@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { createAgentBindingSnapshot, createAgentRun } from "../src/agent-runtime-store.js";
+import { createAgentBindingSnapshot, createAgentRun, saveAgentRun } from "../src/agent-runtime-store.js";
 import { addAgentDagTask, createAgentDag, saveAgentDag, saveAgentResult, saveAgentTask } from "../src/agent-orchestration-store.js";
 import { readAgentDependencyResultPage } from "../src/agent-dependency-result-reader.js";
 import { readAgentDependencyResult, dependencyReferenceText } from "../src/agent-dependency-processing.js";
@@ -15,10 +15,11 @@ import { completeConversationAction, createConversationAction } from "../src/con
 import { canonicalDependencyJson, dependencyResultContentDigest, dependencyResultDigest, dependencyResultFieldDigest } from "../src/dependency-result-content.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createSession, saveSession } from "../src/session-store.js";
+import { registerWebSources } from "../src/web-source-store.js";
 import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import type { AgentArtifactReference, SessionRecord } from "../src/types.js";
 import { resetTestRoot } from "./helpers.js";
-import { dependencyResultBundle, dependencyResultManifestBundle } from "../src/agent-dag-runner.js";
+import { dependencyResultBundle, dependencyResultManifestBundle, limitDependencyResultBundle, MAX_DEPENDENCY_RESULT_BUNDLE_BYTES } from "../src/agent-dag-runner.js";
 import { conversationContextCost } from "../src/conversation-context-cost.js";
 import { checkpointResumeToolHistory } from "../src/app.js";
 
@@ -57,6 +58,51 @@ function persist(session: SessionRecord, toolName: string, args: Record<string, 
   return completeConversationAction({ action: createConversationAction({ workspaceId: session.workspace_id || "default",
     sessionId: session.session_id, toolCallId: "page", toolName, arguments: args, riskLevel: "T0" }), result: content, errorCode });
 }
+
+test("a pinned upstream workspace receipt is readable with the advertised field digest and current review scope", () => {
+  const { session, dag, source, consumer } = fixture();
+  dag.orchestrator_binding.workspace_policy.read = true;
+  consumer.task.permission_ceiling.workspace_read = true;
+  consumer.task.binding_snapshot.workspace_policy.read = true;
+  saveAgentTask(consumer.task, { recovery: true });
+  source.task.permission_ceiling.workspace_read = true;
+  saveAgentTask(source.task, { recovery: true });
+  const run = createAgentRun({ workspaceId: dag.workspace_id, kind: "workflow_node", bindingSnapshot: source.task.binding_snapshot,
+    workflowRunId: dag.dag_id, nodeRunId: source.node.node_id });
+  const upstream = createSession({});
+  upstream.metadata = { ...upstream.metadata, agent_dag_id: dag.dag_id, agent_task_id: source.task.task_id, parent_agent_run_id: run.agent_run_id };
+  saveSession(upstream);
+  run.session_id = upstream.session_id;
+  saveAgentRun(run);
+  const patch = "@@ -1 +1 @@\n-old\n+new\n";
+  const diff = persist(upstream, "workspace_diff", {}, { ok: true, transaction: { transaction_id: "fixture" }, files: [{ path: "src/main.ts", unified_diff: patch }] });
+  const command = persist(upstream, "workspace_run_command", {}, { ok: true, network: "disabled", exit_code: 0, stdout: "2 tests passed\n", stderr: "token=secret-value" });
+  const publicCommand = persist(upstream, "workspace_run_command", {}, { ok: true, network: "public", exit_code: 0, stdout: "public command" });
+  persist(upstream, "workspace_diff", {}, { ok: true, transaction: { transaction_id: "unpinned" }, files: [{ unified_diff: "unrelated" }] });
+  const unrelated = persist(session, "workspace_diff", {}, { ok: true, transaction: { transaction_id: "foreign" }, files: [{ unified_diff: "foreign diff" }] });
+  const result = saveAgentResult({ task_id: source.task.task_id, agent_run_id: run.agent_run_id, producer_node_id: source.node.node_id,
+    producer_task_id: source.task.task_id, status: "completed", summary: "Changed and tested", output: { session_id: upstream.session_id },
+    artifact_refs: [], evidence_refs: [diff.action_id, command.action_id, publicCommand.action_id, unrelated.action_id],
+    verification: { status: "verified", reviewer_agent_run_id: null, evidence: {} }, error_code: null });
+  consumer.node.metadata.dependency_result_bindings = { [source.node.node_id]: { result_id: result.result_id, result_digest: dependencyResultDigest(result) } };
+  saveAgentDag(dag, { recovery: true });
+  const resultEntry = dependencyResultManifestBundle(dag, consumer.node).dependencies[0]!.result!;
+  assert.ok("workspace_receipts_manifest" in resultEntry && resultEntry.workspace_receipts_manifest);
+  const manifest = resultEntry.workspace_receipts_manifest;
+  assert.equal(manifest.receipt_count, 2);
+  const args = { result_id: result.result_id, field: "workspace_receipts", digest: manifest.content_digest, mode: "complete" };
+  const receipts = JSON.parse(String(readAgentDependencyResult(session, args).content));
+  assert.deepEqual(receipts.map((receipt: { action_id: string }) => receipt.action_id).sort(), [diff.action_id, command.action_id].sort());
+  assert.equal(receipts.find((receipt: { action_id: string }) => receipt.action_id === diff.action_id).result.files[0].unified_diff, patch);
+  assert.equal(receipts.find((receipt: { action_id: string }) => receipt.action_id === command.action_id).result.stdout, "2 tests passed\n");
+  assert.doesNotMatch(JSON.stringify(receipts), /secret-value|public command|foreign diff|unrelated/u);
+  assert.throws(() => readAgentDependencyResult(session, { ...args, digest: "sha256:wrong" }), { code: "agent_dependency_result_digest_mismatch" });
+  assert.throws(() => readAgentDependencyResult({ ...session, metadata: { ...session.metadata, parent_agent_run_id: "stale" } }, args),
+    { code: "agent_dependency_result_not_authorized" });
+  consumer.task.permission_ceiling.read_globs = ["docs/**"];
+  saveAgentTask(consumer.task, { recovery: true });
+  assert.throws(() => readAgentDependencyResult(session, args), { code: "agent_dependency_result_not_authorized" });
+});
 
 test("complete and selector-free inspect return exact full-field references including tails", async () => {
   for (const text of ["# Report\nChinese evidence 😀\n## Appendix\nEND-SOURCE\n", ""]) {
@@ -534,6 +580,83 @@ test("prompt dependency manifest removes duplicate bodies without removing reada
   } } });
   assert.equal(read.is_error, false, JSON.stringify(read));
   assert.equal(read.content.content, source);
+});
+
+test("eight citation-heavy dependencies fit the inline manifest and every paged directory is readable", async () => {
+  const { session, dag, consumer, source } = fixture();
+  const binding = consumer.task.binding_snapshot;
+  const originalSources = new Map<string, Array<{ label: string; source_id: string; kind: string; url: string; title: string; retrieved_at: string; usability: string }>>();
+  consumer.node.depends_on = [];
+  consumer.node.metadata.dependency_result_bindings = {};
+  for (let index = 0; index < 8; index += 1) {
+    const producer = index === 0 ? source : addAgentDagTask({ dag, name: `City ${index}`, objective: "Find official sources", binding, idempotencyKey: `city-${index}` });
+    const action = persist(session, "web_search", { query: `City ${index}` }, {
+      search_status: "results",
+      results: Array.from({ length: 12 }, (_, row) => ({
+        url: `https://stats.fixture.invalid/${index}/${row}/${"official-release-".repeat(18)}`, title: "正式发布".repeat(70),
+      })),
+    });
+    const { sources } = registerWebSources({ session, action });
+    assert.equal(sources.length, 12);
+    const summary = `City ${index}: ${"官方统计。".repeat(900)}`;
+    const result = saveAgentResult({ task_id: producer.task.task_id, agent_run_id: `city-run-${index}`, producer_node_id: producer.node.node_id,
+      producer_task_id: producer.task.task_id, status: "completed", summary, output: { text: summary },
+      artifact_refs: [], evidence_refs: sources.map(row => `web-source:${row.source_id}`),
+      verification: { status: "verified", reviewer_agent_run_id: null, evidence: {} }, error_code: null });
+    originalSources.set(result.result_id, sources.map(({ label, source_id, kind, url, title, retrieved_at, usability }) => ({
+      label, source_id, kind, url, title, retrieved_at, usability,
+    })));
+    consumer.node.depends_on.push(producer.node.node_id);
+    (consumer.node.metadata.dependency_result_bindings as Record<string, unknown>)[producer.node.node_id] = {
+      result_id: result.result_id, result_digest: dependencyResultDigest(result),
+    };
+  }
+  saveAgentDag(dag, { recovery: true });
+
+  const manifest = dependencyResultManifestBundle(dag, consumer.node);
+  assert.equal(manifest.dependencies.length, 8);
+  assert.ok(Buffer.byteLength(JSON.stringify(manifest)) <= MAX_DEPENDENCY_RESULT_BUNDLE_BYTES);
+  let paged = 0;
+  for (const { result, result_binding } of manifest.dependencies) {
+    assert.ok(result && "sources" in result && result.result_id && result_binding);
+    const expected = originalSources.get(result.result_id)!;
+    if (!result.sources_manifest) {
+      assert.deepEqual(result.sources, expected);
+      continue;
+    }
+    paged += 1;
+    const { content_digest: digest, source_count } = result.sources_manifest;
+    assert.equal(source_count, expected.length);
+    assert.equal(digest, dependencyResultFieldDigest(expected));
+    assert.deepEqual(result.sources, []);
+    let page = 1;
+    let directory = "";
+    do {
+      const read = await executeConversationTool({ session, call: { id: `citation-directory-${paged}-${page}`, name: "agent_dependency_result_read", arguments: {
+        mode: "page", result_id: result_binding.result_id, field: "sources", digest, page,
+      } } });
+      assert.equal(read.is_error, false, JSON.stringify(read));
+      directory += String(read.content.content);
+      page = Number(read.content.next_page || 0);
+    } while (page);
+    assert.deepEqual(JSON.parse(directory), expected);
+    assert.throws(() => readAgentDependencyResultPage({ session, resultId: result_binding.result_id, field: "sources", digest: result.content_digest, page: 1 }),
+      { code: "agent_dependency_result_digest_mismatch" });
+  }
+  assert.ok(paged > 0);
+});
+
+test("wide manifests keep all minimum references above the inline target", () => {
+  const { dag, consumer } = fixture();
+  const manifest = dependencyResultManifestBundle(dag, consumer.node);
+  const template = manifest.dependencies[0]!;
+  manifest.dependencies = Array.from({ length: 40 }, (_, index) => ({
+    ...structuredClone(template), node_id: `node-${index}`, node_name: `Source ${index}`,
+  }));
+  const projected = limitDependencyResultBundle(manifest);
+  assert.ok(Buffer.byteLength(JSON.stringify(projected)) > MAX_DEPENDENCY_RESULT_BUNDLE_BYTES);
+  assert.equal(new Set(projected.dependencies.map(dependency => dependency.node_id)).size, 40);
+  assert.equal(projected.dependencies[39]!.result_binding?.result_id, template.result_binding?.result_id);
 });
 
 test("capability discovery batches exact IDs within current authority without a broad catalog response", async () => {

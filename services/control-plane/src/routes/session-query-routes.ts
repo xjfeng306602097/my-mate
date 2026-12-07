@@ -18,7 +18,7 @@ export interface SessionQueryRouteDependencies<
 > {
   getSingleParam(value: unknown): string | null;
   buildSessionListFilters(query: Request["query"]): TFilters;
-  listSessionSummaries(filters: TFilters): unknown[];
+  listSessionSummaries(filters: TFilters, options?: { limit?: number }): unknown[];
   listCompactSessionSummaries(filters: TFilters): unknown[];
   listTaskTreeSessionSummaries(filters: TFilters): unknown[];
   getStorageRevision(): number;
@@ -80,14 +80,14 @@ export function registerSessionQueryRoutes<
   app.get("/api/sessions", (req: Request, res: Response) => {
     const filters = dependencies.buildSessionListFilters(req.query);
     const projection = dependencies.getSingleParam(req.query.projection);
+    const limit = Number(dependencies.getSingleParam(req.query.limit));
     const items = projection === "task_tree"
       ? dependencies.listTaskTreeSessionSummaries(filters)
       : projection === "compact"
         ? dependencies.listCompactSessionSummaries(filters)
-        : dependencies.listSessionSummaries(filters);
+        : dependencies.listSessionSummaries(filters, { limit: Number.isInteger(limit) && limit > 0 ? limit : undefined });
     // `limit` was accepted and ignored, so a one-item probe paid for the
     // whole inventory. Items are already ordered newest first.
-    const limit = Number(dependencies.getSingleParam(req.query.limit));
     return res.json({ items: Number.isInteger(limit) && limit > 0 ? items.slice(0, limit) : items, filters });
   });
 

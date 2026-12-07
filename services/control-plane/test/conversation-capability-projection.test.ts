@@ -3,6 +3,7 @@ import test from "node:test";
 
 import { DISCOVERY_DIRECT_TOOL_NAMES, ORCHESTRATION_CORE_TOOL_NAMES, hasAffirmativeConversationWriteRequest, projectConversationCapabilities, STABLE_DIRECT_TOOL_NAMES } from "../src/conversation-capability-projection.js";
 import { prefersOfflineWebEvidence, requestsSimulatedEvidence, requiresTaskWebEvidence, taskWebCapabilityGap } from "../src/agent-task-web-contract.js";
+import { isUpstreamResultConsumer } from "../src/agent-task-execution-policy.js";
 import type { AgentBindingSnapshot } from "../src/types.js";
 
 const direct = {
@@ -42,6 +43,19 @@ test("questions about this conversation's search mechanism do not demand new Web
     "Are you using native web search? Look up today's Guangzhou weather.",
     "你使用原生搜索吗？今天广州天气如何？",
   ]) assert.equal(projectConversationCapabilities({ message, ...direct }).profile, "web_lookup", message);
+});
+
+test("an explicit source read survives a constraint against using memory", () => {
+  for (const message of [
+    "调用 web_fetch 读取 https://publisher.example/report。不要从记忆补齐数据。",
+    "打开 https://publisher.example/spec 核验指标，不依据已有记忆推断。",
+    "Use web_fetch to verify the published report. Do not fill gaps from memory.",
+  ]) {
+    const projection = projectConversationCapabilities({ ...direct, message });
+    assert.equal(projection.profile, "web_lookup", message);
+    assert.ok(projection.allowed_tool_names?.includes("web_fetch"));
+    assert.equal(projection.allowed_tool_names?.includes("memory_search"), false);
+  }
 });
 
 test("host file inspection and cleanup retain discovery without granting workspace writes or shell access", () => {
@@ -233,6 +247,26 @@ test("local search scope does not hide a separate public Web lookup", () => {
     "搜索广州人口并核查权威来源。",
     "Search for Guangzhou population and verify official sources.",
   ]) assert.equal(requiresTaskWebEvidence({ objective, evidenceMode: "mixed" }), true, objective);
+});
+
+test("a named Worker review consumes upstream research without requiring its own browser", () => {
+  const node = { kind: "agent_task", role: "worker", name: "独立复核·另一执行引擎", join_policy: "all", depends_on: ["research"] };
+  const contract = { objective: "复核上游调研报告，检查官方来源、统计期、公开数据及其统计口径。", isJoinAggregator: isUpstreamResultConsumer(node) };
+  const toolPolicy = { name: node.name, binding: { agent_id: "reviewer" } as AgentBindingSnapshot,
+    requestedTools: ["web_fetch"], effectiveTools: ["agent_dependency_result_read"], availableTools: ["web_fetch", "agent_dependency_result_read"] };
+  assert.equal(contract.isJoinAggregator, true);
+  assert.equal(requiresTaskWebEvidence(contract), false);
+  assert.equal(requiresTaskWebEvidence({ ...contract, requestedTools: toolPolicy.requestedTools }), false);
+  assert.equal(taskWebCapabilityGap({ ...contract, ...toolPolicy }), null);
+  assert.equal(requiresTaskWebEvidence({ ...contract, requiresLiveVerification: true }), true);
+  assert.match(taskWebCapabilityGap({ ...contract, ...toolPolicy, evidenceMode: "live_verified" }) || "", /no effective Web tool/u);
+  const independentRead = { ...contract, ...toolPolicy, objective: `${contract.objective} 请联网核验来源。` };
+  assert.equal(requiresTaskWebEvidence(independentRead), true);
+  assert.match(taskWebCapabilityGap(independentRead) || "", /no effective Web tool/u);
+  assert.equal(taskWebCapabilityGap({ ...independentRead, effectiveTools: ["web_fetch"] }), null);
+  assert.equal(isUpstreamResultConsumer({ ...node, depends_on: [] }), false);
+  const namedVerification = { ...node, name: "核对口径", metadata: { execution_purpose: "work", requires_upstream_evidence: true } };
+  assert.equal(requiresTaskWebEvidence({ ...contract, isJoinAggregator: isUpstreamResultConsumer(namedVerification) }), false);
 });
 
 test("documented assumptions and negated simulation cannot bypass actual Web evidence", () => {
@@ -491,6 +525,18 @@ test("explicit public URLs and Web tool names retain Web tools despite incidenta
     assert.ok(projection.allowed_tool_names!.includes("web_fetch"));
     const scoped = projectConversationCapabilities({ message, ...direct, callerAllowedToolNames: ["workspace_read_text"] });
     assert.ok(!scoped.allowed_tool_names!.includes("web_fetch"));
+  }
+});
+
+test("natural Skill requests expose relevant authorized tools in the first turn", () => {
+  for (const [message, profile, tools] of [
+    ["帮我过一遍这次提交，找潜在回归和漏测", "workspace_read", ["workspace_list", "workspace_read_text"]] as const,
+    ["去网上找找最近的官方资料，交叉验证以后给出结论", "web_lookup", ["web_search", "web_fetch"]] as const,
+    ["整理成可打印的报告文件", "artifact_generation", ["workspace_list", "workspace_read_text", "pdf_create"]] as const,
+  ]) {
+    const projection = projectConversationCapabilities({ message, mode: "direct", requiresDag: false, callerAllowedToolNames: tools.slice(1) });
+    assert.equal(projection.profile, profile);
+    assert.deepEqual(projection.allowed_tool_names, tools.slice(1));
   }
 });
 

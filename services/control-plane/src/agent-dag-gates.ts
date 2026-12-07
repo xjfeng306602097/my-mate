@@ -2,7 +2,7 @@
 import type { AgentDagRunnerHost } from "./agent-dag-host.js";
 import { humanInputContinuation } from "./human-input.js";
 import { RUNTIME_BUDGET_EXTEND_DEFAULT_SECONDS } from "./agent-runtime-budget.js";
-import { createAgentDagGate, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentResult, saveAgentTask, verifyAgentTaskResult } from "./agent-orchestration-store.js";
+import { createAgentDagGate, getAgentTask, invalidateDependencyResultBindingsForRevision, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentResult, saveAgentTask, verifyAgentTaskResult } from "./agent-orchestration-store.js";
 import { listAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
 import { appendAgentRunEvent } from "./agent-run-event-store.js";
 import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
@@ -16,7 +16,9 @@ import { inferExplicitWorkspaceFileDeliverables } from "./agent-task-file-contra
 import { pendingAgentTaskInstructions } from "./agent-task-instruction-store.js";
 import { runtimeNodeDefinitionIdentity } from "./dag-definition-runtime-adapter.js";
 import { abandonAgentDagBudgetReservation } from "./agent-dag-budget-store.js";
-import { agentWebTools, webEvidenceStepWithoutWebTools, WorkspaceRecoveryEvidence, latestWorkspaceRuntimeFailureForTask } from "./agent-dag-completion.js";
+import { agentWebTools, assessUpstreamResearchCoverage, expectedTaskArtifacts, webEvidenceStepWithoutWebTools, WorkspaceRecoveryEvidence, latestWorkspaceRuntimeFailureForTask, upstreamEvidenceGaps } from "./agent-dag-completion.js";
+import { artifactWorkerRemediationPrompt } from "./agent-dag-artifact-preflight.js";
+import { isArtifactWorkerUnavailableErrorCode, preparedArtifactAction } from "./conversation-artifact-recovery.js";
 import { materializeAcceptedPartialResult, materializeHumanGateResult, reviewedTaskIds } from "./agent-dag-dependencies.js";
 import { assignAtPath, stateSchemaAllowsTopLevelAlias, projectNodeStateOutput } from "./agent-dag-routing.js";
 import { WRITE_TOOLS, WORKSPACE_AUTHORIZATION_GATE_CATEGORY, WORKSPACE_RUNTIME_GATE_CATEGORY, PROVIDER_CONFIGURATION_GATE_CATEGORY, RUNTIME_BUDGET_GATE_CATEGORY, RUNTIME_BUDGET_ABORT_CODE, DISPATCH_RECEIPT_GATE_CATEGORY, REVIEW_REJECTION_GATE_CATEGORY, activeLeaseFence, updateSubAgentSessionLifecycle } from "./agent-dag-runtime-shared.js";
@@ -141,6 +143,19 @@ export function ensureWorkspaceRuntimeGate(host: AgentDagRunnerHost,
   recovery: WorkspaceRecoveryEvidence,
   trigger: string,
 ): void {
+  const isArtifactWorker = isArtifactWorkerUnavailableErrorCode(recovery.failed_action.error_code);
+  const assignedRun = isArtifactWorker && task.assigned_agent_run_id
+    ? listAgentRuns(dag.workspace_id).find((run) => run.agent_run_id === task.assigned_agent_run_id) || null
+    : null;
+  const preparedSaved = Boolean(isArtifactWorker && assignedRun?.session_id && preparedArtifactAction(assignedRun.session_id));
+  const prompt = isArtifactWorker
+    ? artifactWorkerRemediationPrompt({
+        nodeName: node.name,
+        errorCode: recovery.failed_action.error_code,
+        deliverables: expectedTaskArtifacts(task),
+        preparedSaved,
+      })
+    : `Node "${node.name}" is blocked because the isolated Workspace command runtime is unavailable (${recovery.failed_action.error_code}). Start Docker Desktop and wait until its engine is ready, then approve this Gate to retry from persisted Workspace state. Successfully completed writes will not be requested again.`;
   const gate = createAgentDagGate({
     dag,
     node,
@@ -148,7 +163,7 @@ export function ensureWorkspaceRuntimeGate(host: AgentDagRunnerHost,
     config: {
       gate_type: "approval",
       category: WORKSPACE_RUNTIME_GATE_CATEGORY,
-      prompt: `Node "${node.name}" is blocked because the isolated Workspace command runtime is unavailable (${recovery.failed_action.error_code}). Start Docker Desktop and wait until its engine is ready, then approve this Gate to retry from persisted Workspace state. Successfully completed writes will not be requested again.`,
+      prompt,
       input_schema: { type: "object", properties: {} },
       auto_resume: true,
     },
@@ -165,7 +180,9 @@ export function ensureWorkspaceRuntimeGate(host: AgentDagRunnerHost,
     ...task.context,
     workspace_recovery: {
       reason: "workspace_runtime_unavailable",
-      instruction: "Resume from persisted Workspace state. Do not repeat successful actions; continue with the failed command after the runtime is available.",
+      instruction: isArtifactWorker
+        ? "Resume from persisted Artifact Worker state after Docker Desktop and the Artifact Worker image are ready. Do not repeat completed research or synthesis."
+        : "Resume from persisted Workspace state. Do not repeat successful actions; continue with the failed command after the runtime is available.",
       ...recovery,
     },
   };
@@ -448,6 +465,7 @@ export function applyResolvedWorkspaceRuntimeGates(host: AgentDagRunnerHost,
     const task = getAgentTask(dag.workspace_id, node.task_id);
     const {
       workspace_runtime_gate_id: _runtimeGateId,
+      workspace_runtime_block: _runtimeBlock,
       blocked_reason: _blockedReason,
       error_code: _errorCode,
       error_message: _errorMessage,
@@ -519,6 +537,7 @@ export function applyResolvedProviderConfigurationGates(host: AgentDagRunnerHost
 export function ensureReviewRejectionGates(host: AgentDagRunnerHost, dag: AgentDagRecord): void {
   if (dag.status === "cancelled" || dag.status === "paused") return;
   const gates = listAgentDagGates(dag.workspace_id, dag.dag_id);
+  let changed = false;
   for (const node of dag.nodes) {
     if (node.role !== "reviewer" || node.status !== "blocked" || node.metadata.review_verdict !== "rejected") continue;
     if (node.metadata.block_routed === true || node.metadata.human_rework_requested === true) continue;
@@ -537,7 +556,9 @@ export function ensureReviewRejectionGates(host: AgentDagRunnerHost, dag: AgentD
     } });
     node.metadata = { ...node.metadata, review_rejection_gate_id: gate.gate_id };
     appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, category: REVIEW_REJECTION_GATE_CATEGORY, reason: "review_rejected" }, idempotencySuffix: gate.gate_id });
+    changed = true;
   }
+  if (changed) host.saveDag(dag, { recovery: true });
 }
 
 export function applyResolvedReviewRejectionGates(host: AgentDagRunnerHost, dag: AgentDagRecord, gates: ReturnType<typeof listAgentDagGates>): void {
@@ -578,17 +599,65 @@ export function applyResolvedReviewRejectionGates(host: AgentDagRunnerHost, dag:
   if (changed) host.saveDag(dag, { recovery: true });
 }
 
+export function hasActionableWaitingHumanWakeup(
+  dag: AgentDagRecord,
+  previousDag?: Pick<AgentDagRecord, "revision" | "state_revision">,
+  options?: { autoResumeOnly?: boolean },
+): boolean {
+  const autoResumeOnly = options?.autoResumeOnly === true;
+  if (previousDag && (dag.revision !== previousDag.revision || dag.state_revision !== previousDag.state_revision)) {
+    return true;
+  }
+  const gates = listAgentDagGates(dag.workspace_id, dag.dag_id);
+  const gateById = new Map(gates.map((gate) => [gate.gate_id, gate]));
+  const workspaceAuthorized = workspaceWriteAuthorizedForDag(dag);
+  for (const node of dag.nodes) {
+    if ((node.status === "blocked" || node.status === "queued") && typeof node.metadata.workspace_authorization_gate_id === "string") {
+      const gate = gateById.get(node.metadata.workspace_authorization_gate_id);
+      if (gate && (gate.status !== "pending" || workspaceAuthorized)) return true;
+    }
+    if (node.status !== "blocked") continue;
+    if (typeof node.metadata.human_input_session_id === "string") {
+      const session = getSession(node.metadata.human_input_session_id);
+      if (session && humanInputContinuation(session)) return true;
+    }
+    if (typeof node.metadata.dispatch_receipt_gate_id === "string") {
+      const gate = gateById.get(node.metadata.dispatch_receipt_gate_id);
+      if (gate && gate.status === "submitted" && gate.response?.decision === "abandon") return true;
+    }
+    const referencedGateIds = [
+      node.metadata.workspace_runtime_gate_id,
+      node.metadata.provider_configuration_gate_id,
+      node.metadata.runtime_budget_gate_id,
+      node.metadata.review_rejection_gate_id,
+      node.metadata.rework_gate_id,
+      node.metadata.loop_limit_gate_id,
+      node.metadata.completion_limit_gate_id,
+      node.kind === "human_gate" ? node.metadata.gate_id : null,
+    ];
+    for (const candidateId of referencedGateIds) {
+      if (typeof candidateId !== "string" || !candidateId) continue;
+      const gate = gateById.get(candidateId);
+      if (gate && gate.status !== "pending" && (!autoResumeOnly || gate.auto_resume !== false)) return true;
+    }
+  }
+  return false;
+}
+
 export async function applyResolvedHumanGates(host: AgentDagRunnerHost, dag: AgentDagRecord): Promise<void> {
   for (const node of dag.nodes.filter(candidate => candidate.status === "blocked" && typeof candidate.metadata.human_input_session_id === "string")) {
     const session = getSession(String(node.metadata.human_input_session_id));
     if (!session || !humanInputContinuation(session)) continue;
     const task = getAgentTask(dag.workspace_id, node.task_id);
-    node.status = "queued";
-    node.metadata = { ...node.metadata, human_input_session_id: null, next_execution_origin: "replay" };
-    if (task) { restoreFilteredTaskArtifactTools(dag, task, node); task.status = "queued"; saveAgentTask(task, { recovery: true }); }
-    const checkpoint = getLatestTaskCheckpoint(session.session_id, dag.workspace_id);
-    if (checkpoint?.status === "waiting_human" && checkpoint.reason === "waiting_input") transitionTaskCheckpoint(checkpoint, {
-      status: "resumable", reason: "waiting_input", autoResumeEligible: true, detail: "The worker received its human answer.",
+    runJsonStorageTransaction(() => {
+      node.status = "queued";
+      node.metadata = { ...node.metadata, human_input_session_id: null, next_execution_origin: "replay" };
+      if (task) { restoreFilteredTaskArtifactTools(dag, task, node); task.status = "queued"; saveAgentTask(task, { recovery: true }); }
+      const checkpoint = getLatestTaskCheckpoint(session.session_id, dag.workspace_id);
+      if (checkpoint?.status === "waiting_human" && checkpoint.reason === "waiting_input") transitionTaskCheckpoint(checkpoint, {
+        status: "resumable", reason: "waiting_input", autoResumeEligible: true, detail: "The worker received its human answer.",
+      });
+      host.saveDag(dag, { recovery: true });
     });
   }
   const gates = listAgentDagGates(dag.workspace_id, dag.dag_id);
@@ -655,27 +724,30 @@ export async function applyResolvedHumanGates(host: AgentDagRunnerHost, dag: Age
       host.recoverFailedParentSession(dag, "agent_dag_gate_continue_requested");
     }
     if (gate.gate_id === node.metadata.rework_gate_id) {
-      if (gate.status === "rejected" || gate.response?.decision === "stop") {
-        node.status = "failed";
-        node.metadata = { ...node.metadata, error_code: "business_rework_stopped" };
-        if (task) { task.status = "failed"; saveAgentTask(task, { recovery: true }); }
-      } else if (node.rework && node.metadata.rework_gate_reason === "invalid_targets") {
-        node.status = "queued";
-        node.metadata = { ...node.metadata, next_execution_origin: "revision", rework_processed_trigger: node.metadata.completed_result_id || node.metadata.gate_id,
-          completed_result_id: null, completion_attempts: 0, rework_gate_id: null };
-        if (task) {
-          task.status = "queued";
-          task.assigned_agent_run_id = null;
-          task.context = { ...task.context, review_feedback: { ...task.context.review_feedback as Record<string, unknown>,
-            correction: "The previous revision targets were missing or unauthorized. Select only declared allowed_target_node_ids or approve the current result." } };
-          saveAgentTask(task, { recovery: true });
+      runJsonStorageTransaction(() => {
+        if (gate.status === "rejected" || gate.response?.decision === "stop") {
+          node.status = "failed";
+          node.metadata = { ...node.metadata, error_code: "business_rework_stopped" };
+          if (task) { task.status = "failed"; saveAgentTask(task, { recovery: true }); }
+        } else if (node.rework && node.metadata.rework_gate_reason === "invalid_targets") {
+          node.status = "queued";
+          node.metadata = { ...node.metadata, next_execution_origin: "revision", rework_processed_trigger: node.metadata.completed_result_id || node.metadata.gate_id,
+            completed_result_id: null, completion_attempts: 0, rework_gate_id: null };
+          if (task) {
+            task.status = "queued";
+            task.assigned_agent_run_id = null;
+            task.context = { ...task.context, review_feedback: { ...task.context.review_feedback as Record<string, unknown>,
+              correction: "The previous revision targets were missing or unauthorized. Select only declared allowed_target_node_ids or approve the current result." } };
+            saveAgentTask(task, { recovery: true });
+          }
+        } else if (node.rework) {
+          node.metadata.rework_round_extensions = Number(node.metadata.rework_round_extensions || 0) + 1;
+          node.status = "completed";
+          delete node.metadata.rework_gate_id;
+          if (task) { task.status = "completed"; saveAgentTask(task, { recovery: true }); }
         }
-      } else if (node.rework) {
-        node.metadata.rework_round_extensions = Number(node.metadata.rework_round_extensions || 0) + 1;
-        node.status = "completed";
-        delete node.metadata.rework_gate_id;
-        if (task) { task.status = "completed"; saveAgentTask(task, { recovery: true }); }
-      }
+        host.saveDag(dag, { recovery: true });
+      });
       continue;
     }
     const loopConfig = controlledLoopConfig(node);
@@ -686,7 +758,120 @@ export async function applyResolvedHumanGates(host: AgentDagRunnerHost, dag: Age
       const response = gate.response || {};
       const decision = gate.status === "rejected" ? "stop" : typeof response.decision === "string" ? response.decision : "continue";
       const completedAttempts = Math.max(1, Number(node.metadata.completion_attempts || 1));
+      if (task && node.metadata.completion_limit_reason === "upstream_research_coverage_gap") {
+        if (decision === "proceed_with_gaps") {
+          runJsonStorageTransaction(() => {
+            node.status = "queued";
+            node.metadata = {
+              ...node.metadata,
+              upstream_coverage_gate_accepted: true,
+              completion_limit_gate_id: null,
+              completion_limit_reason: null,
+            };
+            task.status = "queued";
+            saveAgentTask(task, { recovery: true });
+            appendDagNodeEvent({
+              dag,
+              node,
+              type: "loop.decision.applied",
+              payload: { gate_id: gate.gate_id, decision: "proceed_with_gaps" },
+              idempotencySuffix: gate.gate_id,
+            });
+            host.saveDag(dag, { recovery: true });
+          });
+          continue;
+        }
+        if (decision === "retry_gaps" || decision === "continue") {
+          runJsonStorageTransaction(() => {
+            const feedback = typeof response.feedback === "string" ? response.feedback.trim() : "";
+            const retryAt = nowIso();
+            const coverage = assessUpstreamResearchCoverage(dag, node);
+            const retryDependencies = coverage.zero_coverage_nodes.length
+              ? coverage.zero_coverage_nodes
+              : coverage.incomplete_nodes;
+            const targets = new Set<string>();
+            for (const dependency of retryDependencies) {
+              const researchTask = getAgentTask(dag.workspace_id, dependency.task_id);
+              if (!researchTask || researchTask.status !== "completed") continue;
+              targets.add(dependency.node_id);
+              dependency.status = "queued";
+              dependency.metadata = {
+                ...dependency.metadata,
+                completion_partial_accepted: false,
+                loop_partial_accepted: false,
+                completed_result_id: null,
+                next_execution_origin: "revision",
+                retried_at: retryAt,
+                completion_no_progress_count: 0,
+                completion_last_progress_key: null,
+                completion_runtime_consumed_seconds: 0,
+                completion_resume_run_id: researchTask.assigned_agent_run_id,
+              };
+              researchTask.status = "queued";
+              researchTask.assigned_agent_run_id = null;
+              if (feedback) {
+                researchTask.context.pending_followups = [
+                  ...(Array.isArray(researchTask.context.pending_followups) ? researchTask.context.pending_followups : []),
+                  { instruction: feedback, idempotency_key: `upstream-coverage:${gate.gate_id}`, received_at: retryAt },
+                ];
+              }
+              saveAgentTask(researchTask, { recovery: true });
+            }
+            invalidateDependencyResultBindingsForRevision(dag, targets, retryAt);
+            node.status = "queued";
+            node.metadata = {
+              ...node.metadata,
+              completion_limit_gate_id: null,
+              completion_limit_reason: null,
+              upstream_coverage_gate_accepted: false,
+            };
+            task.status = "queued";
+            saveAgentTask(task, { recovery: true });
+            appendDagNodeEvent({
+              dag,
+              node,
+              type: "loop.decision.applied",
+              payload: { gate_id: gate.gate_id, decision: "retry_gaps", research_node_ids: [...targets] },
+              idempotencySuffix: gate.gate_id,
+            });
+            host.saveDag(dag, { recovery: true });
+          });
+          continue;
+        }
+      }
       if (decision === "continue") {
+        if (task && node.metadata.completion_limit_reason === "unverified_upstream_research") {
+          runJsonStorageTransaction(() => {
+            const feedback = typeof response.feedback === "string" ? response.feedback.trim() : "";
+            const retryAt = nowIso();
+            const targets = new Set<string>();
+            for (const dependency of upstreamEvidenceGaps(dag, node).unverified) {
+              const researchTask = getAgentTask(dag.workspace_id, dependency.task_id);
+              if (!researchTask || researchTask.status !== "completed") continue;
+              targets.add(dependency.node_id);
+              dependency.status = "queued";
+              dependency.metadata = { ...dependency.metadata, completion_partial_accepted: false, loop_partial_accepted: false,
+                completed_result_id: null, next_execution_origin: "revision", retried_at: retryAt, completion_no_progress_count: 0,
+                completion_last_progress_key: null, completion_runtime_consumed_seconds: 0,
+                completion_resume_run_id: researchTask.assigned_agent_run_id };
+              researchTask.status = "queued";
+              researchTask.assigned_agent_run_id = null;
+              if (feedback) researchTask.context.pending_followups = [
+                ...(Array.isArray(researchTask.context.pending_followups) ? researchTask.context.pending_followups : []),
+                { instruction: feedback, idempotency_key: `upstream-research:${gate.gate_id}`, received_at: retryAt },
+              ];
+              saveAgentTask(researchTask, { recovery: true });
+            }
+            invalidateDependencyResultBindingsForRevision(dag, targets, retryAt);
+            node.status = "queued";
+            node.metadata = { ...node.metadata, completion_limit_gate_id: null, completion_limit_reason: null };
+            task.status = "queued";
+            saveAgentTask(task, { recovery: true });
+            appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, research_node_ids: [...targets] }, idempotencySuffix: gate.gate_id });
+            host.saveDag(dag, { recovery: true });
+          });
+          continue;
+        }
         // A web research step that was started without web tools (for
         // example a plan approved with an empty tool list) gets its Agent's
         // own web tools back when the user asks to retry it (docs/146 U-23).
@@ -763,32 +948,40 @@ export async function applyResolvedHumanGates(host: AgentDagRunnerHost, dag: Age
             code: "agent_completion_result_unavailable",
           });
         }
-        const acceptedPartialResult = materializeAcceptedPartialResult({
-          dag,
-          node,
-          task: task!,
-          source: acceptedResult,
-          gateId: gate.gate_id,
-          reason: "completion_contract",
+        runJsonStorageTransaction(() => {
+          const acceptedPartialResult = materializeAcceptedPartialResult({
+            dag,
+            node,
+            task: task!,
+            source: acceptedResult,
+            gateId: gate.gate_id,
+            reason: "completion_contract",
+          });
+          const { completion_limit_gate_id: _gateId, ...metadata } = node.metadata;
+          node.status = "completed";
+          node.metadata = {
+            ...metadata,
+            completion_partial_accepted: true,
+            completion_decision_gate_id: gate.gate_id,
+            completed_result_id: acceptedPartialResult.result_id,
+            completion_partial_source_result_id: acceptedResult.result_id,
+          };
+          if (task) { task.status = "completed"; saveAgentTask(task); }
+          appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, attempt: completedAttempts }, idempotencySuffix: gate.gate_id });
+          appendDagNodeEvent({ dag, node, type: "node.completed", payload: { gate_id: gate.gate_id, partial: true }, idempotencySuffix: gate.gate_id });
+          host.saveDag(dag, { recovery: true });
         });
-        node.status = "completed";
-        node.metadata = {
-          ...node.metadata,
-          completion_partial_accepted: true,
-          completion_decision_gate_id: gate.gate_id,
-          completed_result_id: acceptedPartialResult.result_id,
-          completion_partial_source_result_id: acceptedResult.result_id,
-        };
-        if (task) { task.status = "completed"; saveAgentTask(task); }
-        appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, attempt: completedAttempts }, idempotencySuffix: gate.gate_id });
-        appendDagNodeEvent({ dag, node, type: "node.completed", payload: { gate_id: gate.gate_id, partial: true }, idempotencySuffix: gate.gate_id });
         continue;
       }
-      node.status = "failed";
-      node.metadata = { ...node.metadata, completion_stopped: true, completion_decision_gate_id: gate.gate_id, error_code: "agent_task_incomplete_stopped" };
-      if (task) { task.status = "failed"; saveAgentTask(task); }
-      appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision: "stop", attempt: completedAttempts }, idempotencySuffix: gate.gate_id });
-      appendDagNodeEvent({ dag, node, type: "node.failed", payload: { gate_id: gate.gate_id, error_code: "agent_task_incomplete_stopped" }, idempotencySuffix: gate.gate_id });
+      runJsonStorageTransaction(() => {
+        const { completion_limit_gate_id: _gateId, ...metadata } = node.metadata;
+        node.status = "failed";
+        node.metadata = { ...metadata, completion_stopped: true, completion_decision_gate_id: gate.gate_id, error_code: "agent_task_incomplete_stopped" };
+        if (task) { task.status = "failed"; saveAgentTask(task); }
+        appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision: "stop", attempt: completedAttempts }, idempotencySuffix: gate.gate_id });
+        appendDagNodeEvent({ dag, node, type: "node.failed", payload: { gate_id: gate.gate_id, error_code: "agent_task_incomplete_stopped" }, idempotencySuffix: gate.gate_id });
+        host.saveDag(dag, { recovery: true });
+      });
       continue;
     }
     if (loopConfig && node.metadata.loop_limit_gate_id === gate.gate_id) {
@@ -832,54 +1025,65 @@ export async function applyResolvedHumanGates(host: AgentDagRunnerHost, dag: Age
             code: "agent_loop_result_unavailable",
           });
         }
-        const acceptedPartialResult = materializeAcceptedPartialResult({
-          dag,
-          node,
-          task: task!,
-          source: acceptedResult,
-          gateId: gate.gate_id,
-          reason: "loop_limit",
+        runJsonStorageTransaction(() => {
+          const acceptedPartialResult = materializeAcceptedPartialResult({
+            dag,
+            node,
+            task: task!,
+            source: acceptedResult,
+            gateId: gate.gate_id,
+            reason: "loop_limit",
+          });
+          const { loop_limit_gate_id: _gateId, ...metadata } = node.metadata;
+          node.status = "completed";
+          node.metadata = {
+            ...metadata,
+            loop_partial_accepted: true,
+            loop_decision_gate_id: gate.gate_id,
+            completed_result_id: acceptedPartialResult.result_id,
+            loop_partial_source_result_id: acceptedResult.result_id,
+          };
+          if (task) { task.status = "completed"; saveAgentTask(task); }
+          appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, iteration: loopState.iteration }, idempotencySuffix: gate.gate_id });
+          appendDagNodeEvent({ dag, node, type: "node.completed", payload: { gate_id: gate.gate_id, partial: true }, idempotencySuffix: gate.gate_id });
+          host.saveDag(dag, { recovery: true });
         });
-        node.status = "completed";
-        node.metadata = {
-          ...node.metadata,
-          loop_partial_accepted: true,
-          loop_decision_gate_id: gate.gate_id,
-          completed_result_id: acceptedPartialResult.result_id,
-          loop_partial_source_result_id: acceptedResult.result_id,
-        };
-        if (task) { task.status = "completed"; saveAgentTask(task); }
-        appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision, iteration: loopState.iteration }, idempotencySuffix: gate.gate_id });
-        appendDagNodeEvent({ dag, node, type: "node.completed", payload: { gate_id: gate.gate_id, partial: true }, idempotencySuffix: gate.gate_id });
         continue;
       }
-      node.status = "failed";
-      node.metadata = { ...node.metadata, loop_stopped: true, loop_decision_gate_id: gate.gate_id, error_code: "controlled_loop_stopped" };
-      if (task) { task.status = "failed"; saveAgentTask(task); }
-      appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision: "stop", iteration: loopState.iteration }, idempotencySuffix: gate.gate_id });
-      appendDagNodeEvent({ dag, node, type: "node.failed", payload: { gate_id: gate.gate_id, error_code: "controlled_loop_stopped" }, idempotencySuffix: gate.gate_id });
+      runJsonStorageTransaction(() => {
+        const { loop_limit_gate_id: _gateId, ...metadata } = node.metadata;
+        node.status = "failed";
+        node.metadata = { ...metadata, loop_stopped: true, loop_decision_gate_id: gate.gate_id, error_code: "controlled_loop_stopped" };
+        if (task) { task.status = "failed"; saveAgentTask(task); }
+        appendDagNodeEvent({ dag, node, type: "loop.decision.applied", payload: { gate_id: gate.gate_id, decision: "stop", iteration: loopState.iteration }, idempotencySuffix: gate.gate_id });
+        appendDagNodeEvent({ dag, node, type: "node.failed", payload: { gate_id: gate.gate_id, error_code: "controlled_loop_stopped" }, idempotencySuffix: gate.gate_id });
+        host.saveDag(dag, { recovery: true });
+      });
       continue;
     }
     if (gate.status === "approved" || gate.status === "submitted") {
-      node.status = "completed";
-      node.metadata = { ...node.metadata, gate_id: gate.gate_id, gate_status: gate.status, gate_response: gate.response || {} };
-      if (task) { task.status = "completed"; saveAgentTask(task); }
-      const gateResponse = {
-        ...(gate.response || {}),
-        ...(gate.status === "approved" && gate.response?.approved === undefined ? { approved: true } : {}),
-        ...(gate.gate_type === "approval" ? { decision: "approved" } : {}),
-      };
-      captureDagNodeEvidence({ dag, node, kind: "output", value: gateResponse });
-      assignAtPath(dag.state, `gates.${node.node_id}`, gateResponse);
-      assignAtPath(dag.state, `nodes.${node.node_id}.output`, gateResponse);
-      const definitionNodeId = runtimeNodeDefinitionIdentity(node).definition_node_id;
-      if (definitionNodeId && stateSchemaAllowsTopLevelAlias(dag, definitionNodeId)) {
-        assignAtPath(dag.state, definitionNodeId, gateResponse);
-      }
-      projectNodeStateOutput(dag, node, gateResponse);
-      dag.state_revision += 1;
-      materializeHumanGateResult(dag, node);
-      appendDagNodeEvent({ dag, node, type: "node.completed", payload: { gate_id: gate.gate_id, gate_status: gate.status } });
+      runJsonStorageTransaction(() => {
+        node.status = "completed";
+        node.metadata = { ...node.metadata, gate_id: gate.gate_id, gate_status: gate.status, gate_response: gate.response || {} };
+        if (task) { task.status = "completed"; saveAgentTask(task); }
+        const gateResponse = {
+          ...(gate.response || {}),
+          ...(gate.status === "approved" && gate.response?.approved === undefined ? { approved: true } : {}),
+          ...(gate.gate_type === "approval" ? { decision: "approved" } : {}),
+        };
+        captureDagNodeEvidence({ dag, node, kind: "output", value: gateResponse });
+        assignAtPath(dag.state, `gates.${node.node_id}`, gateResponse);
+        assignAtPath(dag.state, `nodes.${node.node_id}.output`, gateResponse);
+        const definitionNodeId = runtimeNodeDefinitionIdentity(node).definition_node_id;
+        if (definitionNodeId && stateSchemaAllowsTopLevelAlias(dag, definitionNodeId)) {
+          assignAtPath(dag.state, definitionNodeId, gateResponse);
+        }
+        projectNodeStateOutput(dag, node, gateResponse);
+        dag.state_revision += 1;
+        materializeHumanGateResult(dag, node);
+        appendDagNodeEvent({ dag, node, type: "node.completed", payload: { gate_id: gate.gate_id, gate_status: gate.status } });
+        host.saveDag(dag, { recovery: true });
+      });
       if (task) {
         await host.emitNodeActivity(dag, node, task, {
           agentRunId: null,
@@ -891,25 +1095,28 @@ export async function applyResolvedHumanGates(host: AgentDagRunnerHost, dag: Age
         });
       }
     } else if (gate.status === "rejected") {
-      node.status = node.rework ? "completed" : "failed";
-      const gateResponse = {
-        ...(gate.response || {}),
-        approved: false,
-        decision: "rejected",
-        ...(node.rework ? {} : { error_code: "human_gate_rejected" }),
-      };
-      node.metadata = { ...node.metadata, gate_id: gate.gate_id, gate_status: gate.status, gate_response: gateResponse };
-      if (task) { task.status = node.status; saveAgentTask(task); }
-      captureDagNodeEvidence({ dag, node, kind: "output", value: gateResponse });
-      assignAtPath(dag.state, `gates.${node.node_id}`, gateResponse);
-      assignAtPath(dag.state, `nodes.${node.node_id}.output`, gateResponse);
-      const definitionNodeId = runtimeNodeDefinitionIdentity(node).definition_node_id;
-      if (definitionNodeId && stateSchemaAllowsTopLevelAlias(dag, definitionNodeId)) {
-        assignAtPath(dag.state, definitionNodeId, gateResponse);
-      }
-      projectNodeStateOutput(dag, node, gateResponse);
-      dag.state_revision += 1;
-      appendDagNodeEvent({ dag, node, type: node.rework ? "node.completed" : "node.failed", payload: { gate_id: gate.gate_id, gate_status: gate.status, decision: "rejected", ...(node.rework ? {} : { error_code: "human_gate_rejected" }) } });
+      runJsonStorageTransaction(() => {
+        node.status = node.rework ? "completed" : "failed";
+        const gateResponse = {
+          ...(gate.response || {}),
+          approved: false,
+          decision: "rejected",
+          ...(node.rework ? {} : { error_code: "human_gate_rejected" }),
+        };
+        node.metadata = { ...node.metadata, gate_id: gate.gate_id, gate_status: gate.status, gate_response: gateResponse };
+        if (task) { task.status = node.status; saveAgentTask(task); }
+        captureDagNodeEvidence({ dag, node, kind: "output", value: gateResponse });
+        assignAtPath(dag.state, `gates.${node.node_id}`, gateResponse);
+        assignAtPath(dag.state, `nodes.${node.node_id}.output`, gateResponse);
+        const definitionNodeId = runtimeNodeDefinitionIdentity(node).definition_node_id;
+        if (definitionNodeId && stateSchemaAllowsTopLevelAlias(dag, definitionNodeId)) {
+          assignAtPath(dag.state, definitionNodeId, gateResponse);
+        }
+        projectNodeStateOutput(dag, node, gateResponse);
+        dag.state_revision += 1;
+        appendDagNodeEvent({ dag, node, type: node.rework ? "node.completed" : "node.failed", payload: { gate_id: gate.gate_id, gate_status: gate.status, decision: "rejected", ...(node.rework ? {} : { error_code: "human_gate_rejected" }) } });
+        host.saveDag(dag, { recovery: true });
+      });
       if (task) {
         await host.emitNodeActivity(dag, node, task, {
           agentRunId: null,

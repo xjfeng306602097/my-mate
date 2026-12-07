@@ -108,3 +108,34 @@ test("local automation presets are pinned, opt-in and exclude arbitrary executio
   assert.throws(() => upsertMcpServer("default", { ...browser, execution_scope: "invalid" as never }), /execution scope/u);
   assert.throws(() => upsertMcpServer("default", { name: "remote", transport: "streamable-http", url: "https://example.com/mcp", execution_scope: "session" }), /local stdio/u);
 });
+
+test("agent-desktop preset provides zero-Python cross-platform native desktop defaults", () => {
+  resetTestRoot();
+  const preset = getMcpConnectorPreset("agent-desktop");
+  assert.ok(preset);
+  assert.equal(preset.name, "Computer Use (Native, Zero-Python)");
+  assert.equal(preset.provider, "Vercel Labs (Apache-2.0)");
+  assert.equal(preset.documentation_url, "https://github.com/vercel-labs/agent-desktop");
+  assert.equal(preset.transport, "stdio");
+  assert.deepEqual(preset.secrets, []);
+
+  const expanded = expandMcpConnectorPreset("agent-desktop");
+  assert.equal(expanded.server_id, "agent-desktop");
+  assert.equal(expanded.command, process.platform === "win32" ? "agent-desktop.exe" : "agent-desktop");
+  assert.deepEqual(expanded.args, ["mcp", "--headless"]);
+  assert.equal(expanded.execution_scope, "desktop");
+  assert.equal(expanded.enabled, false);
+  assert.equal(expanded.default_risk_level, "T3");
+  assert.deepEqual(expanded.tool_risk_overrides, {
+    snapshot: "T1",
+    status: "T1",
+    permissions: "T1",
+    screenshot: "T2",
+    wait: "T1",
+  });
+
+  const saved = upsertMcpServer("default", expanded);
+  assert.equal(saved.server_id, "agent-desktop");
+  assert.equal(saved.execution_scope, "desktop");
+  assert.equal(saved.enabled, false);
+});

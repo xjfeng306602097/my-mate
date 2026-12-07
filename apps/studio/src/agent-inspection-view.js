@@ -3,10 +3,12 @@ import {
   buildAgentEventConversation,
   buildSubAgentConversationPresentation,
   visibleAgentResultEntries,
+  subAgentResultPreview,
 } from "./agent-conversation-presenter.js";
 import { formatClock, renderAgentRunLiveStatus } from "./agent-run-live-status.js";
 import { isAgentDelegationRunning } from "./agent-run-status-model.js";
 import { renderWorkflowGate } from "./workflow-gate-view.js";
+import { renderDrawerSteeringPanel, renderSteeringHistoryChips } from "./subagent-steering-view.js";
 import {
   agentStepInspectionPresentation,
   effectiveAgentDelegationForInspection,
@@ -168,16 +170,6 @@ function resultView(result, { escapeHtml, renderMarkdown, title = "Result" } = {
   </section>`;
 }
 
-function resultPreview(presentation) {
-  const result = presentation.result;
-  if (!result) return "Waiting for this Agent to start.";
-  if (!result.structured) return result.text;
-  const labels = visibleAgentResultEntries(result.structured).map(([key]) => agentFieldLabel(key));
-  return labels.length
-    ? `Returned ${labels.slice(0, 3).join(", ")}${labels.length > 3 ? ` and ${labels.length - 3} more` : ""}.`
-    : "Returned a structured result.";
-}
-
 function conversationPresentationView(presentation, { escapeHtml, formatWorkspaceTimestamp, renderMarkdown, agentName = "Agent", live = false } = {}) {
   const assignment = presentation.assignment
     ? `<article class="agent-conversation-entry assignment" data-conversation-search-item><header><strong>Task assigned</strong><span>Orchestrator</span></header><p data-conversation-search-text>${escapeHtml(presentation.assignment)}</p></article>`
@@ -208,6 +200,8 @@ export function createAgentInspectionView(dependencies = {}) {
   const isActionLoading = dependencies.isActionLoading || (() => false);
   const getPlanning = dependencies.getPlanning || (() => false);
   const getGateDrafts = dependencies.getGateDrafts || (() => ({}));
+  const getSteeringDraft = dependencies.getSteeringDraft || (() => ({}));
+  const getSteeringFeedback = dependencies.getSteeringFeedback || (() => ({ error: "", notice: "" }));
 
   function streamState(inspectionState = {}) {
     return {
@@ -280,7 +274,16 @@ export function createAgentInspectionView(dependencies = {}) {
         const tone = eventTone(event);
         const toolName = typeof event.payload?.tool_name === "string" ? event.payload.tool_name : "";
         const running = activeSequence > 0 && Number(event.sequence || 0) === activeSequence;
-        const label = event.type === "agent.narrative" ? "Agent update" : EVENT_LABELS[event.type] || "Agent activity";
+        const phase = typeof event.payload?.phase === "string" ? event.payload.phase : "";
+        const label = event.type === "agent.narrative"
+          ? "Agent update"
+          : phase === "steering_queued"
+            ? "Steering queued"
+            : phase === "steering_applied"
+              ? "Steering applied"
+              : phase === "steering_interrupted"
+                ? "Redirecting with steering"
+                : EVENT_LABELS[event.type] || "Agent activity";
         return `<article class="agent-activity-event ${tone} ${event.type === "agent.narrative" ? "is-narrative" : ""} ${running ? "is-running" : ""}">
           <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
           <div><header><strong>${escapeHtml(label)}</strong><time>${escapeHtml(formatWorkspaceTimestamp(event.created_at))}</time></header><p>${escapeHtml(event.summary || label)}</p>${toolName ? `<small>${escapeHtml(toolName)}</small>` : ""}</div>
@@ -389,7 +392,7 @@ export function createAgentInspectionView(dependencies = {}) {
       : "";
     return `<div class="agent-summary-panel">
       <section><small>Objective</small><p>${escapeHtml(item.objective || item.node_name || "No objective provided.")}</p></section>
-      <section><small>${["completed", "succeeded"].includes(String(item.status || "").toLowerCase()) ? "Final summary" : "Current summary"}</small><div class="conversation-markdown">${presentation.result?.structured ? readableValue(presentation.result.structured, escapeHtml) : renderMarkdown(item.latest_summary || resultPreview(presentation))}</div></section>
+      <section><small>${["completed", "succeeded"].includes(String(item.status || "").toLowerCase()) ? "Final summary" : "Current summary"}</small><div class="conversation-markdown">${presentation.result?.structured ? readableValue(presentation.result.structured, escapeHtml) : renderMarkdown(item.latest_summary || subAgentResultPreview(presentation))}</div></section>
       ${blocker ? `<section class="agent-summary-blocker"><small>Blocker</small><p>${escapeHtml(blocker)}</p></section>` : ""}
       ${renderPendingGate(detail, item.node_id)}
       <div class="agent-summary-facts"><span><small>Status</small>${renderRunState(item.status)}</span><span><small>Outputs</small><strong>${escapeHtml(String((item.artifacts || []).length))}</strong></span><span><small>Conversation</small><strong>${escapeHtml(String((item.messages || []).length))}</strong></span></div>
@@ -433,6 +436,17 @@ export function createAgentInspectionView(dependencies = {}) {
           <section id="agent-delegation-panel-conversation" role="tabpanel" aria-labelledby="agent-delegation-tab-conversation" class="agent-delegation-tab-panel ${selectedTab === "conversation" ? "active" : ""}" data-agent-conversation-panel>${renderConversationPanel(item, presentation, inspectionState)}</section>
           <section id="agent-delegation-panel-outputs" role="tabpanel" aria-labelledby="agent-delegation-tab-outputs" class="agent-delegation-tab-panel ${selectedTab === "outputs" ? "active" : ""}" data-agent-outputs-panel>${renderOutputsPanel(item, presentation)}</section>
         </div>
+        ${(() => {
+          const feedback = getSteeringFeedback(item.task_id);
+          const busy = isActionLoading("subagent-steer", item.task_id) || isActionLoading("subagent-interrupt", item.task_id);
+          const steeringHtml = renderDrawerSteeringPanel(item, detail, getSteeringDraft(item.task_id), {
+            escapeHtml,
+            busy,
+            error: feedback.error,
+            notice: feedback.notice,
+          });
+          return steeringHtml ? `<section class="subagent-steering-host" data-agent-steering-panel>${steeringHtml}</section>` : `<section class="subagent-steering-host" data-agent-steering-panel hidden></section>`;
+        })()}
         <footer class="agent-delegation-drawer-footer"><span data-agent-delegation-footer-state>${escapeHtml(item.child_session_id ? "This Agent has a separate task." : inspection.detail)}</span><div data-agent-delegation-footer-actions>${item.child_session_id ? `<button class="primary" type="button" data-action="open-agent-delegation-task" data-session-id="${escapeHtml(item.child_session_id)}">Open full task</button>` : ""}<button class="secondary" type="button" data-action="close-agent-delegation-conversation">Close</button></div></footer>
       </section>
     </div>`;
@@ -475,6 +489,27 @@ export function createAgentInspectionView(dependencies = {}) {
     const streamStateElement = drawer.querySelector("[data-agent-event-stream-state]");
     if (conversation && inspectionState.tab === "conversation") conversation.innerHTML = renderConversationPanel(item, presentation, inspectionState);
     if (outputs) outputs.innerHTML = renderOutputsPanel(item, presentation);
+    const steeringPanel = drawer.querySelector("[data-agent-steering-panel]");
+    if (steeringPanel) {
+      const activeFocused = Boolean(documentRef.activeElement && steeringPanel.contains(documentRef.activeElement));
+      const statusHost = steeringPanel.querySelector("[data-agent-steering-status-host]");
+      const currentState = steeringPanel.querySelector("[data-subagent-steering-state]")?.dataset?.subagentSteeringState || "";
+      const nextFeedback = getSteeringFeedback(item.task_id);
+      const nextBusy = isActionLoading("subagent-steer", item.task_id) || isActionLoading("subagent-interrupt", item.task_id);
+      const nextHtml = renderDrawerSteeringPanel(item, detail, getSteeringDraft(item.task_id), {
+        escapeHtml,
+        busy: nextBusy,
+        error: nextFeedback.error,
+        notice: nextFeedback.notice,
+      });
+      const nextStateMatch = nextHtml.match(/data-subagent-steering-state="([^"]+)"/u)?.[1] || "";
+      if (statusHost && currentState === nextStateMatch && currentState === "active") {
+        statusHost.innerHTML = renderSteeringHistoryChips(item.steering, { escapeHtml });
+      } else if (!activeFocused) {
+        steeringPanel.innerHTML = nextHtml;
+        steeringPanel.hidden = !nextHtml;
+      }
+    }
     if (runState) runState.outerHTML = renderRunState(item.status);
     refreshLiveStatus(drawer, item);
     if (footerState) footerState.textContent = item.child_session_id ? "Full Agent task available" : inspectionPresentation(item, item).detail;

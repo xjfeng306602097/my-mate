@@ -64,8 +64,8 @@ export function normalizeWorkspacePathScope(
   access: { read: boolean; write: boolean },
 ): Required<WorkspacePathScope> {
   return {
-    read_globs: normalizeWorkspaceGlobs(scope?.read_globs, access.read ? ["**/*"] : []),
-    write_globs: normalizeWorkspaceGlobs(scope?.write_globs, access.write ? ["**/*"] : []),
+    read_globs: access.read ? normalizeWorkspaceGlobs(scope?.read_globs, ["**/*"]) : [],
+    write_globs: access.write ? normalizeWorkspaceGlobs(scope?.write_globs, ["**/*"]) : [],
     deny_globs: unique([...DEFAULT_WORKSPACE_DENY_GLOBS, ...normalizeWorkspaceGlobs(scope?.deny_globs)]),
   };
 }

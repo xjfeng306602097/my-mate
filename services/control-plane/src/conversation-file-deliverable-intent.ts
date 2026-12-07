@@ -69,6 +69,11 @@ export function explicitlyForbidsFileCreation(userText: string): boolean {
   return FILE_CREATION_NEGATION_PATTERN.test(userText) && detectConversationFileDeliverableIntent(userText) === null;
 }
 
+export function requiresConversationOnlyDelivery(userText: string): boolean {
+  return /(?:仅|只|直接)(?:需|要|用|以|在|在本|在当前|在主|作为|是|给出|返回|输出|提供|用中文){0,5}\s*(?:会话|对话|聊天)(?:中|里|内)?\s*(?:正文|回复|答复|返回|给出|交付)|\b(?:reply|respond|deliver)\s+(?:directly\s+)?(?:only\s+)?in\s+(?:this\s+|the\s+)?(?:chat|conversation)\s+only\b|\b(?:chat|conversation)[ -]only\s+(?:response|delivery|output)\b/iu.test(userText)
+    || explicitlyForbidsFileCreation(userText);
+}
+
 export function hasConversationHostCleanupIntent(userText: string): boolean {
   return /(?:\bdesktop_cleanup_(?:scan|execute)\b|\bcleanup_[a-f0-9-]{36}\b|(?:本机|电脑|系统盘|[A-Za-z]盘|[A-Za-z]:[\\/])[\s\S]{0,100}(?:垃圾|临时|清理|删除|缓存)|(?:清理|删除)[\s\S]{0,100}(?:本机|电脑|系统盘|[A-Za-z]盘|[A-Za-z]:[\\/])|\b(?:host|windows|local)\s+(?:disk\s+)?(?:cleanup|temporary)\b)/iu.test(userText);
 }

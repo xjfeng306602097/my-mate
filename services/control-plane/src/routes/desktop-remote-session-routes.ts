@@ -11,6 +11,19 @@ import { latestConversationEventSequence } from "../conversation-event-store.js"
 import { getLatestTaskCheckpoint } from "../task-checkpoint-store.js";
 import type { ConversationActionRecord } from "../types.js";
 
+const deliveredApprovals = new Set<string>();
+
+export function remoteApprovalDelivered(sessionId: string, actionId: string): boolean {
+  return deliveredApprovals.has(`${sessionId}:${actionId}`);
+}
+
+function recordApprovalDelivery(action: ConversationActionRecord): void {
+  const key = `${action.session_id}:${action.action_id}`;
+  if (deliveredApprovals.has(key)) return;
+  deliveredApprovals.add(key);
+  setTimeout(() => deliveredApprovals.delete(key), 10 * 60_000).unref();
+}
+
 function remoteEligible(action: ConversationActionRecord): boolean {
   const capability = getCapabilityRegistry().getCapability(action.tool_name);
   const request = action.approval_request;
@@ -56,6 +69,7 @@ export function registerDesktopRemoteSessionRoutes(app: Express, options: {
     if (!session) return res.status(404).json({ code: "not_found" });
     return res.json({ items: listConversationActions(session.session_id).filter(action => action.status === "pending_approval").map(action => {
       const eligible = remoteEligible(action);
+      if (eligible) recordApprovalDelivery(action);
       const expiresAt = new Date(Date.now() + 5 * 60_000).toISOString();
       return { action_id: action.action_id, tool_name: action.tool_name, risk_level: action.risk_level,
         arguments: publicConversationActionValue(action.arguments), desktop_required: !eligible,

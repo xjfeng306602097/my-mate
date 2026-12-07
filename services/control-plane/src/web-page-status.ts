@@ -1,3 +1,19 @@
+export function isWebSearchLandingPage(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    const { hostname, pathname, searchParams } = new URL(value);
+    const site = (domain: string) => hostname === domain || hostname.endsWith(`.${domain}`);
+    return pathname === "/search" && (site("bing.com") || site("google.com") || site("google.com.hk") || site("yahoo.com")) ||
+      site("duckduckgo.com") && searchParams.has("q") && ["/", "/html", "/html/", "/lite", "/lite/"].includes(pathname) ||
+      pathname === "/s" && (site("baidu.com") && searchParams.has("wd") || site("so.com") && searchParams.has("q")) ||
+      site("sogou.com") && pathname === "/web" && searchParams.has("query") ||
+      site("archive.org") && pathname === "/wayback/available" ||
+      hostname.startsWith("search.") && pathname.startsWith("/search/") && searchParams.has("keywords");
+  } catch {
+    return false;
+  }
+}
+
 export function unavailableWebPage(title: string, content: string): "challenge" | "not_found" | null {
   const heading = title.replace(/\s+/gu, " ").trim();
   // Loading shells are not a readable job page, even with HTTP 200.

@@ -12,10 +12,17 @@ const CONTRACT_METADATA_KEYS = new Set([
   "expected_artifacts",
   "expected_outputs",
   "deliverable_labels",
+  "delivery_mode",
   "required_download_extension",
   "required_source_inclusions",
   "artifact_validations",
+  "research_requirements",
+  "research_source_indexes",
 ]);
+
+export function outputContractMetadata(contract: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(contract).filter(([key]) => CONTRACT_METADATA_KEYS.has(key)));
+}
 
 function shorthandType(value: string): string | null {
   const match = value.toLowerCase().match(/\b(string|number|integer|boolean|object|array|null)\b/);

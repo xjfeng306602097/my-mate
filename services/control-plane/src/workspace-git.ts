@@ -43,7 +43,7 @@ function isolationPaths(): { config: string; hooks: string } {
  * `hooks: "repo"` lets the repository's own hooks run (git write tools in a
  * trusted-local workspace only); the default points hooksPath at an empty dir.
  */
-export async function git(root: string, args: string[], options: { hooks?: "isolated" | "repo"; extraConfig?: string[] } = {}): Promise<string> {
+export async function git(root: string, args: string[], options: { hooks?: "isolated" | "repo"; extraConfig?: string[]; githubToken?: string; commitDate?: string } = {}): Promise<string> {
   const isolation = isolationPaths();
   const safeRoot = root.replaceAll("\\", "/");
   const gitArgs = [
@@ -71,6 +71,12 @@ export async function git(root: string, args: string[], options: { hooks?: "isol
       GIT_OPTIONAL_LOCKS: "0",
       GIT_PAGER: "cat",
       LC_ALL: "C",
+      ...(options.githubToken ? {
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "http.https://github.com/.extraHeader",
+        GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${options.githubToken}`).toString("base64")}`,
+      } : {}),
+      ...(options.commitDate ? { GIT_AUTHOR_DATE: options.commitDate, GIT_COMMITTER_DATE: options.commitDate } : {}),
     },
   };
   if (process.platform === "win32") {
@@ -112,7 +118,7 @@ export async function assertWorkspaceGitRepo(root: string, env?: NodeJS.ProcessE
       : new WorkspaceGitError("workspace_not_git_repository", "The authorized Workspace is not a git repository.");
   }
   if (inside !== "true") throw new WorkspaceGitError("workspace_not_git_repository", "The authorized Workspace is not a git repository.");
-  const config = await git(root, ["config", "--local", "--name-only", "--list"]).catch(() => "");
+  const config = await git(root, ["config", "--local", "--name-only", "--list"]);
   const unsafe = config.split(/\r?\n/u).map((key) => key.trim()).filter((key) => key && UNSAFE_CONFIG_KEY.test(key));
   if (unsafe.length) {
     throw new WorkspaceGitError("workspace_git_config_untrusted", `This repository's local git config can run external programs (${unsafe.slice(0, 5).join(", ")}). Inspect it with workspace_run_command inside the sandbox instead.`);

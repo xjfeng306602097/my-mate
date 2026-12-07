@@ -23,6 +23,7 @@ import {
   getRuntimeJobRecord,
   listRuntimeJobRecords,
   saveRuntimeJobRecord,
+  type RuntimeJobStatus,
 } from "./runtime/runtime-job-store.js";
 import {
   getRuntimeWorkerRecord,
@@ -43,6 +44,16 @@ import {
   saveRuntimeHumanGate,
 } from "./runtime/human-gate-store.js";
 import { InProcessRuntimeWorkerClient } from "./in-process-runtime-worker-client.js";
+
+const conversationEventStatuses: Partial<Record<WorkerEvent["kind"], RuntimeJobStatus>> = {
+  "worker.accepted": "accepted",
+  "worker.progress": "running",
+  "worker.waiting_human": "waiting_human",
+  "worker.completed": "completed",
+  "worker.failed": "failed",
+  "worker.cancelled": "cancelled",
+  "worker.provisioning_failed": "failed",
+};
 
 function workerSupportsCapability(
   worker: RuntimeWorkerRecord | null,
@@ -76,6 +87,7 @@ function finiteToolBudget(job: RuntimeWorkerJob): boolean {
 function supportsBoundedWorkerBudget(job: RuntimeWorkerJob): boolean {
   if (!finiteToolBudget(job)) return true;
   if (job.harness.agent_runtime === "local") return true;
+  if (job.harness.agent_runtime === "deepseek-harness") return !job.harness.allowed_tools.length && !job.harness.allowed_skills.length && !job.tool_bridge;
   if (job.harness.agent_runtime === "claude-sdk") {
     return (job.provision.env.MY_MATE_CLAUDE_HARNESS || "agent-sdk") !== "command";
   }
@@ -536,10 +548,28 @@ export class WorkerRuntimeDispatcher implements RuntimeDispatcher {
   }
 
   async handleWorkerEvent(event: WorkerEvent): Promise<void> {
+    const record = getRuntimeJobRecord(event.run_id, event.job_id);
+    const envelope = record?.job.envelope;
+    const conversation = envelope?.template_id === "conversation-turn" && envelope.node_type === "conversation_turn"
+      && typeof envelope.input_payload?.conversation_session_id === "string" && record?.node_run_id === event.node_run_id;
+    // Conversation jobs have their own checkpoint and no legacy RunPlan. Persist terminal
+    // receipts even when a restarted server has not reattached the conversation listener.
+    if (conversation && record && record.last_event_id !== event.event_id &&
+        !["completed", "failed", "cancelled"].includes(record.status)) {
+      const status = conversationEventStatuses[event.kind];
+      if (status) {
+        record.status = status;
+        record.last_event_id = event.event_id;
+        if ("report" in event) record.accepted_at ||= event.created_at;
+        if (status === "completed" || status === "failed" || status === "cancelled") record.finished_at ||= event.created_at;
+        record.last_error = event.kind === "worker.provisioning_failed" ? event.reason : "report" in event ? event.report.error?.message || null : null;
+        saveRuntimeJobRecord(record);
+      }
+    }
     for (const listener of this.workerEventListeners) {
       await listener(event);
     }
-    await this.workerEventHandler(event);
+    if (!conversation) await this.workerEventHandler(event);
   }
 
   cancelJob(jobId: string, reason = "cancelled by conversation turn"): boolean {

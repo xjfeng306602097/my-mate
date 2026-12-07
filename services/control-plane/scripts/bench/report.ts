@@ -28,6 +28,8 @@ export function summarize(input: { runId: string; mode: "fixture" | "live"; scen
   const errors: Record<string, number> = {};
   for (const r of results) if (r.error_class !== "none") errors[r.error_class] = (errors[r.error_class] || 0) + 1;
   const times = results.map(r => r.wall_time_ms);
+  const firstVisible = results.flatMap(r => r.first_visible_output_ms === undefined ? [] : [r.first_visible_output_ms]);
+  const recovered = results.flatMap(r => r.recovery_duplicate_tool_calls === undefined ? [] : [r.recovery_duplicate_tool_calls]);
   return {
     ...summarizeCosts(results, results.filter(result => result.delivery_succeeded).length),
     run_id: input.runId, mode: input.mode, scenario: input.scenario ?? null, total_tasks: results.length,
@@ -50,6 +52,11 @@ export function summarize(input: { runId: string; mode: "fixture" | "live"; scen
     false_completion_count: falseCompletions,
     false_completion_rate: results.length ? round(falseCompletions / results.length) : 0,
     timing_observed_tasks: results.filter(r => r.lifecycle_timing && r.lifecycle_timing.completed_spans > 0).length,
+    first_visible_output_observed_tasks: firstVisible.length,
+    first_visible_output_ms_p50: firstVisible.length ? percentile(firstVisible, 0.5) : null,
+    first_visible_output_ms_p95: firstVisible.length ? percentile(firstVisible, 0.95) : null,
+    recovery_observed_tasks: recovered.length,
+    recovery_duplicate_tool_calls: recovered.length ? recovered.reduce((sum, count) => sum + count, 0) : null,
     mean_input_tokens_per_delivery: deliveredUsage.length ? round(mean(deliveredUsage.map(r => r.input_tokens!)), 1) : null,
     mean_output_tokens_per_delivery: deliveredUsage.length ? round(mean(deliveredUsage.map(r => r.output_tokens!)), 1) : null,
     error_classes: errors, provider_connection_id: results[0]?.provider_connection_id ?? null,

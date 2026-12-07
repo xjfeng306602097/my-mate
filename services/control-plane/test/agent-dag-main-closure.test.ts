@@ -68,7 +68,9 @@ test("final file delivery presents the verified download instead of the structur
   }] } as AgentResultRecord;
   assert.equal(agentDagFinalDeliveryText(result), "任务已完成，文件已生成。\n\n[report.md](/api/sessions/child/artifacts/report/download)");
   assert.match(agentDagFinalDeliveryText({ ...result, artifact_refs: [] }), /- 中文用例/u);
-  assert.equal(agentDagFinalDeliveryText({ ...result, summary: "Actual narrative." }), "Actual narrative.");
+  const narrative = "Actual narrative.\n\n[report.md](/api/sessions/child/artifacts/report/download)";
+  assert.equal(agentDagFinalDeliveryText({ ...result, summary: "Actual narrative." }), narrative);
+  assert.equal(agentDagFinalDeliveryText({ ...result, summary: narrative }), narrative);
   assert.doesNotMatch(agentDagFinalDeliveryText({ ...result, artifact_refs: [{ ...result.artifact_refs[0]!, uri: "javascript:alert(1)" }] }), /javascript:/u);
 });
 
@@ -194,11 +196,12 @@ function fixture(conversation?: Parameters<typeof createApp>[0], relational = fa
   return { app, session, dag, work, final, context: auth.context };
 }
 
-function result(dag: AgentDagRecord, nodeIndex: number, status: AgentResultRecord["status"] = "completed", verified = status === "completed") {
+function result(dag: AgentDagRecord, nodeIndex: number, status: AgentResultRecord["status"] = "completed", verified = status === "completed",
+  options: { summary?: string; evidence?: Record<string, unknown> } = {}) {
   const node = dag.nodes[nodeIndex]!;
   return saveAgentResult({ task_id: node.task_id, agent_run_id: `fixture-run-${node.node_id}`, status,
-    summary: nodeIndex === 1 ? "The final accepted report." : "The evidence branch.", output: {}, artifact_refs: [],
-    verification: { status: verified ? "verified" : "unverified", reviewer_agent_run_id: null, evidence: {} }, error_code: null });
+    summary: options.summary || (nodeIndex === 1 ? "The final accepted report." : "The evidence branch."), output: {}, artifact_refs: [],
+    verification: { status: verified ? "verified" : "unverified", reviewer_agent_run_id: null, evidence: options.evidence || {} }, error_code: null });
 }
 
 function finish(dag: AgentDagRecord, status: AgentDagRecord["status"] = "completed") {
@@ -798,8 +801,11 @@ test("a terminal synthesis delivers its existing reply without a final marker or
 
 test("explicit partial delivery closes readonly work but cannot pass Apply or hide another failure", async () => {
   const { app, session, dag, work } = fixture();
-  result(dag, 0, "partial");
-  result(dag, 1);
+  result(dag, 0, "partial", true, { evidence: { partial_acceptance: {
+    reason: "approved_optional_workspace_inputs", missing_workspace_inputs: [{ path: "incoming/extra.csv", action_id: "missing-read" }],
+  } } });
+  const final = "The recorded branch contains 17 items. The combined total is unavailable.";
+  result(dag, 1, "completed", true, { summary: final });
   work.node.metadata.completion_partial_accepted = true;
   finish(dag);
   const assessment = agentDagDeliveryAssessment(dag, resultsFor(dag));
@@ -808,6 +814,9 @@ test("explicit partial delivery closes readonly work but cannot pass Apply or hi
   const published = await app.locals.synthesizeAgentDagOutcome("default", dag.dag_id);
   assert.equal(published.content.aggregation_mode, "partial_delivery");
   assert.match(published.content.text, /Known gaps/);
+  assert.ok(published.content.text.startsWith(final));
+  assert.match(published.content.text, /Partial delivery[^\n]+incoming\/extra\.csv/u);
+  assert.doesNotMatch(published.content.text, /(?:combined total is|combined total:)\s*17/iu);
   assert.equal(published.content.final_result_id, listAgentResults(dag.nodes[1]!.task_id).at(-1)!.result_id);
   assert.doesNotMatch(published.content.text, /Work \(partial\):/u);
   assert.equal(getSession(session.session_id)?.status, "completed");
@@ -1410,6 +1419,86 @@ test("a completed historical delivery repairs only its stale coordination warnin
   assert.equal(needsAgentDagReconciliation(dag, hooks), true);
   delete session.metadata.agent_dag_coordination_recovery; saveSession(session);
   assert.equal(needsAgentDagReconciliation(dag, hooks), false);
+});
+
+test("terminal delivery reports a busy conversation and publishes its verified PDF once after release", async () => {
+  const { session, dag } = fixture();
+  result(dag, 0);
+  const outputUri = `/api/sessions/${session.session_id}/artifacts/report/download`;
+  saveAgentResult({ task_id: dag.nodes[1]!.task_id, agent_run_id: "verified-report", status: "completed",
+    summary: "Report ready.", output: {}, artifact_refs: [{
+      artifact_id: "report", kind: "generated_output", name: "report.pdf", uri: outputUri, mime_type: "application/pdf",
+      sha256: null, size_bytes: null, producer_agent_run_id: null, metadata: {},
+    }], verification: { status: "verified", reviewer_agent_run_id: null, evidence: {} }, error_code: null });
+  finish(dag);
+  const lease = acquireConversationTurnLease({ workspaceId: "default", sessionId: session.session_id, requestId: "active-user-turn" });
+  assert.ok(lease);
+  let modelCalls = 0;
+  const server = await startTestServer({ conversation: { fetchImpl: async () => {
+    modelCalls += 1;
+    throw new Error("Verified delivery does not need a model request");
+  } } });
+  const retry = () => fetch(`${server.baseUrl}/api/agent-dags/${dag.dag_id}/aggregate`, { method: "POST" });
+  try {
+    const busy = await retry();
+    assert.equal(busy.status, 409);
+    const blocked = await busy.json();
+    assert.equal(blocked.code, "agent_dag_delivery_waiting_for_turn");
+    assert.equal(blocked.retryable, true);
+    assert.equal(getConversationTurnLease("default", session.session_id)?.lease_id, lease.lease_id);
+
+    assert.equal(releaseConversationTurnLease(lease), true);
+    const response = await retry();
+    assert.equal(response.status, 200);
+    const published = await response.json();
+    assert.equal(published.aggregation.status, "completed");
+    assert.ok(published.message.content.text.includes(outputUri));
+    const repeated = await retry();
+    assert.equal(repeated.status, 200);
+    assert.equal((await repeated.json()).already_completed, true);
+    assert.equal(listSessionMessages(session.session_id).filter(message => message.content.orchestration_summary).length, 1);
+    assert.equal(modelCalls, 0);
+  } finally {
+    releaseConversationTurnLease(lease);
+    await server.close();
+  }
+});
+
+test("the supervisor republishes a retried historical workflow past its prior failed summary", async () => {
+  const { app, session, dag } = fixture();
+  result(dag, 0);
+  result(dag, 1);
+  finish(dag);
+  const previous = createAgentRun({ workspaceId: "default", kind: "continuation", bindingSnapshot: dag.orchestrator_binding,
+    sessionId: session.session_id, workflowRunId: dag.dag_id,
+    metadata: { agent_dag_id: dag.dag_id, orchestration_phase: "reduce", delivery_state_revision: dag.state_revision,
+      delivery_dag_status: "failed" } });
+  Object.assign(previous, { status: "completed", finished_at: new Date().toISOString() });
+  saveAgentRun(previous);
+  saveSessionMessage({ message_id: "previous-failed-delivery", session_id: session.session_id, role: "orchestrator", kind: "text",
+    created_at: previous.finished_at!, linked_run_id: null, linked_node_run_id: null, content: {
+      text: "Previous execution failed.", orchestration_summary: true, agent_dag_id: dag.dag_id, agent_dag_status: "failed",
+      agent_dag_state_revision: dag.state_revision, completion_contract: { status: "satisfied" },
+    } });
+  const child = createSession({ title: "Synthesis child" });
+  const nodeRun = createAgentRun({ workspaceId: "default", kind: "delegation", bindingSnapshot: dag.orchestrator_binding,
+    sessionId: child.session_id, workflowRunId: dag.dag_id, nodeRunId: dag.nodes[1]!.node_id,
+    metadata: { agent_dag_id: dag.dag_id, orchestration_phase: "reduce" } });
+  Object.assign(nodeRun, { status: "completed", finished_at: new Date().toISOString() });
+  saveAgentRun(nodeRun);
+  const oldProjection = agentDagAggregationProjection("default", dag);
+  assert.equal(oldProjection.status, "not_started");
+  assert.equal(oldProjection.attempt_count, 1);
+  assert.equal(needsAgentDagReconciliation(dag, { historical: true, aggregation: agentDagAggregationProjection, pendingDecision: () => null }), true);
+
+  app.locals.superviseAgentDags();
+  await app.locals.waitForAgentDagSupervisorIdle();
+  const delivered = agentDagAggregationProjection("default", getAgentDag("default", dag.dag_id)!);
+  assert.equal(delivered.status, "completed");
+  assert.equal(delivered.attempt_count, 2);
+  assert.equal(delivered.summary, "The final accepted report.");
+  assert.equal(getSession(session.session_id)?.metadata.latest_agent_dag_aggregation_dag_status, "completed");
+  assert.equal(listSessionMessages(session.session_id).filter(message => message.content.orchestration_summary).length, 2);
 });
 
 test("releasing a Main turn immediately publishes an already completed DAG once", async () => {

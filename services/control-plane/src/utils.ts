@@ -137,3 +137,31 @@ export function slugify(value: string): string {
 export function writeJsonAtomic(filePath: string, data: unknown): void {
   getJsonStorageBackend().writeJson(filePath, data);
 }
+export function parseStrictJsonObject(text: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(text.trim());
+    return isPlainObject(parsed) ? parsed : null;
+  } catch { return null; }
+}
+
+export function parseTerminalJsonObject(text: string): Record<string, unknown> | null {
+  const candidate = text.trim().replace(/\s*```$/u, "").trimEnd();
+  if (!candidate.endsWith("}")) return null;
+  let depth = 0;
+  let quoted = false;
+  for (let index = candidate.length - 1; index >= 0; index -= 1) {
+    const character = candidate[index];
+    if (character === '"') {
+      let escapes = 0;
+      for (let previous = index - 1; previous >= 0 && candidate[previous] === "\\"; previous -= 1) escapes += 1;
+      if (escapes % 2 === 0) quoted = !quoted;
+    }
+    if (quoted) continue;
+    if (character === "}") depth += 1;
+    if (character === "{") {
+      depth -= 1;
+      if (depth === 0) return parseStrictJsonObject(candidate.slice(index));
+    }
+  }
+  return null;
+}

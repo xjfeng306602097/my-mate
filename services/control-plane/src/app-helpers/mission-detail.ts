@@ -19,6 +19,7 @@ import { listRecentSessionMessages, stripMessageReasoningContent } from "../sess
 import { getConversationAction, listConversationActions, listRecentConversationActions } from "../conversation-action-store.js";
 import { listBrowserPreviews, publicBrowserPreview } from "../browser-preview-store.js";
 import { projectAgentTaskChangedFiles, projectBrowserDebugSummary, projectTaskGuide } from "../task-workspace-projection.js";
+import { projectTaskSteeringState } from "../agent-task-instruction-store.js";
 
 import { workspaceScopesForSession } from "../conversation-tools.js";
 
@@ -48,10 +49,11 @@ import { listAgentRunEvents } from "../agent-run-event-store.js";
 
 import { getAgentDag, getAgentDagRetryPlan, getAgentTask, listAgentDagGates, listAgentDags, listAgentResults } from "../agent-orchestration-store.js";
 
-import type { AgentDelegationProjection, MissionDetailResponse, RunRecord, SessionRecord, SessionWorkspaceChangeProjection, SessionWorkspaceChangeSetProjection, SessionWorkspaceDetailResponse, SessionWorkspaceFileProjection, SessionConversationSummary } from "../types.js";
+import type { AgentDagGateRecord, AgentDelegationProjection, AgentResultRecord, MissionDetailResponse, RunRecord, SessionRecord, SessionWorkspaceChangeProjection, SessionWorkspaceChangeSetProjection, SessionWorkspaceDetailResponse, SessionWorkspaceFileProjection, SessionConversationSummary } from "../types.js";
 import { isPlainObject } from "../utils.js";
+import { planPartialDeliveryRepair } from "../agent-dag-state-edit-store.js";
 import { MISSION_WORKSPACE_CONTRACT_VERSION } from "../mission-workspace.js";
-import { projectTaskAttention } from "../task-attention-projection.js";
+import { artifactWorkerErrorCodeForDag, projectTaskAttention } from "../task-attention-projection.js";
 import { type MissionMaterializerSource } from "../mission-materializer.js";
 import { buildRuntimeRunProjection } from "../runtime/runtime-run-projection.js";
 
@@ -387,9 +389,20 @@ export function buildSessionWorkspaceDetailResponse(
         return projectedAgentDags.filter((item) => selectedDagIds.has(item.dag_id));
       })()
     : [];
-  const agentDagGates = projectedAgentDags.flatMap((projectedDag) =>
-    listAgentDagGates(workspaceId, projectedDag.dag_id).filter((gate) => gate.status === "pending")
-  );
+  const gatesByDagId = new Map<string, AgentDagGateRecord[]>();
+  const agentDagGates = projectedAgentDags.flatMap((projectedDag) => {
+    const dagGates = listAgentDagGates(workspaceId, projectedDag.dag_id);
+    gatesByDagId.set(projectedDag.dag_id, dagGates);
+    return dagGates.filter((gate) => gate.status === "pending");
+  });
+  const resultsByTaskId = new Map<string, AgentResultRecord[]>();
+  const getTaskResults = (taskId: string): AgentResultRecord[] => {
+    const cached = resultsByTaskId.get(taskId);
+    if (cached !== undefined) return cached;
+    const loaded = listAgentResults(taskId);
+    resultsByTaskId.set(taskId, loaded);
+    return loaded;
+  };
   recordTiming?.("dag_lookup", performance.now() - phaseStartedAt);
   phaseStartedAt = performance.now();
   const agentDelegations = delegationAgentDags.length
@@ -437,17 +450,38 @@ export function buildSessionWorkspaceDetailResponse(
             ? getTaskCheckpointSessionAggregate(childSession.session_id)
             : null;
           const usageSource = childCheckpointUsage || childRunUsage;
+          const runUsageSummary = isPlainObject(run?.metadata?.usage_summary) ? run.metadata.usage_summary : null;
           const usage = usageSource && Number(usageSource.cumulative_total_tokens || 0) > 0
             ? {
                 input_tokens: Number(usageSource.cumulative_input_tokens || 0),
                 output_tokens: Number(usageSource.cumulative_output_tokens || 0),
                 total_tokens: Number(usageSource.cumulative_total_tokens || 0),
+                ...(childCheckpointUsage
+                  ? {
+                      cache_read_tokens: childCheckpointUsage.cumulative_cache_read_tokens,
+                      cache_hit_ratio: childCheckpointUsage.cumulative_input_tokens > 0 && typeof childCheckpointUsage.cumulative_cache_read_tokens === "number"
+                        ? Number((Math.min(childCheckpointUsage.cumulative_input_tokens, Math.max(0, childCheckpointUsage.cumulative_cache_read_tokens)) / childCheckpointUsage.cumulative_input_tokens).toFixed(4))
+                        : null,
+                      tool_rounds: childCheckpointUsage.tool_rounds,
+                    }
+                  : {}),
+                ...(typeof runUsageSummary?.estimated_cost_usd === "number" ? { estimated_cost_usd: runUsageSummary.estimated_cost_usd } : {}),
               }
-            : null;
+            : runUsageSummary && Number(runUsageSummary.total_tokens || 0) > 0
+              ? {
+                  input_tokens: Number(runUsageSummary.input_tokens || 0),
+                  output_tokens: Number(runUsageSummary.output_tokens || 0),
+                  total_tokens: Number(runUsageSummary.total_tokens || 0),
+                  cache_read_tokens: typeof runUsageSummary.cache_read_tokens === "number" ? runUsageSummary.cache_read_tokens : null,
+                  cache_hit_ratio: typeof runUsageSummary.cache_hit_ratio === "number" ? runUsageSummary.cache_hit_ratio : null,
+                  estimated_cost_usd: typeof runUsageSummary.estimated_cost_usd === "number" ? runUsageSummary.estimated_cost_usd : null,
+                  ...(typeof runUsageSummary.tool_rounds === "number" ? { tool_rounds: runUsageSummary.tool_rounds } : {}),
+                }
+              : null;
           const messages = includeConversation && childSession
             ? listRecentSessionMessages(childSession.session_id, 20).map(stripMessageReasoningContent)
             : [];
-          const latestResult = task ? listAgentResults(task.task_id).at(-1) || null : null;
+          const latestResult = task ? getTaskResults(task.task_id).at(-1) || null : null;
           const partialAccepted = node.metadata.completion_partial_accepted === true || node.metadata.loop_partial_accepted === true ||
             !!latestResult?.verification.evidence.partial_acceptance;
           const acceptanceStatus: "pending" | "verified" | "rejected" =
@@ -482,6 +516,25 @@ export function buildSessionWorkspaceDetailResponse(
           const evidenceMode: AgentDelegationProjection["evidence_mode"] = node.metadata.evidence_mode === "simulated" || node.metadata.evidence_mode === "live_verified"
             ? node.metadata.evidence_mode
             : "mixed";
+          const dagTerminal = ["completed", "cancelled"].includes(projectedDag.status);
+          const taskTerminal = !task || ["completed", "cancelled", "skipped"].includes(task.status);
+          const isControlNode = !["agent_task", "reviewer", "repeat_until", "review_loop"].includes(String(node.kind || "agent_task"));
+          const hasPendingNodeGate = (gatesByDagId.get(projectedDag.dag_id) || []).some(
+            (gate) => gate.node_id === node.node_id && gate.status === "pending",
+          );
+          const pausedByControl = task?.status === "blocked" && node.metadata.subagent_control === "pause";
+          const steeringState = projectTaskSteeringState(task);
+          const steeringBlockedReason = isControlNode
+            ? "control_node"
+            : dagTerminal || taskTerminal
+              ? "terminal"
+              : hasPendingNodeGate
+                ? "pending_gate"
+                : null;
+          const canSteer = steeringBlockedReason === null;
+          const canInterrupt = canSteer && Boolean(task && ["running", "accepted"].includes(task.status));
+          const canPause = canSteer && Boolean(task && ["queued", "accepted", "running"].includes(task.status));
+          const canResume = canSteer && Boolean(task && (task.status === "failed" || pausedByControl));
           return {
             dag_id: projectedDag.dag_id,
             parent_dag_id: projectedDag.parent_dag_id,
@@ -536,6 +589,14 @@ export function buildSessionWorkspaceDetailResponse(
               ? Number(task?.budget?.max_runtime_seconds)
               : null,
             depends_on: [...node.depends_on],
+            steering: {
+              can_steer: canSteer,
+              can_interrupt: canInterrupt,
+              can_pause: canPause,
+              can_resume: canResume,
+              blocked_reason: steeringBlockedReason,
+              ...steeringState,
+            },
           };
           });
         });
@@ -550,7 +611,7 @@ export function buildSessionWorkspaceDetailResponse(
   const agentDagArtifacts = projectedAgentDags.length
     ? [...new Map(projectedAgentDags.flatMap((projectedDag) => projectedDag.nodes.flatMap((node) => {
         const upstreamNames = node.depends_on.map((dependency) => projectedDag.nodes.find((candidate) => candidate.node_id === dependency)?.name).filter((name): name is string => Boolean(name));
-        return listAgentResults(node.task_id).flatMap((result) => result.artifact_refs.map((artifact) => [artifact.artifact_id, {
+        return getTaskResults(node.task_id).flatMap((result) => result.artifact_refs.map((artifact) => [artifact.artifact_id, {
           ...artifact,
           source_dag_id: projectedDag.dag_id,
           source_node_id: node.node_id,
@@ -624,13 +685,15 @@ export function buildSessionWorkspaceDetailResponse(
     checkpoint: latestCheckpoint,
     actions: conversationActions,
   });
+  const sessionArtifactWorkerError = mission.session.metadata?.requested_artifact_worker_status === "failed" &&
+    (metadataStringList(mission.session, "missing_artifact_names").length > 0 ||
+      mission.session.metadata?.latest_orchestrator_intent === "artifact_worker_preflight_failed")
+    ? String(mission.session.metadata.latest_artifact_worker_error_code || "")
+    : null;
+  const dagArtifactWorkerError = artifactWorkerErrorCodeForDag(agentDag);
   const waitState = projectTaskAttention({
     sessionStatus: mission.session.status,
-    artifactWorkerErrorCode: mission.session.metadata?.requested_artifact_worker_status === "failed" &&
-      (metadataStringList(mission.session, "missing_artifact_names").length > 0 ||
-        mission.session.metadata?.latest_orchestrator_intent === "artifact_worker_preflight_failed")
-      ? String(mission.session.metadata.latest_artifact_worker_error_code || "")
-      : null,
+    artifactWorkerErrorCode: dagArtifactWorkerError || sessionArtifactWorkerError,
     dagStatus: agentDag?.status || run?.status,
     dagBlockingReason: agentDag?.blocking_reason,
     executionContractStatus: mission.mission_spec_contract?.executionContract?.status || null,
@@ -707,7 +770,10 @@ export function buildSessionWorkspaceDetailResponse(
   const workflowRunPage = paginateWorkflowRunRoots({ roots: selectedRoots, limit: 20 });
   // The first-paint projection is deliberately bounded. Change Set contents
   // and historical attempts remain on the dedicated Workflow Run routes.
-  const workflowRuns = workflowRunListSummaries(workflowRunPage.items, projectedAgentDags, []);
+  const workflowRuns = workflowRunListSummaries(workflowRunPage.items, projectedAgentDags, [], {
+    resultsByTaskId,
+    gatesByDagId,
+  });
 
   return {
     mission: projectedMission,
@@ -741,6 +807,9 @@ export function buildSessionWorkspaceDetailResponse(
       next_before: workflowRunPage.next_before,
     },
     agent_dag_retry: agentDag ? getAgentDagRetryPlan(workspaceId, agentDag.dag_id) : null,
+    agent_dag_partial_repair: agentDag && projectedSession.metadata.latest_agent_dag_id === agentDag.dag_id &&
+      isPlainObject(projectedSession.metadata.agent_dag_delivery) && projectedSession.metadata.agent_dag_delivery.status === "partial" &&
+      projectedSession.metadata.agent_dag_delivery.dag_id === agentDag.dag_id ? planPartialDeliveryRepair(agentDag) : null,
     agent_dag_gates: agentDagGates,
     agent_dag_artifacts: agentDagArtifacts,
     agent_delegations: compactAgentDelegations,

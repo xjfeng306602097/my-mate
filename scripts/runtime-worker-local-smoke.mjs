@@ -13,6 +13,9 @@ const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-local-runtime-"))
 const baseUrl = `http://127.0.0.1:${port}`;
 const gatewayBaseUrl = `http://127.0.0.1:${gatewayPort}`;
 const apiKey = `local-smoke-${process.pid}-${Date.now()}`;
+// The Gateway signs every upstream identity and the Control Plane fails
+// closed without the shared secret; both children must receive the same one.
+const internalAuthSecret = process.env.MY_MATE_INTERNAL_AUTH_SECRET || `local-smoke-internal-${process.pid}-${Date.now()}-secret`;
 
 function writeJson(filePath, value) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -165,6 +168,7 @@ const controlPlane = spawn(node, ["--experimental-sqlite", "--import", controlPl
     MY_MATE_RUNTIME_DEFAULT_TARGET_KIND: "local",
     MY_MATE_EXECUTION_ADAPTER: "local",
     MY_MATE_ENABLE_LEGACY_RUN_CREATION: "1",
+    MY_MATE_INTERNAL_AUTH_SECRET: internalAuthSecret,
   },
 });
 const gateway = spawn(node, [gatewayTsx, path.join(gatewayDir, "src", "server.ts")], {
@@ -176,6 +180,7 @@ const gateway = spawn(node, [gatewayTsx, path.join(gatewayDir, "src", "server.ts
     PORT: String(gatewayPort),
     MY_MATE_CONTROL_PLANE_BASE_URL: baseUrl,
     MY_MATE_API_GATEWAY_API_KEY: apiKey,
+    MY_MATE_INTERNAL_AUTH_SECRET: internalAuthSecret,
   },
 });
 const controlOutput = captureOutput(controlPlane);

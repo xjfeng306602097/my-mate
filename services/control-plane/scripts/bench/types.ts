@@ -24,6 +24,8 @@ export interface BenchTask {
   test_command: string[];
   fail_to_pass: string[];
   pass_to_pass: string[];
+  /** Exact stdout line emitted by the independent verifier after its assertions. */
+  verification_success_marker?: string;
   setup_command?: string[];
   timeout_seconds?: number;
   /** Local-suite only: files written into a fresh git repo at run time. */
@@ -53,6 +55,9 @@ export interface BenchTaskResult {
   cache_read_tokens: number | null;
   usage_status: "reported" | "partial" | "unavailable";
   usage_rounds: number;
+  memory_recall_status?: "not_requested" | "empty" | "available" | "unavailable";
+  first_visible_output_ms?: number;
+  recovery_duplicate_tool_calls?: number;
   cost?: BenchTaskCost;
   trace_id: string | null;
   lifecycle_timing?: LifecycleTraceMetrics | null;
@@ -94,6 +99,11 @@ export interface BenchSummary {
   false_completion_count: number;
   false_completion_rate: number;
   timing_observed_tasks: number;
+  first_visible_output_observed_tasks: number;
+  first_visible_output_ms_p50: number | null;
+  first_visible_output_ms_p95: number | null;
+  recovery_observed_tasks: number;
+  recovery_duplicate_tool_calls: number | null;
   mean_input_tokens_per_delivery: number | null;
   mean_output_tokens_per_delivery: number | null;
   observed_input_tokens: number | null;

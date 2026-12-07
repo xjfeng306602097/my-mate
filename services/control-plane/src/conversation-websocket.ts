@@ -42,6 +42,7 @@ import { resolveProviderFirstResponseTimeoutMs } from "./conversation-provider.j
 import { summarizeReasoningProgress } from "./reasoning-progress.js";
 import { publicConversationActionValue } from "./conversation-action-presentation.js";
 import { headlessApprovalsEnabled } from "./routes/headless-session-routes.js";
+import { remoteApprovalDelivered } from "./routes/desktop-remote-session-routes.js";
 import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
 import {
   cancelConversationInbox, claimConversationInbox, conversationInboxHeads, conversationRequestDigest,
@@ -220,19 +221,32 @@ function send(socket: WebSocket | null, payload: Record<string, unknown>): void 
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
 
-function conversationTerminalStatus(result: ConversationStreamTurnResult): "completed" | "interrupted" | "blocked" {
+function conversationTerminalStatus(result: ConversationStreamTurnResult): "completed" | "interrupted" | "blocked" | "error" {
   const status = result.providerEvidence?.completion_contract?.status ||
     (result.assistantMessage.content?.completion_contract as { status?: unknown } | undefined)?.status;
   if (status === "incomplete") return "interrupted";
   if (status === "blocked") return "blocked";
+  if (status === "satisfied") return "completed";
+  // Without a satisfied completion_contract, classify from durable checkpoint
+  // and failure state so unrecoverable errors never fail open to completed.
+  if (result.checkpointStatus === "failed") return "error";
+  if (result.checkpointStatus === "resumable") return "interrupted";
+  if (result.turnFailed) {
+    return result.checkpointStatus === "waiting_human" ? "blocked" : "error";
+  }
   return "completed";
 }
 
-function conversationTerminalMessage(result: ConversationStreamTurnResult, status: "interrupted" | "blocked"): string {
+function conversationTerminalMessage(result: ConversationStreamTurnResult, status: "interrupted" | "blocked" | "error"): string {
   const contract = result.providerEvidence?.completion_contract ||
     result.assistantMessage.content?.completion_contract as { reason?: unknown } | undefined;
   const reason = typeof contract?.reason === "string" ? contract.reason.trim() : "";
   if (reason) return reason;
+  const errorMessage = typeof result.terminalErrorMessage === "string" ? result.terminalErrorMessage.trim() : "";
+  if (errorMessage) return errorMessage;
+  if (status === "error") {
+    return "The model response failed before completion. Review the error before continuing.";
+  }
   return status === "blocked"
     ? "The response is blocked and needs user action before it can continue."
     : "The model response was interrupted. Completed progress was saved.";
@@ -757,11 +771,12 @@ export class ConversationWebSocketHub {
           ? "Cleanup confirmation expired. Rescan cleanup to review a new plan; deletion requires a new native confirmation."
           : "Desktop approval expired. Open this Task in My Mate Desktop and request a new approval before retrying."));
       }, this.options.desktopCapabilityTimeoutMs ?? 600_000);
-      // Delivery is distinct from permission: a browser-only/disconnected Task
-      // cannot display the native prompt. Preserve its Action and pause promptly.
+      // Only the trusted phone approval route can attest that an eligible action
+      // was delivered. The decision still goes through the separate approval check.
       const deliveryTimeout = setTimeout(() => {
         const recipients = this.sessions.get(sessionId)?.sockets;
         if (recipients && [...recipients].some(socket => socket.readyState === WebSocket.OPEN && this.desktopAvailability.get(socket) === true)) return;
+        if (request.type === "capability.approve" && remoteApprovalDelivered(actionSessionId, request.action_id)) return;
         fail(new ConversationToolError("desktop_client_required",
           "This step requires My Mate Desktop. Open the same Task there and explicitly retry after reviewing its authorization; no action was executed."));
       }, this.options.desktopCapabilityDeliveryTimeoutMs ?? 5_000);
@@ -1238,7 +1253,11 @@ export class ConversationWebSocketHub {
               result.assistantMessage.content?.completion_contract || null,
             checkpoint_id: activeTurn.checkpointId || null,
             ...(terminalStatus === "completed" ? {} : {
-              code: terminalStatus === "blocked" ? "conversation_blocked" : "conversation_incomplete",
+              code: terminalStatus === "error"
+                ? result.terminalErrorCode || "conversation_failed"
+                : terminalStatus === "blocked"
+                  ? "conversation_blocked"
+                  : "conversation_incomplete",
               message: conversationTerminalMessage(result, terminalStatus),
             }),
           };

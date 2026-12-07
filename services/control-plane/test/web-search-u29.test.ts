@@ -33,6 +33,17 @@ const bingPage = (items: WebSearchResult[]) => html(items.map((item) => `<li cla
 const so360Page = (items: Array<WebSearchResult & { mdurl?: string | null }>) => html(`<ul class="result">${items.map((item) =>
   `<li class="res-list"><h3 class="res-title"><a href="https://www.so.com/link?m=abc" ${item.mdurl === null ? "" : `data-mdurl="${item.mdurl || item.url}"`}>${item.title}</a></h3><p class="res-desc">${item.description}</p></li>`).join("")}</ul>`);
 
+test("unconfirmed translations leave room for the next engine to find matching publications", withAutomaticSearch(async () => {
+  setWebRequestForTests(async input => ({
+    url: String(input.url),
+    ...(String(input.url).includes("so.com") ? so360Page([result("Change your WhatsApp settings")])
+      : bingPage([result("青岛年度用电统计公报", "", "https://publisher.example/report"), result("Free downloads", "", "https://other.example/")])),
+  }));
+  const found = await searchWeb("青岛 年度 用电 统计 公报", 5);
+  assert.equal(found.provider, "bing");
+  assert.deepEqual((found.results as WebSearchResult[]).map(row => row.url), ["https://publisher.example/report"]);
+}));
+
 test("search engines share one deadline and retain timeout receipts before the outer tool expires", async (context) => {
   await withAutomaticSearch(async () => {
     process.env.BRAVE_SEARCH_API_KEY = "isolated-test-key";

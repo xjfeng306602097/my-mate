@@ -29,6 +29,20 @@ public final class ConnectionAddress {
         } catch (Exception error) { return false; }
     }
 
+    public static String httpsPairingPage(String value) {
+        if (value == null || value.length() > 512) throw new IllegalArgumentException("无效的公网配对二维码。");
+        try {
+            URI uri = new URI(value);
+            String fragment = uri.getRawFragment();
+            if (!"https".equals(lower(uri.getScheme())) || uri.getHost() == null || uri.getRawQuery() != null
+                    || !(uri.getRawPath().isEmpty() || "/".equals(uri.getRawPath()))
+                    || fragment == null || !fragment.matches("mymate-pair-[A-Za-z0-9_-]{43}")) throw new IllegalArgumentException();
+            return normalize("https://" + uri.getRawAuthority(), false) + "/#" + fragment;
+        } catch (Exception error) {
+            throw new IllegalArgumentException("无效的公网配对二维码。", error);
+        }
+    }
+
     public static boolean appPage(String origin, String target) {
         try {
             URI url = new URI(target);

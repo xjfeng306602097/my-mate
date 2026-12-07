@@ -1022,7 +1022,12 @@ function readableSandbox(session: SessionRecord): ConversationCodingTransaction 
   const owner = conversationWorkspaceSessionId(session);
   const transaction = getConversationCodingTransaction(owner);
   const binding = getActiveSessionWorkspaceBinding(owner);
-  return transaction && transaction.status === "active" && transaction.workspace_id === session.workspace_id
+  const review = transaction?.status === "awaiting_review" && transaction.change_set_id
+    ? getRuntimeWorkspaceChangeSet(transaction.change_set_id) : null;
+  const readable = transaction?.status === "active" || (review?.status === "pending"
+    && review.node_run_id === transaction?.transaction_id && review.session_id === owner
+    && review.workspace_binding_id === transaction?.workspace_binding_id && review.source_root === transaction?.source_root);
+  return transaction && readable && transaction.workspace_id === session.workspace_id
     && binding?.status === "active" && binding.binding_id === transaction.workspace_binding_id
     && binding.root_path === transaction.source_root ? transaction : null;
 }
@@ -1055,7 +1060,10 @@ export function readConversationSandboxFile(session: SessionRecord, relative: st
   if (!workspacePathAllowed(file.relative, "read", scopes)) throw new ConversationCodingError("workspace_scope_denied", "This generated file is outside the frozen read permissions.");
   const preview = inspectSandboxWorkspace(transaction.sandbox_root);
   const change = preview?.changes.find((item) => item.relative_path === file.relative);
-  const expectedSha256 = change?.after_sha256 || transaction.path_claims[file.relative]?.last_sha256;
+  // A pending review is frozen to its persisted digest, even if the sandbox is tampered with.
+  const expectedSha256 = transaction.status === "awaiting_review" && transaction.change_set_id
+    ? getRuntimeWorkspaceChangeSet(transaction.change_set_id)?.changes.find(item => item.relative_path === file.relative)?.after_sha256
+    : change?.after_sha256 || transaction.path_claims[file.relative]?.last_sha256;
   if (!expectedSha256 || preview?.blocked_reason) {
     throw new ConversationCodingError("workspace_file_unavailable", "This path is not a readable generated sandbox file.");
   }

@@ -16,14 +16,24 @@ export const USER_TASK_STATUS = Object.freeze({
   // working on them meanwhile (docs/146 U-24).
   changes_ready: Object.freeze({ label: "Changes ready to apply", tone: "info" }),
   paused: Object.freeze({ label: "Paused", tone: "warn" }),
+  partial_delivery: Object.freeze({ label: "Partial delivery", tone: "warn" }),
   completed: Object.freeze({ label: "Completed", tone: "success" }),
   failed: Object.freeze({ label: "Failed", tone: "danger" }),
   cancelled: Object.freeze({ label: "Cancelled", tone: "neutral" }),
 });
 
-export function userTaskStatus(key) {
+export function userTaskStatus(key, item = null) {
   const normalized = Object.hasOwn(USER_TASK_STATUS, key) ? key : "ready";
-  return { key: normalized, ...USER_TASK_STATUS[normalized] };
+  const status = USER_TASK_STATUS[normalized];
+  const missing = item?.agent_dag_partial_repair?.paths?.length ?? item?.agent_dag_missing_input_count;
+  const coverage = item?.agent_dag_research_coverage ?? taskDelivery(item)?.research_coverage;
+  const details = normalized === "partial_delivery" ? [
+    Number.isSafeInteger(missing) && missing > 0 ? `${missing} missing ${missing === 1 ? "file" : "files"}` : "",
+    Number.isSafeInteger(coverage?.verified) && Number.isSafeInteger(coverage?.total) && coverage.verified >= 0 && coverage.verified < coverage.total
+      ? `${coverage.verified}/${coverage.total} indicators verified` : "",
+  ].filter(Boolean) : [];
+  const label = [status.label, ...details].join(" · ");
+  return { key: normalized, ...status, label };
 }
 
 const RAW_STATUS_KEYS = new Map([
@@ -72,6 +82,22 @@ export function taskDagStatus(item) {
   return intent === "agent_dag_paused" ? "paused" : "";
 }
 
+export function taskDelivery(item) {
+  const dag = item?.agent_dag;
+  const metadata = item?.session?.metadata || item?.metadata;
+  const currentDagId = metadata?.latest_agent_dag_id || dag?.dag_id;
+  if (!currentDagId || (dag && dag.dag_id !== currentDagId)) return null;
+  const stored = metadata?.agent_dag_delivery || item?.agent_dag_delivery;
+  return dag?.aggregation?.delivery || item?.agent_dag_aggregation?.delivery ||
+    (stored?.dag_id === currentDagId ? stored : null);
+}
+
+export function hasPartialTaskDelivery(item) {
+  if (item?.agent_dag_partial_delivery === true) return true;
+  const delivery = taskDelivery(item);
+  return delivery?.status === "partial" && delivery.partial_accepted === true;
+}
+
 export function isTaskConversationAfterCompletedDag(detail) {
   const checkpoint = detail?.task_checkpoint;
   const dag = detail?.agent_dag;
@@ -115,6 +141,8 @@ export function createTaskUserStatusCache() {
         }
         if (currentKey === "in_progress") return userTaskStatusKeyFromRaw("running", hints);
       }
+      if ((!dagStatus || dagStatus === "completed") && currentKey === "completed" &&
+        !hints?.activeConversation && hasPartialTaskDelivery(currentDetail || item)) return "partial_delivery";
       if (dagStatus) return userTaskStatusKeyFromRaw(dagStatus, hints);
       if (hints?.activeConversation && currentKey === "in_progress") return currentKey;
       const cached = bySession.get(item?.session_id || "");

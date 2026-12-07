@@ -41,14 +41,65 @@ npm run bench -- --tasks path/to/tasks.jsonl --only id1,id2 --limit 10 --max-too
 ```
 
 Options: `--run-id`, `--output-root` (default `<repo>/output/bench`), `--max-tool-rounds`, `--require-delivery`.
+
+## Provider stream replay
+
+The Control Plane test suite replays recorded Chat Completions SSE chunks through the real conversation loop. It checks request order, the selected model, tool-result IDs, and that the runtime ran the tool and sent its result back. Replay is offline and uses a fixture credential.
+
+```powershell
+node --experimental-sqlite --import tsx --test test/provider-stream-replay.test.ts
+```
+
+With a verified connection and credentials available through the live benchmark configuration, record the synthetic clock scenario with explicit live usage enabled. The recorder stores request shape and response chunks under `output/provider-flow-recordings/` and rejects recognized credentials and private paths. Review the decoded response before adding a recording to the fixtures.
+
+```powershell
+$env:MY_MATE_LIVE_PROVIDER_MODEL = 'deepseek-flash'
+node --experimental-sqlite --import tsx scripts/bench/record-provider-stream.ts --allow-live
+```
 By default, a completed benchmark exits 0 even when tasks fail, so results can be collected.
 `--require-delivery` exits 1 if any task lacks verified delivery; the report is still written.
-Live mode copies one verified connection from `MY_MATE_LIVE_PROVIDER_SOURCE_DB` (default
+Live mode copies the selected verified connections from `MY_MATE_LIVE_PROVIDER_SOURCE_DB` (default
 `data/_storage/control-plane.sqlite3`, read-only) into an isolated data dir, like
 `scripts/live-prompt-cache-probe.ts`. Without `MY_MATE_LIVE_PROVIDER_API_KEY_ENV` the encrypted key
-needs `MY_MATE_PROVIDER_SECRET_KEY`.
+needs `MY_MATE_PROVIDER_SECRET_KEY`. The temporary profile is removed after the run.
+Test and setup commands receive an allowlist of host environment variables. The
+local suite checks that its original verification files are still present and unchanged.
+
+`--connections id1,id2` runs the same tasks, budget and frozen price catalog for
+each verified connection. The comparison report records task IDs, task digest,
+delivery rates and unavailable lanes. Use `--failover-to id2` with a single live
+primary to inject a local HTTP 503 before sending a primary request. A passing
+lane must call the fallback and deliver a verified patch. It requires two managed
+connections on distinct Provider origins. From the repository root on Windows:
+
+```powershell
+& ./apps/desktop/node_modules/.bin/electron.cmd ./apps/desktop/scripts/run-live-provider-probe.cjs --bench --suite local --connections deepseek,quya-api --require-delivery
+& ./apps/desktop/node_modules/.bin/electron.cmd ./apps/desktop/scripts/run-live-provider-probe.cjs --bench --suite local --connections deepseek --failover-to quya-api --only local-js-rename-api
+```
+
+Use `--pricing-catalog <path>` to freeze a versioned catalog and
+`--require-pricing` to fail a run with incomplete cost estimates. The repository
+includes a [DeepSeek public peak-rate snapshot](../../../../config/pricing/deepseek-public-peak-20261118.json)
+based on [DeepSeek's pricing page](https://api-docs.deepseek.com/quick_start/pricing/).
+Use it for comparable model-token estimates on that endpoint. Prices depend on
+the billing window and plan. Configure the applicable rates for other endpoints.
+
+`--suite memory-ab` runs paired live tasks with recall disabled and enabled.
+Each task uses a fresh session and a short-lived synthetic workspace convention
+so the treatment measures automatic recall independently of pinned memories. The
+verifier checks the applied file and emits a receipt only on a correct answer.
+The comparison records retrieval status, verified delivery, failed verification,
+token usage and time to first visible text for each arm. The default cases
+measure recall of seeded facts. Use `--only memory-rollout-rephrased` to run
+the rephrased rollout pair with its own seed.
+
+```powershell
+& ./apps/desktop/node_modules/.bin/electron.cmd ./apps/desktop/scripts/run-live-provider-probe.cjs --bench --suite memory-ab --connections deepseek --pricing-catalog config/pricing/deepseek-public-peak-20261118.json --require-pricing
+```
 
 ## Task format (JSON array/object or JSONL)
+
+The summary reports observed first-visible-output percentiles and duplicate tool execution after a recorded Provider switch. Each field has a sample count. A missing observation is represented by null.
 
 `instance_id`, `problem_statement`, one of `repo_path` (local dir, copied; a git dir with `base_commit`
 is cloned) or `repo` (git URL, requires `base_commit`), `test_command` (argv array), `fail_to_pass`,
@@ -94,7 +145,7 @@ test_failed, test_timeout, completion_incomplete, workspace_interrupted, interna
 interruptions are classified separately from provider failures. Completed model rounds report usage immediately, so a later
 interruption does not discard already reported tokens. Missing usage is `null`, not zero.
 `usage_status` is `reported`, `partial`, or `unavailable`; `usage_rounds` counts completed model rounds.
-`session_id` and `trace_id` locate the lifecycle trace in the run's data directory.
+`session_id` and `trace_id` correlate the lifecycle measurements captured in the result.
 Benchmark input tokens use a total that includes cache reads and writes. Anthropic's separate
 uncached/read/write counts are added once, using the completed round's actual protocol;
 OpenAI totals already include cached input. An unreported Anthropic component leaves the

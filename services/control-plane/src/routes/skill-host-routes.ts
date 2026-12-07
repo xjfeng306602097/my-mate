@@ -1,9 +1,12 @@
 import { getRequestAuthContext } from "../request-security.js";
+import { createHash } from "node:crypto";
 import { isPlainObject } from "../utils.js";
 import { recordSkillEvaluation } from "../skill-platform-store.js";
 import { getSkillHost, skillPermissionApprovalOptions } from "../skill-host.js";
 import { syncSkillLockfile, getSkillWorkspaceProfile, updateSkillWorkspaceProfile, getSkillLockfile, listSkillCatalogSources, upsertSkillCatalogSource, listSkillEvaluations } from "../skill-platform-store.js";
 import { scanSkillPackage } from "../skill-marketplace.js";
+import { isRemoteSkillCatalog, readRemoteSkillCatalog, validateRemoteSkillCatalog, withRemoteSkillPackage } from "../skill-remote-catalog.js";
+import type { safeWebRequest } from "../web-network.js";
 import { slugify } from "../utils.js";
 import { upsertSkill } from "../registry-store.js";
 import fs from "node:fs";
@@ -12,14 +15,20 @@ import { inspectHermesSkill } from "../skill-hermes-compat.js";
 import { getSingleParam, rejectGovernanceProtectedMutation } from "../app-helpers/request-helpers.js";
 import type { Express, Request, Response } from "express";
 
-export interface SkillHostRoutesDependencies {
+const catalogScopePrefix = (workspaceId: string) => `remote:${createHash("sha256").update(workspaceId).digest("hex")}:`;
 
+function accessibleCatalogs(workspaceId: string) {
+  const prefix = catalogScopePrefix(workspaceId);
+  return listSkillCatalogSources().filter(source => isRemoteSkillCatalog(source)
+    ? source.source_id.startsWith(prefix)
+    : !source.source_id.startsWith("remote:"));
+}
+
+export interface SkillHostRoutesDependencies {
+  remoteRequest?: typeof safeWebRequest;
 }
 
 export function registerSkillHostRoutes(app: Express, dependencies: SkillHostRoutesDependencies): void {
-  const {
-
-  } = dependencies;
 
   app.get("/api/skill-host/packages", (req: Request, res: Response) => {
     const context = getRequestAuthContext();
@@ -174,21 +183,60 @@ export function registerSkillHostRoutes(app: Express, dependencies: SkillHostRou
     catch (error) { return res.status(400).json({ code: "skill_rollback_failed", message: error instanceof Error ? error.message : "Skill rollback failed." }); }
   });
 
-  app.get("/api/skill-host/sources", (_req: Request, res: Response) => res.json({ items: listSkillCatalogSources() }));
+  app.get("/api/skill-host/sources", (_req: Request, res: Response) => res.json({
+    items: accessibleCatalogs(getRequestAuthContext()?.selected_workspace.workspace_id || "default"),
+  }));
   app.post("/api/skill-host/sources", (req: Request, res: Response) => {
     const body = isPlainObject(req.body) ? req.body : {};
     if (typeof body.source_id !== "string" || typeof body.name !== "string" || typeof body.location !== "string" || !["official", "directory", "http", "marketplace", "hermes"].includes(String(body.kind))) {
       return res.status(400).json({ code: "invalid_request", message: "A valid source id, name, kind, and location are required." });
     }
-    return res.status(201).json(upsertSkillCatalogSource(body as Parameters<typeof upsertSkillCatalogSource>[0]));
+    const source = body as Parameters<typeof upsertSkillCatalogSource>[0];
+    try {
+      if (isRemoteSkillCatalog(source)) {
+        const prefix = catalogScopePrefix(getRequestAuthContext()?.selected_workspace.workspace_id || "default");
+        const id = source.source_id.startsWith(prefix) ? source.source_id.slice(prefix.length) : source.source_id;
+        if (!/^[a-zA-Z0-9_-]{1,100}$/u.test(id) || !source.name.trim() || source.name.length > 160 ||
+          source.location.length > 2048 || typeof source.public_key !== "string" || source.public_key.length > 8192) {
+          throw new Error("A remote catalog requires a bounded name, source ID, HTTPS URL, and public key.");
+        }
+        validateRemoteSkillCatalog({ ...source, public_key: source.public_key });
+        return res.status(201).json(upsertSkillCatalogSource({ ...source, source_id: prefix + id }));
+      }
+      if (source.source_id.startsWith("remote:")) throw new Error("The remote catalog namespace is reserved.");
+      return res.status(201).json(upsertSkillCatalogSource(source));
+    } catch (error) {
+      return res.status(400).json({ code: "skill_source_invalid", message: error instanceof Error ? error.message : "Invalid Skill source." });
+    }
   });
 
-  app.post("/api/skill-host/marketplace/scan", (req: Request, res: Response) => {
+  app.get("/api/skill-host/sources/:sourceId/packages", async (req: Request, res: Response) => {
+    const workspaceId = getRequestAuthContext()?.selected_workspace.workspace_id || "default";
+    const source = accessibleCatalogs(workspaceId).find(item => item.enabled && item.source_id === getSingleParam(req.params.sourceId));
+    if (!source || !isRemoteSkillCatalog(source)) return res.status(404).json({ code: "skill_source_unavailable", message: "Remote Skill source not found." });
+    try {
+      const items = (await readRemoteSkillCatalog(source, dependencies.remoteRequest)).map(({ id, version, name, digest }) => ({ id, version, name, digest }));
+      return res.json({ items });
+    } catch (error) {
+      return res.status(400).json({ code: "skill_source_unavailable", message: error instanceof Error ? error.message : "Could not read the remote catalog." });
+    }
+  });
+
+  app.post("/api/skill-host/marketplace/scan", async (req: Request, res: Response) => {
     const workspaceId = getRequestAuthContext()?.selected_workspace.workspace_id || "default";
     const sourcePath = typeof req.body?.source_path === "string" ? req.body.source_path.trim() : "";
     const sourceId = typeof req.body?.source_id === "string" ? req.body.source_id.trim() : "";
-    const source = listSkillCatalogSources().find((item) => item.source_id === sourceId);
+    const source = accessibleCatalogs(workspaceId).find((item) => item.enabled && item.source_id === sourceId);
     if (sourceId && !source) return res.status(400).json({ code: "skill_source_unavailable", message: "The selected Skill source is unavailable." });
+    if (source && isRemoteSkillCatalog(source)) {
+      try {
+        return await withRemoteSkillPackage(source, sourcePath, (root, scan) => res.json({
+          ...scan, permission_delta: scan.installable ? getSkillHost().installPermissionDelta(workspaceId, root) : null,
+        }), dependencies.remoteRequest);
+      } catch (error) {
+        return res.status(400).json({ code: "skill_scan_failed", message: error instanceof Error ? error.message : "Skill scan failed." });
+      }
+    }
     if (source) {
       try {
         const sourceRoot = fs.realpathSync(path.resolve(source.location));
@@ -206,30 +254,42 @@ export function registerSkillHostRoutes(app: Express, dependencies: SkillHostRou
     catch (error) { return res.status(400).json({ code: "skill_scan_failed", message: error instanceof Error ? error.message : "Skill scan failed." }); }
   });
 
-  app.post("/api/skill-host/marketplace/install", (req: Request, res: Response) => {
+  app.post("/api/skill-host/marketplace/install", async (req: Request, res: Response) => {
     const workspaceId = getRequestAuthContext()?.selected_workspace.workspace_id || "default";
     const sourcePath = typeof req.body?.source_path === "string" ? req.body.source_path.trim() : "";
     const sourceId = typeof req.body?.source_id === "string" ? req.body.source_id.trim() : "";
-    const source = listSkillCatalogSources().find((item) => item.source_id === sourceId && item.enabled);
+    const source = accessibleCatalogs(workspaceId).find((item) => item.source_id === sourceId && item.enabled);
     if (!source) return res.status(400).json({ code: "skill_source_unavailable", message: "An enabled Skill source is required." });
+    const remote = isRemoteSkillCatalog(source);
+    const expectedDigest = typeof req.body?.expected_package_digest === "string" ? req.body.expected_package_digest : undefined;
+    const install = (root: string, scan: ReturnType<typeof scanSkillPackage>) => {
+      if (remote && !accessibleCatalogs(workspaceId).some(item => item.enabled && item.source_id === sourceId &&
+        item.location === source.location && item.public_key === source.public_key)) {
+        return res.status(409).json({ code: "skill_source_changed", message: "The remote catalog changed. Refresh and review it again." });
+      }
+      if (!scan.installable) return res.status(422).json({ code: "skill_scan_blocked", message: "Skill package did not pass quarantine scanning.", scan });
+      if (remote && expectedDigest !== scan.package_digest) {
+        return res.status(409).json({ code: "skill_package_changed", message: "Scan and review the current package before installing.", scan });
+      }
+      const permissionDelta = getSkillHost().installPermissionDelta(workspaceId, root);
+      if (permissionDelta.requires_review && req.body?.approve_permission_delta !== true) {
+        return res.status(409).json({ code: "skill_permission_delta_review_required", message: "Skill upgrade adds permissions or executable surface.", scan, permission_delta: permissionDelta });
+      }
+      return res.status(201).json({
+        item: getSkillHost().install(workspaceId, root, { source: "marketplace", sourceId, ...skillPermissionApprovalOptions(req.body, getRequestAuthContext()?.principal.principal_id), expectedPackageDigest: expectedDigest }),
+        scan,
+        permission_delta: permissionDelta,
+      });
+    };
     try {
+      if (remote) return await withRemoteSkillPackage(source, sourcePath, install, dependencies.remoteRequest);
       const sourceRoot = fs.realpathSync(path.resolve(source.location));
       const packageRoot = fs.realpathSync(path.resolve(sourcePath));
       const relative = path.relative(sourceRoot, packageRoot);
       if (relative.startsWith("..") || path.isAbsolute(relative)) {
         return res.status(400).json({ code: "skill_source_path_mismatch", message: "The package path is outside the selected local Skill source." });
       }
-      const scan = scanSkillPackage(sourcePath, source.public_key);
-      if (!scan.installable) return res.status(422).json({ code: "skill_scan_blocked", message: "Skill package did not pass quarantine scanning.", scan });
-      const permissionDelta = getSkillHost().installPermissionDelta(workspaceId, sourcePath);
-      if (permissionDelta.requires_review && req.body?.approve_permission_delta !== true) {
-        return res.status(409).json({ code: "skill_permission_delta_review_required", message: "Skill upgrade adds permissions or executable surface.", scan, permission_delta: permissionDelta });
-      }
-      return res.status(201).json({
-        item: getSkillHost().install(workspaceId, sourcePath, { source: "marketplace", sourceId, ...skillPermissionApprovalOptions(req.body, getRequestAuthContext()?.principal.principal_id), expectedPackageDigest: req.body?.expected_package_digest as string | undefined }),
-        scan,
-        permission_delta: permissionDelta,
-      });
+      return install(packageRoot, scanSkillPackage(packageRoot, source.public_key));
     } catch (error) { return res.status(400).json({ code: "skill_marketplace_install_failed", message: error instanceof Error ? error.message : "Skill installation failed." }); }
   });
 

@@ -8,47 +8,44 @@ import { getAgentFactory } from "./agent-factory.js";
 import { listConversationActions } from "./conversation-action-store.js";
 import { appendAgentRunEvent } from "./agent-run-event-store.js";
 import { appendAgentDagEvent } from "./agent-dag-event-store.js";
-import { workspaceScopesForSession } from "./conversation-tools.js";
 import { conversationWorkspaceSessionId } from "./conversation-coding-workspace.js";
 import { createSession, getSession, saveSession } from "./session-store.js";
 import { lifecycleEvent, traceFailure, withLifecycleSpan, withSessionLifecycleContext } from "./lifecycle-tracing.js";
 import { getLatestTaskCheckpoint, getTaskCheckpointSessionAggregate, transitionTaskCheckpoint } from "./task-checkpoint-store.js";
 import { listSessionMessages } from "./session-message-store.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
-import type { AgentDagNode, AgentDagRecord, AgentDependencyResultBundle, AgentRunRecord, AgentTaskRecord } from "./types.js";
+import type { AgentDagNode, AgentDagRecord, AgentRunRecord, AgentTaskRecord } from "./types.js";
+import { textHarness } from "./agent-execution-route.js";
 import { isPlainObject, nowIso } from "./utils.js";
-import { assertContractValue, normalizeContractSchema } from "./dag-state-contract.js";
-import { requiredTextDownloadExtension } from "./agent-task-file-contract.js";
+import { assertContractValue } from "./dag-state-contract.js";
 import { assertDelegationCapabilitySelection } from "./delegation-capabilities.js";
 import { acquireAgentDagLease, assertAgentDagLeaseFence, DEFAULT_AGENT_DAG_LEASE_TTL_MS, releaseAgentDagLease, type AgentDagExecutionLease } from "./agent-dag-lease-store.js";
 import { acquireWorkflowAuthorityClaim, assertWorkflowAuthorityClaimFence, type WorkflowAuthorityClaim } from "./workflow-authority-store.js";
 import { recordDagLeaseConflict } from "./control-plane-metrics.js";
 import { summarizeReasoningProgress } from "./reasoning-progress.js";
 import { validateDependencyResultBinding } from "./dependency-result-content.js";
-import { taskExecutionPurpose, taskOutputTokenBudget } from "./agent-task-execution-policy.js";
+import { isUpstreamResultConsumer, taskExecutionPurpose, taskOutputTokenBudget } from "./agent-task-execution-policy.js";
 import { executionCostCalibrationProfile } from "./agent-execution-cost.js";
-import { consumeAgentTaskInstructions, pendingAgentTaskInstructions, supersedeCoordinationSteering } from "./agent-task-instruction-store.js";
-import { inheritedTaskSources, nodeExecutionContractPrompt, projectInheritedDependencyBundle, taskContextPrompt } from "./agent-task-context.js";
-import { dependencySelectionSource } from "./agent-dependency-processing.js";
-import { dependencySelections } from "./agent-dependency-contract.js";
+import { pendingAgentTaskInstructions, supersedeCoordinationSteering } from "./agent-task-instruction-store.js";
 import { isProviderTransportInterruption, taskBusinessProgressKey } from "./agent-task-progress.js";
-import { artifactRecoveryContractDigest, canResumePreparedArtifact, preparedArtifactAction } from "./conversation-artifact-recovery.js";
+import { researchResultSummary } from "./research-findings.js";
 import { bindAgentDagBudgetReservation, enrichAgentDagBudgetDispatchBinding, dispatchAgentDagBudgetReservation, type AgentDagDispatchBinding, type AgentDagBudgetReservation } from "./agent-dag-budget-store.js";
-import { reviewerOutputContract } from "./agent-reviewer-contract.js";
-import { runtimeNodeStatePath } from "./dag-definition-runtime-adapter.js";
 import { assertAgentTurnDispatcherContract, assertAgentTurnDispatcherDagCapabilities, assertAgentTurnDispatcherExecutionBoundary, InProcessAgentTurnDispatcher, type AgentTurnDispatcher } from "./agent-turn-dispatcher.js";
-import { WRITE_TOOLS, ARTIFACT_AUTHORIZATION_GATE_CATEGORY, RUNTIME_BUDGET_ABORT_CODE, COMPLETION_CONTRACT_GATE_CATEGORY, LOOP_LIMIT_GATE_CATEGORY, TRANSPORT_RETRY_BACKOFF_SECONDS, WORKSPACE_AUTHORIZATION_ERROR_CODES, RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES, isManualPauseSignal, signalCode, abortAwareTurn, activeLeaseFence, repairAgentDagTerminalEvent, abortActiveDagTree, assertCurrentDagLease, assertCurrentWorkflowAuthority, resultText, assertChildTurnDidNotFail, updateSubAgentSessionLifecycle } from "./agent-dag-runtime-shared.js";
-import { artifactReferences, workspaceFileArtifacts, allowedTools, runtimeCapabilityPrompt, completionFeedbackPrompt, workspaceWriteAuthorizedForDag, nodeNeedsWorkspaceAuthorization } from "./agent-dag-task-context.js";
+import { ARTIFACT_AUTHORIZATION_GATE_CATEGORY, WORKSPACE_RUNTIME_GATE_CATEGORY, RUNTIME_BUDGET_ABORT_CODE, COMPLETION_CONTRACT_GATE_CATEGORY, LOOP_LIMIT_GATE_CATEGORY, TRANSPORT_RETRY_BACKOFF_SECONDS, WORKSPACE_AUTHORIZATION_ERROR_CODES, RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES, isManualPauseSignal, signalCode, abortAwareTurn, activeLeaseFence, repairAgentDagTerminalEvent, abortActiveDagTree, assertCurrentDagLease, assertCurrentWorkflowAuthority, resultText, assertChildTurnDidNotFail, updateSubAgentSessionLifecycle } from "./agent-dag-runtime-shared.js";
+import { artifactReferences, workspaceFileArtifacts, allowedTools, workspaceWriteAuthorizedForDag, nodeNeedsWorkspaceAuthorization } from "./agent-dag-task-context.js";
 import { valueAtPath, assignAtPath, projectNodeStateOutput, evaluateCondition, classifyAgentDagExecutionFailure } from "./agent-dag-routing.js";
-import { waitForChildTurnRelease, parseJsonObject, parseTerminalJsonObject, parseExpectedOutput, parseReviewerOutput, conversationActionsAcross, nodeExecutionSessionIds, nodeEvidenceRefs, assertExecutionEvidence, completionGateExplanation, completionRecoveryReason, citationOnlyCompletionIssue, completionRecoveryPrompt, agentWebTools, taskFileInstructions, expectedTaskArtifacts, completionContextForAgentTask, completionAttemptLimit, completionNoProgressLimit, assessNodeCompletion, WorkspaceRecoveryEvidence, workspaceFailureForSession, workspaceRuntimeFailureForSession, executionEvidenceForSession } from "./agent-dag-completion.js";
-import { resultBindingError, completedResultIdForPin, bindReviewerResults, reviewerEvidenceBundle, jsonByteLength, dependencyResultManifestBundle, bindDependencyResults, reviewedTaskIds } from "./agent-dag-dependencies.js";
+import { waitForChildTurnRelease, parseJsonObject, parseTerminalJsonObject, parseExpectedOutput, parseReviewerOutput, conversationActionsAcross, nodeExecutionSessionIds, nodeEvidenceRefs, assertExecutionEvidence, completionGateExplanation, completionRecoveryReason, citationOnlyCompletionIssue, researchFormatOnlyCompletionIssue, completionRecoveryPrompt, agentWebTools, completionContextForAgentTask, completionAttemptLimit, completionNoProgressLimit, assessNodeCompletion, WorkspaceRecoveryEvidence, workspaceFailureForSession, workspaceRuntimeFailureForSession, executionEvidenceForSession, upstreamEvidenceGaps, assessUpstreamResearchCoverage } from "./agent-dag-completion.js";
+import { resultBindingError, completedResultIdForPin, bindReviewerResults, bindDependencyResults, reviewedTaskIds } from "./agent-dag-dependencies.js";
 import { agentEvidenceMode } from "./agent-dag-acceptance.js";
-import { appendDagNodeEvent, nodeExecutionInput, captureDagNodeEvidence, requiresAgentExecution, workerDependencyBundleValidationError } from "./agent-dag-scheduler.js";
+import { appendDagNodeEvent, nodeExecutionInput, captureDagNodeEvidence, requiresAgentExecution } from "./agent-dag-scheduler.js";
 import { ControlledLoopRuntimeState, controlledLoopConfig, controlledLoopState, loopUsage, AgentRunUsageProjection, usageCostStatus, projectedAgentRunUsage, reconcileAgentDagUsage, controlledLoopLimit } from "./agent-dag-usage-loop.js";
 import { fanoutConfig, materializeAgentDagFanout, latestMainAgentRun, rootSessionIdForDag, workflowAuthorityKeyForDag } from "./agent-dag-fanout.js";
 import { ensureWorkspaceAuthorizationGate, ensureWorkspaceRuntimeGate, pauseNodeForRuntimeBudget, ensureProviderConfigurationGate } from "./agent-dag-gates.js";
 import type { AgentDagRunnerHost, AgentDagRunnerOptions } from "./agent-dag-host.js";
 import { runOwnedDag } from "./agent-dag-dispatch-loop.js";
+import { prepareNodeDispatchPrompt } from "./agent-dag-node-prompt.js";
+import { assessSoftCompletionHeal } from "./agent-dag-soft-heal.js";
+import { evaluateNodeToolLoopEfficiency, maxConsecutiveWebFailures } from "./agent-dag-context-compactor.js";
 export { usableWebEvidence, supersededActiveAgentRuns, repairAgentDagTerminalEvent } from "./agent-dag-runtime-shared.js";
 export { isProviderConfigurationBlock, classifyAgentDagExecutionFailure } from "./agent-dag-routing.js";
 export { completionGateExplanation, semanticResultFailure, durableArtifactSatisfiesInterruptedCompletion, documentArtifactContractIssues, artifactValidationContractIssues, textArtifactContractIssues } from "./agent-dag-completion.js";
@@ -63,6 +60,7 @@ const REASONING_DELTA_FLUSH_CHARS = 1_200;
 
 export class AgentDagRunner {
   private readonly running = new Set<string>();
+  private readonly activeDags = new Map<string, AgentDagRecord>();
   private readonly wakeups = new Map<string, () => void>();
   private readonly pendingWakeups = new Set<string>();
   private readonly controllers = new Map<string, AbortController>();
@@ -126,6 +124,11 @@ export class AgentDagRunner {
 
   constructor(private readonly options: AgentDagRunnerOptions) {
     this.turnDispatcher = options.turnDispatcher || new InProcessAgentTurnDispatcher(options.turnHandler);
+    if (options.workerTurnDispatcher) {
+      assertAgentTurnDispatcherContract(options.workerTurnDispatcher);
+      assertAgentTurnDispatcherExecutionBoundary(options.workerTurnDispatcher, "runtime-worker");
+      assertAgentTurnDispatcherDagCapabilities(options.workerTurnDispatcher);
+    }
     assertAgentTurnDispatcherContract(this.turnDispatcher);
     if (options.requiredExecutionBoundary) {
       assertAgentTurnDispatcherExecutionBoundary(
@@ -144,6 +147,7 @@ export class AgentDagRunner {
       leaseTtlMs: this.leaseTtlMs,
       turnDispatcher: this.turnDispatcher,
       running: this.running,
+      activeDags: this.activeDags,
       wakeups: this.wakeups,
       pendingWakeups: this.pendingWakeups,
       controllers: this.controllers,
@@ -196,6 +200,17 @@ export class AgentDagRunner {
     return cancelled;
   }
 
+  private syncActiveDagInMemory(updated: AgentDagRecord): void {
+    const liveDag = this.activeDags.get(updated.dag_id);
+    if (!liveDag || liveDag === updated) return;
+    const existingNodes = new Map(liveDag.nodes.map((candidate) => [candidate.node_id, candidate]));
+    const nodes = updated.nodes.map((candidate) => {
+      const existing = existingNodes.get(candidate.node_id);
+      return existing ? Object.assign(existing, candidate) : candidate;
+    });
+    Object.assign(liveDag, updated, { nodes });
+  }
+
   interruptTask(input: { workspaceId: string; dagId: string; taskId: string; mode: "pause" | "cancel"; reason: string }): AgentDagRecord {
     const dag = getAgentDag(input.workspaceId, input.dagId);
     const task = getAgentTask(input.workspaceId, input.taskId);
@@ -209,14 +224,28 @@ export class AgentDagRunner {
       node.status = task.status;
       node.metadata = { ...node.metadata, subagent_control: input.mode, subagent_control_reason: input.reason, subagent_control_at: nowIso() };
       saveAgentTask(task, { recovery: true });
-      this.saveDag(dag, { recovery: true });
+      const saved = this.saveDag(dag, { recovery: true });
+      this.syncActiveDagInMemory(saved);
       appendAgentMessage({ workspaceId: input.workspaceId, dagId: dag.dag_id, taskId: task.task_id,
         messageType: input.mode === "cancel" ? "task.cancel" : "task.blocked", correlationId: task.task_id,
         idempotencyKey: `${code}:${task.task_id}:${node.metadata.execution_generation || 0}`,
         payload: { reason: input.reason, targeted: true }, artifactRefs: [] });
     });
     this.taskControllers.get(task.task_id)?.abort(Object.assign(new Error(input.reason), { code }));
+    if (this.running.has(dag.dag_id)) {
+      this.pendingWakeups.add(dag.dag_id);
+      this.wakeups.get(dag.dag_id)?.();
+    }
     return dag;
+  }
+
+  steerInterruptTask(input: { workspaceId: string; dagId: string; taskId: string; reason: string }): boolean {
+    const controller = this.taskControllers.get(input.taskId);
+    if (!controller || controller.signal.aborted) return false;
+    controller.abort(Object.assign(new Error(input.reason || "Interrupted to apply steering instruction."), {
+      code: "subagent_steering_interrupt",
+    }));
+    return true;
   }
 
   resumeTask(input: { workspaceId: string; dagId: string; taskId: string; reason: string }): AgentDagRecord {
@@ -259,8 +288,13 @@ export class AgentDagRunner {
       invalidateDependencyResultBindingsForRevision(dag, new Set([node.node_id]));
       if (dag.status === "failed" || dag.status === "waiting_human") dag.status = "ready";
       saveAgentTask(task, { recovery: true });
-      this.saveDag(dag, { recovery: true });
+      const saved = this.saveDag(dag, { recovery: true });
+      this.syncActiveDagInMemory(saved);
     });
+    if (this.running.has(dag.dag_id)) {
+      this.pendingWakeups.add(dag.dag_id);
+      this.wakeups.get(dag.dag_id)?.();
+    }
     return dag;
   }
 
@@ -325,16 +359,23 @@ export class AgentDagRunner {
     });
   }
 
-  async run(input: { workspaceId: string; dagId: string }): Promise<Record<string, unknown>> {
+  isRunning(dagId: string): boolean {
+    return this.running.has(dagId);
+  }
+
+  async run(input: { workspaceId: string; dagId: string; wakeup?: boolean }): Promise<Record<string, unknown>> {
     const dag = getAgentDag(input.workspaceId, input.dagId);
     const session = dag ? getSession(dag.session_id) : null;
     return session ? withSessionLifecycleContext(session, () => this.runTraced(input)) : this.runTraced(input);
   }
 
-  private async runTraced(input: { workspaceId: string; dagId: string }): Promise<Record<string, unknown>> {
+  private async runTraced(input: { workspaceId: string; dagId: string; wakeup?: boolean }): Promise<Record<string, unknown>> {
     const dag = getAgentDag(input.workspaceId, input.dagId);
     if (!dag) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
     if (this.running.has(dag.dag_id)) {
+      if (input.wakeup === false) {
+        return { ok: true, dag_id: dag.dag_id, status: dag.status, already_running: true, wakeup_requested: false };
+      }
       this.pendingWakeups.add(dag.dag_id);
       this.wakeups.get(dag.dag_id)?.();
       return { ok: true, dag_id: dag.dag_id, status: dag.status, already_running: true, wakeup_requested: true };
@@ -388,6 +429,10 @@ export class AgentDagRunner {
     node = dag.nodes.find((candidate) => candidate.node_id === node.node_id) || node;
     const task = getAgentTask(dag.workspace_id, node.task_id);
     if (!task || task.status === "cancelled") return;
+    const harness = textHarness(task.binding_snapshot);
+    const turnDispatcher = harness === "deepseek-harness"
+      ? this.options.workerTurnDispatcher ?? this.turnDispatcher
+      : this.turnDispatcher;
     const queuedAt = String(node.metadata.retry_scheduled_at || node.metadata.retried_at || task.created_at);
     lifecycleEvent("my_mate.node.dequeued", { "my_mate.queue_duration_ms": Math.max(0, Date.now() - Date.parse(queuedAt)) });
     const requestedOrigin = typeof node.metadata.next_execution_origin === "string" ? node.metadata.next_execution_origin : null;
@@ -398,13 +443,14 @@ export class AgentDagRunner {
     // must fail closed if a Skill or plugin was replaced after the snapshot.
     try {
       assertDelegationCapabilitySelection(task.binding_snapshot, dag.workspace_id);
+      if (harness === "deepseek-harness") assertAgentTurnDispatcherExecutionBoundary(turnDispatcher, "runtime-worker");
       if (node.role === "reviewer") bindReviewerResults(dag, node, reviewedTaskIds(task, dag, node));
       if (requiresAgentExecution(node) && node.depends_on.length && !task.binding_snapshot.tool_policy.denied_tools.includes("agent_dependency_result_read") &&
-        this.turnDispatcher.capabilities.dependency_result_reader !== true && this.turnDispatcher.capabilities.dependency_result_inline !== true) {
-        throw Object.assign(new Error(`Agent turn dispatcher ${this.turnDispatcher.kind} cannot read pinned dependency results.`), {
+        turnDispatcher.capabilities.dependency_result_reader !== true && turnDispatcher.capabilities.dependency_result_inline !== true) {
+        throw Object.assign(new Error(`Agent turn dispatcher ${turnDispatcher.kind} cannot read pinned dependency results.`), {
           code: "agent_dependency_result_reader_capability_unavailable",
-          dispatcher_kind: this.turnDispatcher.kind,
-          execution_boundary: this.turnDispatcher.executionBoundary,
+          dispatcher_kind: turnDispatcher.kind,
+          execution_boundary: turnDispatcher.executionBoundary,
         });
       }
       const { next_execution_origin: _nextExecutionOrigin, ...previousMetadata } = node.metadata;
@@ -430,6 +476,90 @@ export class AgentDagRunner {
       appendDagNodeEvent({ dag, node, type: "node.failed", payload: { error_code: errorCode, message: failure.message, preflight_validation: true } });
       this.saveDag(dag, { recovery: true });
       return;
+    }
+    const waitsForVerifiedResearch = ["synthesis", "integration"].includes(taskExecutionPurpose(node));
+    if (waitsForVerifiedResearch && isUpstreamResultConsumer(node) && !completionContextForAgentTask(task, dag, node).requires_web_evidence) {
+      const { unverified } = upstreamEvidenceGaps(dag, node);
+      if (unverified.length) {
+        runJsonStorageTransaction(() => {
+          const prompt = `Research still needs verified Web sources: ${unverified.map(dependency => dependency.name).join(", ")}. Retry those research steps, with any additional sources you can provide. Report generation has not started.`;
+          const gate = createAgentDagGate({
+            dag, node, task, config: {
+              gate_type: "input", category: COMPLETION_CONTRACT_GATE_CATEGORY, prompt, auto_resume: true,
+              input_schema: { type: "object", properties: { decision: { enum: ["continue", "stop"] } }, required: ["decision"] },
+            },
+          });
+          node.status = "blocked";
+          task.status = "blocked";
+          node.metadata = { ...node.metadata, completion_limit_gate_id: gate.gate_id, completion_limit_reason: "unverified_upstream_research", completion_contract_issues: [prompt], recovery_reason: "web_evidence_unusable" };
+          saveAgentTask(task);
+          appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, prompt, recovery_reason: "web_evidence_unusable" } });
+          this.saveDag(dag);
+        });
+        return;
+      }
+      const coverage = assessUpstreamResearchCoverage(dag, node);
+      if (coverage.total_requirements > 0) {
+        node.metadata = {
+          ...node.metadata,
+          upstream_research_coverage: {
+            verified: coverage.verified_requirements,
+            total: coverage.total_requirements,
+            coverage_ratio: coverage.coverage_ratio,
+            nodes: coverage.nodes,
+          },
+        };
+      }
+      if (coverage.gate_required) {
+        runJsonStorageTransaction(() => {
+          const prompt = `${coverage.reason} Report generation has not started. Choose retry_gaps (re-run only incomplete research nodes with optional source hints), proceed_with_gaps (continue synthesis and explicitly disclose the gaps), or stop.`;
+          const gate = createAgentDagGate({
+            dag, node, task, config: {
+              gate_type: "input",
+              category: COMPLETION_CONTRACT_GATE_CATEGORY,
+              prompt,
+              auto_resume: true,
+              input_schema: {
+                type: "object",
+                properties: {
+                  decision: { enum: ["retry_gaps", "proceed_with_gaps", "stop"] },
+                  feedback: { type: "string" },
+                },
+                required: ["decision"],
+              },
+            },
+          });
+          node.status = "blocked";
+          task.status = "blocked";
+          node.metadata = {
+            ...node.metadata,
+            completion_limit_gate_id: gate.gate_id,
+            completion_limit_reason: "upstream_research_coverage_gap",
+            completion_contract_issues: [prompt],
+            recovery_reason: "upstream_research_coverage_gap",
+          };
+          saveAgentTask(task);
+          appendDagNodeEvent({
+            dag,
+            node,
+            type: "node.waiting_human",
+            payload: {
+              gate_id: gate.gate_id,
+              prompt,
+              recovery_reason: "upstream_research_coverage_gap",
+              coverage: {
+                verified: coverage.verified_requirements,
+                total: coverage.total_requirements,
+                coverage_ratio: coverage.coverage_ratio,
+                zero_coverage_node_ids: coverage.zero_coverage_nodes.map((item) => item.node_id),
+                incomplete_node_ids: coverage.incomplete_nodes.map((item) => item.node_id),
+              },
+            },
+          });
+          this.saveDag(dag);
+        });
+        return;
+      }
     }
     const orchestrationEvent = appendDagNodeEvent({
       dag,
@@ -560,7 +690,10 @@ export class AgentDagRunner {
       });
     }
     node.status = "running";
-    const { retry_not_before: _retryNotBefore, ...nodeMetadata } = node.metadata;
+    const steeringResumeRunId = typeof node.metadata.steering_resume_run_id === "string"
+      ? node.metadata.steering_resume_run_id
+      : null;
+    const { retry_not_before: _retryNotBefore, steering_resume_run_id: _steeringResumeRunId, ...nodeMetadata } = node.metadata;
     node.metadata = { ...nodeMetadata, attempt_started_at: nowIso() };
     task.status = "running";
     const previousRuns = listAgentRuns(dag.workspace_id)
@@ -593,14 +726,20 @@ export class AgentDagRunner {
       } catch { return false; }
     }) : undefined;
     const recoveryRun = reattachRun || previousRuns.find((run) => run.session_id && run.agent_run_id === node.metadata.human_input_resume_run_id) || previousRuns.find((run) => run.session_id && run.agent_run_id === node.metadata.tool_budget_resume_run_id) ||
-      previousRuns.find((run) => run.session_id && run.agent_run_id === node.metadata.workspace_runtime_resume_run_id) || recoveredDecisionRun ||
+      previousRuns.find((run) => run.session_id && run.agent_run_id === node.metadata.workspace_runtime_resume_run_id) ||
+      (steeringResumeRunId ? previousRuns.find((run) => run.session_id && run.agent_run_id === steeringResumeRunId) : null) ||
+      recoveredDecisionRun ||
       previousRuns.find((run) => run.session_id && run.agent_run_id === node.metadata.completion_resume_run_id) ||
       explicitRetryRun ||
-      (previousRuns[0]?.error_code === "agent_dag_paused" ? previousRuns[0] : null) || (executionOrigin === "replay"
+      (previousRuns[0]?.error_code === "agent_dag_paused" || previousRuns[0]?.error_code === "subagent_steering_interrupt" ? previousRuns[0] : null) || (executionOrigin === "replay"
       ? previousRuns.find((run) => run.session_id && run.error_code === "agent_dag_lease_lost")
       : null);
     const ordinaryCompletion = !controlledLoopConfig(node);
     const completionContinuation = Boolean(recoveryRun && recoveryRun.agent_run_id === node.metadata.completion_resume_run_id);
+    const steeringContinuation = Boolean(recoveryRun && (
+      (steeringResumeRunId && recoveryRun.agent_run_id === steeringResumeRunId) ||
+      recoveryRun.error_code === "subagent_steering_interrupt"
+    ));
     const toolBudgetContinuation = Boolean(recoveryRun && recoveryRun.agent_run_id === node.metadata.tool_budget_resume_run_id);
     const resumedToolRounds = ordinaryCompletion || toolBudgetContinuation
       ? Math.max(0, Number(node.metadata.tool_budget_consumed_rounds || 0)) : 0;
@@ -620,7 +759,7 @@ export class AgentDagRunner {
           this.saveDag(dag, { recovery: true });
           return reattachRun;
         }
-        const createdRun = createAgentRun({ workspaceId: dag.workspace_id, kind: node.role === "reviewer" ? "review" : "delegation", bindingSnapshot: task.binding_snapshot, workflowRunId: dag.dag_id, nodeRunId: node.node_id, parentAgentRunId: parentRun?.agent_run_id || null, attempt, executionOrigin, metadata: { agent_task_id: task.task_id, dag_id: dag.dag_id, agent_dag_id: dag.dag_id, orchestration_event_id: orchestrationEvent.event_id, execution_origin: executionOrigin, execution_generation: node.metadata.execution_generation, depth: task.depth, node_id: node.node_id, node_name: node.name, agent_role: node.role, execution_purpose: taskExecutionPurpose(node), cost_calibration: executionCostCalibrationProfile({ node }), ...(taskExecutionPurpose(node) === "synthesis" ? { orchestration_phase: "reduce" } : {}), execution_boundary: this.turnDispatcher.executionBoundary, turn_dispatcher: this.turnDispatcher.kind, agent_turn_contract_version: this.turnDispatcher.contractVersion, turn_capabilities: this.turnDispatcher.capabilities } });
+        const createdRun = createAgentRun({ workspaceId: dag.workspace_id, kind: node.role === "reviewer" ? "review" : "delegation", bindingSnapshot: task.binding_snapshot, workflowRunId: dag.dag_id, nodeRunId: node.node_id, parentAgentRunId: parentRun?.agent_run_id || null, attempt, executionOrigin, metadata: { agent_task_id: task.task_id, dag_id: dag.dag_id, agent_dag_id: dag.dag_id, orchestration_event_id: orchestrationEvent.event_id, execution_origin: executionOrigin, execution_generation: node.metadata.execution_generation, depth: task.depth, node_id: node.node_id, node_name: node.name, agent_role: node.role, execution_purpose: taskExecutionPurpose(node), cost_calibration: executionCostCalibrationProfile({ node }), ...(taskExecutionPurpose(node) === "synthesis" ? { orchestration_phase: "reduce" } : {}), execution_boundary: turnDispatcher.executionBoundary, turn_dispatcher: turnDispatcher.kind, agent_turn_contract_version: turnDispatcher.contractVersion, turn_capabilities: turnDispatcher.capabilities } });
         task.assigned_agent_run_id = createdRun.agent_run_id;
         saveAgentTask(task);
         dag.budget_usage.agent_runs += 1;
@@ -631,7 +770,7 @@ export class AgentDagRunner {
     const startedAt = Date.now();
     let usedToolRounds = 0;
     let usedTokens = 0;
-    let usedEstimatedCostUsd = 0;
+    let usedEstimatedCostUsd: number | null = null;
     let subAgentSessionId: string | null = null;
     let budgetDispatchBinding: AgentDagDispatchBinding | null = null;
     let ownershipLost = false;
@@ -713,7 +852,7 @@ export class AgentDagRunner {
       getAgentFactory().fromBinding(task.binding_snapshot);
       if (recoveryRun && (!recoverySession || recoverySession.workspace_id !== dag.workspace_id ||
         recoverySession.metadata.agent_task_id !== task.task_id ||
-        recoverySession.metadata.execution_boundary !== this.turnDispatcher.executionBoundary)) {
+        recoverySession.metadata.execution_boundary !== turnDispatcher.executionBoundary)) {
         throw Object.assign(new Error("The interrupted Agent child Session no longer matches its execution boundary."), {
           code: "agent_dag_recovery_context_mismatch",
         });
@@ -727,7 +866,13 @@ export class AgentDagRunner {
         && Date.parse(String((pauseCheckpoint as Record<string, unknown>).resumed_at || "")) >= Date.parse(recoveryCheckpoint.updated_at));
       const runtimeContinuation = recoveryRun?.agent_run_id === node.metadata.workspace_runtime_resume_run_id;
       if (recoveryCheckpoint?.status === "completed" && recoveryRun !== recoveredDecisionRun && (completionContinuation ||
-        runtimeContinuation || toolBudgetContinuation)) recoveryCheckpoint = null;
+        runtimeContinuation || toolBudgetContinuation || steeringContinuation)) recoveryCheckpoint = null;
+      if (steeringContinuation && recoveryCheckpoint && ["waiting_human", "in_progress"].includes(recoveryCheckpoint.status)) {
+        recoveryCheckpoint = transitionTaskCheckpoint(recoveryCheckpoint, {
+          status: "resumable", reason: "manual_resume", autoResumeEligible: true,
+          detail: "Resuming the subagent conversation to apply the queued steering instruction.",
+        });
+      }
       if (runtimeContinuation && recoveryCheckpoint?.status === "waiting_human") {
         recoveryCheckpoint = transitionTaskCheckpoint(recoveryCheckpoint, {
           status: "resumable", reason: "workspace_interrupted", detail: "The authorized DAG runtime recovery resumes the original child turn.",
@@ -743,7 +888,7 @@ export class AgentDagRunner {
           detail: "The user explicitly retried this DAG step; unresolved tool authorization is still required.",
         });
       }
-      if (recoveryCheckpoint && ((recoveryCheckpoint.reason === "manual_interrupt" && recoveryRun?.error_code !== "agent_dag_paused") ||
+      if (recoveryCheckpoint && ((recoveryCheckpoint.reason === "manual_interrupt" && recoveryRun?.error_code !== "agent_dag_paused" && recoveryRun?.error_code !== "subagent_steering_interrupt") ||
         !["in_progress", "resumable", "completed"].includes(recoveryCheckpoint.status))) {
         throw Object.assign(new Error("The interrupted child checkpoint requires an explicit recovery decision."), {
           code: "agent_dag_recovery_requires_review",
@@ -774,7 +919,7 @@ export class AgentDagRunner {
         ? dagOwnerSession.metadata.coding_workspace_owner_session_id
         : dag.session_id;
       const executionPurpose = taskExecutionPurpose(node);
-      session.metadata = { ...(session.metadata || {}), agent_binding_snapshot: task.binding_snapshot, parent_agent_run_id: agentRun.agent_run_id, parent_session_id: dag.session_id, agent_dag_id: dag.dag_id, agent_task_id: task.task_id, agent_task_role: node.role, parent_execution_purpose: executionPurpose, ...(executionPurpose === "synthesis" ? { orchestration_phase: "reduce" } : {}), orchestration_event_id: orchestrationEvent.event_id, subagent: true, hidden_from_task_list: true, delegation_depth: task.depth, coding_workspace_owner_session_id: codingWorkspaceOwnerSessionId, defer_workspace_finalization: true, execution_boundary: this.turnDispatcher.executionBoundary, turn_dispatcher: this.turnDispatcher.kind, agent_turn_contract_version: this.turnDispatcher.contractVersion, turn_capabilities: this.turnDispatcher.capabilities };
+      session.metadata = { ...(session.metadata || {}), agent_binding_snapshot: task.binding_snapshot, parent_agent_run_id: agentRun.agent_run_id, parent_session_id: dag.session_id, agent_dag_id: dag.dag_id, agent_task_id: task.task_id, agent_task_role: node.role, parent_execution_purpose: executionPurpose, ...(executionPurpose === "synthesis" ? { orchestration_phase: "reduce" } : {}), orchestration_event_id: orchestrationEvent.event_id, subagent: true, hidden_from_task_list: true, delegation_depth: task.depth, coding_workspace_owner_session_id: codingWorkspaceOwnerSessionId, defer_workspace_finalization: true, execution_boundary: turnDispatcher.executionBoundary, turn_dispatcher: turnDispatcher.kind, agent_turn_contract_version: turnDispatcher.contractVersion, turn_capabilities: turnDispatcher.capabilities };
       saveSession(session);
       if (budgetReservation) {
         const dispatchBinding: AgentDagDispatchBinding = budgetReservation.dispatch_binding || {
@@ -782,7 +927,7 @@ export class AgentDagRunner {
           agent_run_id: agentRun.agent_run_id,
           child_session_id: session.session_id,
           execution_generation: budgetReservation.execution_generation ?? Number(node.metadata.execution_generation),
-          execution_boundary: this.turnDispatcher.executionBoundary,
+          execution_boundary: turnDispatcher.executionBoundary,
           checkpoint_id: recoveryCheckpoint?.checkpoint_id || null,
           runtime_job_id: null,
           runtime_run_id: null,
@@ -819,7 +964,7 @@ export class AgentDagRunner {
         "agent.started",
         "running",
         `${task.binding_snapshot.agent_name} started ${task.title}.`,
-        { agent_name: task.binding_snapshot.agent_name, model: task.binding_snapshot.model, execution_boundary: this.turnDispatcher.executionBoundary, turn_dispatcher: this.turnDispatcher.kind, agent_turn_contract_version: this.turnDispatcher.contractVersion, turn_capabilities: this.turnDispatcher.capabilities },
+        { agent_name: task.binding_snapshot.agent_name, model: task.binding_snapshot.model, execution_boundary: turnDispatcher.executionBoundary, turn_dispatcher: turnDispatcher.kind, agent_turn_contract_version: turnDispatcher.contractVersion, turn_capabilities: turnDispatcher.capabilities },
         `agent.started:${agentRun.agent_run_id}`,
       );
       const initialProgressPhase = node.role === "reviewer"
@@ -849,154 +994,35 @@ export class AgentDagRunner {
         status: "started",
         summary: `${task.binding_snapshot.agent_name} started ${task.title}.`,
       });
-      const stateInput = Object.fromEntries(Object.entries(node.state_input).map(([name, path]) => [name, valueAtPath(dag.state, runtimeNodeStatePath(dag, path))]));
-      const missionInputs = isPlainObject(task.context.mission_inputs) ? task.context.mission_inputs : {};
-      const inheritedSources = inheritedTaskSources(session, task.context.context_inheritance ?? node.metadata.context_inheritance, allowedTools(dag, task, node));
-      const missionContext = taskContextPrompt(dag, task, stateInput, missionInputs, inheritedSources);
-      const workspaceScopes = [...new Set(workspaceScopesForSession(session).map((scope) => JSON.stringify(scope)))].map((scope) => JSON.parse(scope));
-      const nodeContract = nodeExecutionContractPrompt(dag, task) + (allowedTools(dag, task, node).some((tool) => WRITE_TOOLS.has(tool))
-        ? `\n\nFrozen Workspace path permissions (all scopes must allow a path; deny takes precedence):\n${JSON.stringify(workspaceScopes)}\nConfiguration templates such as .env.example follow these same scopes; a frozen **/.env.* deny also blocks templates. Do not retry a denied path or claim it is authorized. Use an allowed non-secret template name such as env.example when no exact filename is required, otherwise request an explicit permission change. Do not place real credentials in templates.` : "");
-      const stateContext = "";
-      if (task.context.execution_context_snapshot && task.context.execution_context_inline !== true && !allowedTools(dag, task, node).includes("agent_task_context_read")) {
-        throw Object.assign(new Error("Large task inputs require the scoped context reader."), { code: "agent_task_context_reader_unavailable" });
-      }
-      const dependencyBundle = node.role !== "reviewer" && node.depends_on.length
-        ? dependencyResultManifestBundle(dag, node)
-        : null;
-      const dependencyBundleError = dependencyBundle && this.turnDispatcher.executionBoundary === "runtime-worker"
-        ? workerDependencyBundleValidationError(dependencyBundle)
-        : null;
-      if (dependencyBundleError && this.turnDispatcher.capabilities.dependency_result_reader !== true) {
-        throw Object.assign(
-          new Error(`Runtime Worker cannot consume dependency input: ${dependencyBundleError}.`),
-          { code: "agent_dependency_result_inline_invalid", reason: dependencyBundleError },
-        );
-      }
-      const dependencyContext = dependencyBundle
-        ? `\n\nDirect dependency manifest (durable Control Plane pins):\nThis is a source manifest, not a semantic summary. Every summary and typed_output body is available through agent_dependency_result_read using its result_id, field and content_digest. text_paths lists exact decoded string paths. Read complete source for semantic analysis; do not infer findings from the deterministic manifest description. A summary marked duplicate_of contains no additional findings: read its typed_output source once, not both representations. Pass a verified source_ref directly to text_file_create.parts for unchanged quotations instead of retyping long source.\n${JSON.stringify(
-            projectInheritedDependencyBundle(dependencyBundle, inheritedSources),
-          )}`
-        : "";
-      const effectiveOutputContract = node.role === "reviewer"
-        ? reviewerOutputContract(task.expected_output)
-        : task.expected_output;
-      const executableOutputContract = normalizeContractSchema(effectiveOutputContract);
-      const expectedArtifacts = expectedTaskArtifacts(task);
-      const requiresStructuredOutput = node.role === "reviewer" || node.state_output.length > 0 ||
-        (Array.isArray(executableOutputContract?.required) && executableOutputContract.required.length > 0);
-      const outputContract = executableOutputContract && requiresStructuredOutput
-        ? `\n\nReturn a JSON object matching this output schema:\n${JSON.stringify(executableOutputContract, null, 2)}`
-        : "\n\nReturn the completed work as a normal reply in the requested format. No JSON wrapper or self-review is required.";
-      const textDownloadExtension = requiredTextDownloadExtension(task.expected_output, taskFileInstructions(task));
-      const requiredSources = dependencySelections(task.expected_output.required_source_inclusions)
-        .map((selection) => dependencySelectionSource(session, selection));
-      const sourceInclusionContract = requiredSources.length
-        ? `\n\nRequired full-source inclusion contract: include every listed source unchanged together in the final downloadable file. These full-field references include the exact original tail; use them directly in text_file_create.parts. Never replace a full reference with a marker-selected excerpt or retype its tail. For semantic analysis read full content unless it is already inherited in frozen task inputs.\n${JSON.stringify(requiredSources.map(({ source, source_ref }) => ({ source, source_ref })))}`
-        : "";
-      const deliverableContract = sourceInclusionContract + (expectedArtifacts.length
-        ? `\n\nExpected deliverables: ${expectedArtifacts.join(", ")}. Create real artifacts when the task and available tools require files; otherwise return auditable result evidence without inventing attachment references.`
-        : "") + (textDownloadExtension
-        ? `\n\nRequired downloadable file: .${textDownloadExtension}. Call text_file_create with output_name and complete content or ordered parts. Combine new analysis {text} with existing source {source_ref}; the backend inserts exact text without a model copy. mode=complete returns full content AND a full-field source_ref in one call, with optional numbering checks and intentional excerpt references. Use the full reference for complete verbatim inclusion, never a marker-selected excerpt or manually retyped tail. mode=inspect without selectors returns the full reference only when content is already available; pages remain available for larger sources. For structured typed_output use its exact decoded string path, not escaped JSON. Inherited full sources in frozen inputs are already available: reuse their source_ref without another read. Batch necessary reads and prepare every required part before publishing once. Deliberate requested revisions remain possible. Then reference download_url without another report or summary. Inline Markdown or JSON report_file alone is not a persisted file. Do not use DOCX/PDF tools for this text file.`
-        : "");
-      const reviewedIds = reviewedTaskIds(task, dag, node);
-      const reviewedNodes = reviewedIds.flatMap((taskId) => {
-        const reviewedNode = dag.nodes.find((candidate) => candidate.task_id === taskId);
-        return reviewedNode ? [reviewedNode] : [];
+      const {
+        executableOutputContract,
+        collectsResearch,
+        reviewedNodes,
+        reviewerInputs,
+        effectiveReviewEvidenceMode,
+        content,
+        dispatchContent,
+        remainingBudget,
+        assignmentDigest,
+        artifactDigest,
+        resumeArtifactActionId,
+      } = prepareNodeDispatchPrompt({
+        dag,
+        node,
+        task,
+        session,
+        harness,
+        turnDispatcher,
+        executionToolRoundLimit,
+        resumedToolRounds,
+        dispatchRuntimeSeconds,
+        explicitBlockedRetry,
+        runtimeContinuation,
+        steeringContinuation,
+        recoveryRun: recoveryRun ?? null,
+        ordinaryCompletion,
+        completionContinuation,
       });
-      const reviewedTasks = reviewedIds.flatMap((taskId) => {
-        const reviewedTask = getAgentTask(dag.workspace_id, taskId);
-        return reviewedTask ? [reviewedTask] : [];
-      });
-      const reviewerInputs = node.role === "reviewer"
-        ? bindReviewerResults(dag, node, reviewedIds)
-        : [];
-      const acceptanceCriteria = node.role === "reviewer"
-        ? [...new Set([...reviewedTasks.flatMap((reviewedTask) => reviewedTask.acceptance_criteria || []), ...(task.acceptance_criteria || [])])]
-        : task.acceptance_criteria || [];
-      const verificationSteps = node.role === "reviewer"
-        ? [...new Set([...reviewedTasks.flatMap((reviewedTask) => reviewedTask.verification_steps || []), ...(task.verification_steps || [])])]
-        : task.verification_steps || [];
-      const acceptanceContract = acceptanceCriteria.length || verificationSteps.length
-        ? `\n\nAcceptance criteria:\n${acceptanceCriteria.map((item, index) => `${index + 1}. ${item}`).join("\n")}\n\nVerification steps:\n${verificationSteps.map((item, index) => `${index + 1}. ${item}`).join("\n")}`
-        : "";
-      const reviewFeedback = task.context.review_feedback
-        ? `\n\nReviewer feedback from the previous attempt:\n${JSON.stringify(task.context.review_feedback, null, 2)}\nResolve every required revision before returning.`
-        : "";
-      const businessReworkPrompt = node.rework
-        ? `\n\nExplicit business revision policy: ${JSON.stringify({ ...node.rework, allowed_target_node_ids: node.rework.allowed_target_node_ids.map((target) => { const candidate = dag.nodes.find((item) => item.node_id === target); return candidate?.definition_node_id || candidate?.metadata.definition_node_id || target; }) })}\nIf changes are needed, return the selected allowed target IDs in ${node.rework.target_node_ids_path || "the declared output"}, with actionable findings. The scheduler will run those workers and return here for review. Do not call subagent_followup on completed workers or promise unexecuted revisions. Human feedback in review_feedback must be addressed before approval.`
-        : "";
-      const controlledLoopFeedback = task.context.controlled_loop_feedback
-        ? `\n\nControlled loop feedback from the previous iteration:\n${JSON.stringify(task.context.controlled_loop_feedback, null, 2)}\nProduce a materially improved result and satisfy the loop completion condition.`
-        : "";
-      const completionFeedback = completionFeedbackPrompt(task.context.completion_feedback);
-      const remainingBudget = `\n\nNode execution limits: ${Math.max(0, executionToolRoundLimit - resumedToolRounds)} tool rounds in this dispatch and ${dispatchRuntimeSeconds} runtime seconds remain.${task.budget.tool_round_slice ? ` The task has ${Math.max(0, task.budget.max_tool_rounds - resumedToolRounds)} authorized tool rounds remaining across dispatches; the scheduler can continue this same conversation within the shared DAG budget. A dispatch boundary is not a request to shorten or abandon the deliverable.` : ""} Complete the assigned acceptance criteria first. Fetch auxiliary details only when required; identify unavailable optional fields without inventing them. Stop research once required evidence is sufficient. These limits apply across automatic corrections.`;
-      const workspaceRecovery = task.context.workspace_recovery
-        ? `\n\nPersisted Workspace recovery checkpoint (authoritative Control Plane evidence):\n${JSON.stringify(task.context.workspace_recovery, null, 2)}\nResume from the persisted Workspace state. Do not repeat successful actions listed above. Retry only the failed or unfinished work after its prerequisite is available.`
-        : "";
-      const instructions = consumeAgentTaskInstructions(session);
-      task.context = getAgentTask(dag.workspace_id, task.task_id)?.context || task.context;
-      const followupInstruction = instructions.length
-        ? `\n\nSubagent instructions:\n${instructions.map((item) => item.instruction).join("\n")}\nPreserve the frozen model route, permissions, and accepted task contract.`
-        : "";
-      const reviewerEvidence = node.role === "reviewer"
-        ? reviewerEvidenceBundle(dag, node, reviewerInputs)
-        : null;
-      const reviewerDependencyBundle = reviewerEvidence?.review_targets as AgentDependencyResultBundle | undefined;
-      const reviewerDependencyBundleError = reviewerDependencyBundle && this.turnDispatcher.executionBoundary === "runtime-worker"
-        ? workerDependencyBundleValidationError(reviewerDependencyBundle)
-        : null;
-      if (reviewerDependencyBundleError && this.turnDispatcher.capabilities.dependency_result_reader !== true) {
-        throw Object.assign(
-          new Error(`Runtime Worker cannot consume review input: ${reviewerDependencyBundleError}.`),
-          { code: "agent_dependency_result_inline_invalid", reason: reviewerDependencyBundleError },
-        );
-      }
-      const reviewerInputDigest = reviewerEvidence
-        ? createHash("sha256").update(JSON.stringify(reviewerEvidence)).digest("hex")
-        : null;
-      if (reviewerEvidence && reviewerInputDigest) {
-        node.metadata = {
-          ...node.metadata,
-          review_input: {
-            result_ids: reviewerInputs.map((input) => input.result_id),
-            digest: reviewerInputDigest,
-            evidence_bytes: jsonByteLength(reviewerEvidence),
-            recorded_at: nowIso(),
-          },
-        };
-        saveAgentDag(dag, { recovery: true, fence: activeLeaseFence(dag.dag_id) });
-      }
-      const upstreamEvidence = reviewerEvidence
-        ? `\n\nUpstream execution evidence (durable Control Plane records, not model claims):\n${JSON.stringify(reviewerEvidence)}\n\nReview targets retain exact result pins. Within review_targets, summary or typed_output marked truncated are references, not findings: read that complete producer field with agent_dependency_result_read using result_id, field and content_digest before making a semantic judgment. A summary marked duplicate_of repeats typed_output: read that source once. The execution section is a bounded audit projection; truncated action results and their digests are audit metadata, not dependency-result references or a cross-session read authorization. action_status_counts covers all actions; abbreviated_action_count and omitted_action_count disclose missing details, not failed actions or proof of success. Assess the declared criteria against complete producer results and available source evidence; do not reject solely because a tool body was omitted from this projection.`
-        : "";
-      const configuredEvidenceMode = agentEvidenceMode(node.metadata.evidence_mode);
-      const upstreamEvidenceModes = [...new Set(reviewedNodes.map((reviewedNode) => agentEvidenceMode(reviewedNode.metadata.evidence_mode)))];
-      const effectiveReviewEvidenceMode = node.role === "reviewer" && configuredEvidenceMode === "mixed" && upstreamEvidenceModes.length === 1
-        ? upstreamEvidenceModes[0]!
-        : configuredEvidenceMode;
-      const evidenceContract = node.role === "reviewer"
-        ? effectiveReviewEvidenceMode === "simulated"
-          ? `\n\nEvidence stage: simulated research. Evaluate internal coherence, coverage, labeling of assumptions, and whether the simulated findings satisfy this stage's contract. Do not reject solely because live web citations or current market facts are unavailable. Reject fabricated claims presented as live facts. Put facts that still need live checking in criteria detail or issues, but do not require live verification as a revision unless this node is explicitly the live-verification stage.`
-          : effectiveReviewEvidenceMode === "live_verified"
-            ? `\n\nEvidence stage: live factual verification. Require auditable current sources or durable tool evidence for factual claims; simulated assumptions alone do not satisfy this stage.`
-            : `\n\nEvidence stage: mixed. Distinguish simulated assumptions from live-verified facts and evaluate each against its declared evidence level.`
-        : configuredEvidenceMode === "simulated"
-          ? `\n\nEvidence mode: simulated. Produce a clearly labeled scenario analysis, identify assumptions, and never present simulated findings as current live facts. List claims that need later factual verification.`
-          : configuredEvidenceMode === "live_verified"
-            ? `\n\nEvidence mode: live factual verification. Use available research tools and return auditable source identifiers for current factual claims; do not substitute simulated assumptions.`
-            : `\n\nUse actual evidence where available and state material uncertainty. Return the useful result naturally; no separate evidence classification or quality verdict is required.`;
-      const content = node.role === "reviewer"
-        ? `${nodeContract}${missionContext}${stateContext}${outputContract}${deliverableContract}${acceptanceContract}${upstreamEvidence}${reviewFeedback}${businessReworkPrompt}${completionFeedback}${followupInstruction}${evidenceContract}\n\nReturn exactly one raw JSON object with: verdict ('accepted' or 'rejected'), criteria [{name, passed, detail}], issues (an array of strings), and required_revisions (an array of strings). Include every field declared by the output schema using its exact field name. Treat the upstream execution evidence above as authoritative Control Plane evidence. The evidence_snapshot_revision is the bundle assembly version and naturally advances after node completion; do not reject solely because an upstream result cites an earlier revision. Do not use Markdown or add prose before or after the JSON.`
-            : `The DAG Proposal has been confirmed and this is an execution turn. Perform the assigned work now; do not return another Proposal or merely announce future work.\n\n${runtimeCapabilityPrompt(dag, task, node)}\n\n${nodeContract}${missionContext}${stateContext}${dependencyContext}${outputContract}${deliverableContract}${acceptanceContract}${reviewFeedback}${businessReworkPrompt}${controlledLoopFeedback}${completionFeedback}${workspaceRecovery}${followupInstruction}${evidenceContract}`;
-      const assignmentDigest = createHash("sha256").update(content.replace(completionFeedback, "")).digest("hex");
-      const artifactDigest = artifactRecoveryContractDigest(task, node, followupInstruction);
-      const prepared = explicitBlockedRetry && recoveryRun && this.turnDispatcher.executionBoundary === "control-plane-in-process"
-        ? preparedArtifactAction(session.session_id) : null;
-      const resumeArtifactActionId = prepared && recoveryRun && canResumePreparedArtifact({ task, node, previousRun: recoveryRun,
-        digest: artifactDigest, action: prepared, steering: followupInstruction }) ? prepared.action_id : undefined;
-      const dispatchContent = ordinaryCompletion && completionContinuation && recoveryRun?.metadata.assignment_digest === assignmentDigest
-        ? `Continue the unfinished assignment for node ${node.node_id} in this same conversation. The frozen task contract, dependency pins, model route and permissions are unchanged; use the existing messages and receipts instead of repeating completed work.${completionFeedback}${followupInstruction}`
-        : content;
       agentRun.metadata = { ...agentRun.metadata, assignment_digest: assignmentDigest, artifact_recovery_contract_digest: artifactDigest,
         ...(resumeArtifactActionId ? { resumed_artifact_action_id: resumeArtifactActionId } : {}),
         assignment_reused: dispatchContent !== content, dispatch_input_bytes: Buffer.byteLength(dispatchContent + remainingBudget, "utf8") };
@@ -1014,12 +1040,12 @@ export class AgentDagRunner {
           assistantMessage: recoveredAssistant,
           toolRoundsUsed: recoveryRun === recoveredDecisionRun ? 0 : recoveryCheckpoint?.provider_state?.tool_rounds || recoveryCheckpoint?.long_task_runtime.cumulative_tool_rounds || 0,
         }
-         : await abortAwareTurn(nodeController.signal, () => this.turnDispatcher.dispatch({
+         : await abortAwareTurn(nodeController.signal, () => turnDispatcher.dispatch({
          sessionId: session.session_id,
          ...(resumeArtifactActionId ? { resumeArtifactActionId } : {}),
          content: dispatchContent + remainingBudget,
          completionContext: completionContextForAgentTask(task, dag, node),
-         ...(recoveryCheckpoint?.status === "resumable" ? { resumeLatestUser: true, automaticResume: !explicitBlockedRetry && !explicitPauseResume && !toolBudgetContinuation
+         ...(recoveryCheckpoint?.status === "resumable" ? { resumeLatestUser: true, automaticResume: !explicitBlockedRetry && !explicitPauseResume && !toolBudgetContinuation && !steeringContinuation
            && !(completionContinuation && node.metadata.completion_scheduling_slice === true && task.budget.tool_round_slice
              && resumedToolRounds < task.budget.max_tool_rounds && ["tool_round_limit", "completion_contract_incomplete"].includes(recoveryCheckpoint.reason))
            && recoveryCheckpoint.reason !== "manual_interrupt"
@@ -1062,7 +1088,7 @@ export class AgentDagRunner {
             idempotencySuffix: checkpointId || agentRun.agent_run_id,
           });
         },
-        ...(budgetReservation && this.turnDispatcher.executionBoundary === "runtime-worker" ? { onRuntimeWorkerAccepted: ({ checkpointId, jobId, runId, nodeRunId }) => {
+        ...(budgetReservation && turnDispatcher.executionBoundary === "runtime-worker" ? { onRuntimeWorkerAccepted: ({ checkpointId, jobId, runId, nodeRunId }) => {
           assertCurrentDagLease(dag.dag_id);
           assertCurrentWorkflowAuthority(dag.dag_id);
           const fence = activeLeaseFence(dag.dag_id);
@@ -1194,7 +1220,7 @@ export class AgentDagRunner {
         && !turn.providerEvidence.budget_limit_reached && !turn.providerEvidence.budget_limit_reason;
       let reviewerOutput = node.role === "reviewer" ? parseReviewerOutput(summary, allowsReviewerWireRepair(result), executableOutputContract) : null;
       if (node.role === "reviewer" && !reviewerOutput) {
-        const correction = await abortAwareTurn(nodeController.signal, () => this.turnDispatcher.dispatch({
+        const correction = await abortAwareTurn(nodeController.signal, () => turnDispatcher.dispatch({
           sessionId: session.session_id,
           completionContext: completionContextForAgentTask(task, dag, node),
           content: `Your previous Reviewer response did not match the required wire format. Return the same verdict again as exactly one raw JSON object matching this schema, with no Markdown fence, introduction, explanation, tool request, or trailing text:\n${JSON.stringify(executableOutputContract, null, 2)}\nEvery issues and required_revisions item must be a JSON string, never an object. Include every required field using its exact field name.`,
@@ -1222,7 +1248,9 @@ export class AgentDagRunner {
         appendDagNodeEvent({ dag, node, type: "node.output.captured", payload: wireRepair, idempotencySuffix: `wire-repair:${agentRun.agent_run_id}` });
       }
       const toolBudgetReached = resumedToolRounds + usedToolRounds >= executionToolRoundLimit;
-      const parsedSummary = parseJsonObject(summary) || (node.rework ? parseTerminalJsonObject(summary) : null);
+      const parsedReply = parseJsonObject(summary) || (node.rework || collectsResearch ? parseTerminalJsonObject(summary) : null);
+      const parsedSummary = parsedReply && collectsResearch
+        ? Object.fromEntries(Object.entries(parsedReply).filter(([key]) => key !== "research_findings")) : parsedReply;
       recordRunEvent(
         "agent.progress",
         "running",
@@ -1246,11 +1274,12 @@ export class AgentDagRunner {
         ...artifactReferences(session.session_id, agentRun.agent_run_id),
         ...workspaceFileArtifacts(conversationWorkspaceSessionId(session), agentRun.agent_run_id, node.task_id, nodeSessionIds),
       ];
-      const structuredOutput = reviewerOutput?.output || parsedSummary || (executableOutputContract ? parseExpectedOutput(summary, task.expected_output) : null) || { text: summary };
+      const structuredOutput = reviewerOutput?.output || (collectsResearch && parsedSummary && !Object.keys(parsedSummary).length ? null : parsedSummary)
+        || (executableOutputContract ? parseExpectedOutput(summary, task.expected_output) : null) || { text: summary };
       assertExecutionEvidence(task, nodeSessionIds, structuredOutput);
       const verdict = reviewerOutput?.verdict || null;
       const accepted = verdict?.verdict !== "rejected";
-      const output = { session_id: session.session_id, ...structuredOutput, ...(verdict ? { review: verdict } : {}) };
+      let output: Record<string, unknown> = { session_id: session.session_id, ...structuredOutput, ...(verdict ? { review: verdict } : {}) };
       const completionAssessment = assessNodeCompletion({
         result,
         task,
@@ -1261,7 +1290,9 @@ export class AgentDagRunner {
         evidenceMode: effectiveReviewEvidenceMode,
         node,
         dag,
+        researchBudgetExhausted: resumedToolRounds + usedToolRounds >= task.budget.max_tool_rounds,
       });
+      if (completionAssessment.research) Object.assign(output, { research_findings: completionAssessment.research.findings });
       const dispatchBudgetReached = toolBudgetReached && !completionAssessment.satisfied;
       const toolBudgetExhausted = dispatchBudgetReached && resumedToolRounds + usedToolRounds >= task.budget.max_tool_rounds;
       if (toolBudgetExhausted && !completionAssessment.failed) {
@@ -1291,14 +1322,49 @@ export class AgentDagRunner {
         completionAssessment.checkpoint_resume_required = true;
         completionAssessment.issues.push("The saved checkpoint requires an explicit recovery decision before continuing.");
       }
+      const nodeActions = conversationActionsAcross(nodeSessionIds);
+      const toolLoopEfficiency = evaluateNodeToolLoopEfficiency(nodeActions, {
+        consecutiveWebFailureLimit: maxConsecutiveWebFailures(),
+      });
+      if (toolLoopEfficiency.early_stop_recommended) {
+        recordRunEvent(
+          "agent.progress",
+          "running",
+          toolLoopEfficiency.guidance || "High web_fetch failure churn detected in node execution.",
+          {
+            phase: "tool_loop_efficiency_warning",
+            reason: toolLoopEfficiency.reason,
+            consecutive_failures: toolLoopEfficiency.consecutive_failures,
+            web_fetch_total: toolLoopEfficiency.web_fetch_total,
+            web_fetch_failed: toolLoopEfficiency.web_fetch_failed,
+          },
+          `tool.loop.efficiency:${agentRun.agent_run_id}`,
+        );
+      }
+      const softHeal = ordinaryCompletion && !schedulingSliceReached && !transportInterrupted
+        ? assessSoftCompletionHeal({
+            node,
+            task,
+            summary,
+            artifacts,
+            actions: nodeActions,
+            providerEvidence: result.providerEvidence,
+            assessment: completionAssessment,
+            workspaceRuntimeFailure,
+            consumedToolRounds: resumedToolRounds + usedToolRounds,
+            remainingRuntimeSeconds: Math.max(0, Math.floor((dagDeadlineMs - Date.now()) / 1_000)),
+          })
+        : { eligible: false, reason: "not_applicable", directive: null };
       const previousCompletionAttempts = Math.max(0, Number(node.metadata.completion_attempts || 0));
       const completionAttempts = schedulingSliceReached || transportInterrupted && !transportRetryExhausted
         ? previousCompletionAttempts
         : previousCompletionAttempts + 1;
       const canCorrectOutput = (schedulingSliceReached || completionAssessment.recovery_strategy === "change_source"
+        || softHeal.eligible
         || !(result.providerEvidence?.completion_contract?.failed_action_ids?.length)
         || Boolean(completionAssessment.recoverable_observations?.length)
-        || citationOnlyCompletionIssue(completionAssessment))
+        || citationOnlyCompletionIssue(completionAssessment)
+        || (result.providerEvidence?.finish_reason === "stop" && !toolBudgetExhausted && researchFormatOnlyCompletionIssue(completionAssessment)))
         && result.providerEvidence?.finish_reason !== "content_filter"
         && !result.providerEvidence?.budget_limit_reached && !result.providerEvidence?.budget_limit_reason;
       const maxCompletionAttempts = completionAttemptLimit(dag, node, task, canCorrectOutput);
@@ -1313,7 +1379,7 @@ export class AgentDagRunner {
       const progressKey = taskBusinessProgressKey({ missingArtifacts: completionAssessment.missing_artifacts,
         issues: completionAssessment.issues, qualityIssues: completionAssessment.quality_issues, artifacts,
         acceptance: completionAssessment.acceptance,
-        actionEvidence: conversationActionsAcross(nodeSessionIds) });
+        actionEvidence: nodeActions });
       const previousProgressKey = typeof node.metadata.completion_last_progress_key === "string"
         ? node.metadata.completion_last_progress_key
         : null;
@@ -1340,6 +1406,7 @@ export class AgentDagRunner {
       const transportRetryAt = transportInterrupted && !transportRetryExhausted
         ? new Date(Date.now() + Math.max(0, Number(transportBackoff[transportInterruptions - 1] || 0)) * 1_000).toISOString()
         : null;
+      const softHealScheduled = softHeal.eligible && unsatisfiedRepeatable && !completionLimitReason;
       const completionOutcome: "completed" | "repeat" | "limit" | "blocked" | "failed" = completionAssessment.satisfied
         ? "completed"
         : completionAssessment.failed
@@ -1368,7 +1435,7 @@ export class AgentDagRunner {
         const aggregateUsage = projectedAgentRunUsage({ ...agentRun, session_id: session.session_id }, dag.session_id);
         if (aggregateUsage) {
           usedTokens = aggregateUsage.total_tokens;
-          usedEstimatedCostUsd = aggregateUsage.estimated_cost_usd || 0;
+          usedEstimatedCostUsd = aggregateUsage.estimated_cost_usd;
         }
       }
       const loopActions = loopConfig ? listConversationActions(session.session_id) : [];
@@ -1396,7 +1463,7 @@ export class AgentDagRunner {
       const loopState: ControlledLoopRuntimeState = {
         iteration: previousLoopState.iteration + 1,
         tokens: previousLoopState.tokens + usedTokens,
-        estimated_cost_usd: Number((previousLoopState.estimated_cost_usd + usedEstimatedCostUsd).toFixed(8)),
+        estimated_cost_usd: Number((previousLoopState.estimated_cost_usd + (usedEstimatedCostUsd ?? 0)).toFixed(8)),
         runtime_seconds: previousLoopState.runtime_seconds + iterationRuntimeSeconds,
         tool_rounds: previousLoopState.tool_rounds + usedToolRounds,
         no_progress_count: !transportInterrupted && previousLoopState.last_progress_key === loopProgressKey ? previousLoopState.no_progress_count + 1 : 0,
@@ -1426,6 +1493,18 @@ export class AgentDagRunner {
           : loopConfig
             ? loopOutcome === "none" ? "completed" : loopOutcome
             : completionOutcome;
+      const optionalMissing = continuationOutcome === "completed" && accepted ? completionAssessment.missing_optional_workspace_inputs : undefined;
+      const approvedResearch = continuationOutcome === "completed" && accepted ? completionAssessment.approved_research_gaps : undefined;
+      const partialAccepted = Boolean(optionalMissing?.length || approvedResearch?.length);
+      if (optionalMissing?.length) {
+        const gap = `Optional workspace files not found: ${[...new Set(optionalMissing.map((miss) => miss.path))].join(", ")}.`;
+        if ("text" in output && output.text === summary) output.text = `${summary}\n\n${gap}`;
+        summary = `${summary}\n\n${gap}`;
+      }
+      if (approvedResearch && completionAssessment.research) {
+        summary = researchResultSummary(completionAssessment.research.findings);
+        output = { session_id: session.session_id, research_findings: completionAssessment.research.findings };
+      }
       captureDagNodeEvidence({ dag, node, kind: "output", value: { output, artifact_refs: artifacts } });
       runJsonStorageTransaction(() => {
       task.status = continuationOutcome === "repeat"
@@ -1441,6 +1520,7 @@ export class AgentDagRunner {
         completion_attempts: completionAttempts,
         max_completion_attempts: maxCompletionAttempts,
         completion_contract_satisfied: completionAssessment.satisfied,
+        ...(approvedResearch || optionalMissing?.length ? { completion_partial_accepted: partialAccepted } : {}),
         completion_scheduling_slice: schedulingSliceReached,
         completion_contract_issues: completionAssessment.issues,
         completion_quality_issues: completionAssessment.quality_issues,
@@ -1448,8 +1528,10 @@ export class AgentDagRunner {
         completion_no_progress_count: noProgressCount,
         completion_last_progress_key: progressKey,
         ...(completionAssessment.acceptance ? { research_acceptance: completionAssessment.acceptance } : {}),
+        ...(completionAssessment.research ? { research_findings: completionAssessment.research.findings } : {}),
         ...(completionAssessment.recovery_strategy ? { completion_recovery_strategy: completionAssessment.recovery_strategy } : {}),
         ...(steeringSuperseded ? { coordination_steering_superseded: true } : {}),
+        ...(softHealScheduled ? { soft_heal_attempts: Math.max(0, Number(node.metadata.soft_heal_attempts || 0)) + 1 } : {}),
         ...(completionLimitReason ? { completion_limit_reason: completionLimitReason } : {}),
         ...(ordinaryCompletion || completionLimitReason === "tool_budget" ? { tool_budget_consumed_rounds: resumedToolRounds + usedToolRounds } : {}),
         ...(ordinaryCompletion && continuationOutcome === "repeat" ? { completion_resume_run_id: agentRun.agent_run_id } : {}),
@@ -1478,7 +1560,8 @@ export class AgentDagRunner {
               issues: completionAssessment.issues,
               missing_artifacts: completionAssessment.missing_artifacts,
               ...(completionAssessment.recoverable_observations?.length ? { recoverable_observations: completionAssessment.recoverable_observations } : {}),
-          previous_output: output,
+              ...(softHealScheduled && softHeal.directive ? { soft_heal_directive: softHeal.directive } : {}),
+              previous_output: output,
             },
           };
       if (workspaceRuntimeFailure) {
@@ -1551,11 +1634,11 @@ export class AgentDagRunner {
         agent_run_id: agentRun.agent_run_id,
         producer_node_id: node.node_id,
         producer_task_id: task.task_id,
-        status: completionAssessment.satisfied ? "completed" : completionAssessment.failed ? "failed" : "blocked",
+        status: partialAccepted ? "partial" : completionAssessment.satisfied ? "completed" : completionAssessment.failed ? "failed" : "blocked",
         summary,
         output,
         artifact_refs: artifacts,
-        evidence_refs: completionAssessment.satisfied ? nodeEvidenceRefs(dag, node) : [],
+        evidence_refs: nodeEvidenceRefs(dag, node),
         verification: {
           status: completionAssessment.satisfied
             ? node.role === "reviewer" || !node.reviewer_node_id ? "verified" : "unverified"
@@ -1563,7 +1646,9 @@ export class AgentDagRunner {
           reviewer_agent_run_id: node.role === "reviewer" ? agentRun.agent_run_id : null,
           evidence: node.role === "reviewer"
             ? { review: verdict, execution: executionEvidence, review_input: node.metadata.review_input || null, completion_contract: completionAssessment, evidence_mode: effectiveReviewEvidenceMode, requires_live_verification: node.metadata.requires_live_verification === true }
-            : { execution: executionEvidence, completion_contract: completionAssessment, verification_scope: "execution_contract", independent_review: false },
+            : { execution: executionEvidence, completion_contract: completionAssessment, verification_scope: "execution_contract", independent_review: false,
+              ...(optionalMissing?.length ? { partial_acceptance: { reason: "approved_optional_workspace_inputs", missing_workspace_inputs: optionalMissing } } : {}),
+              ...(approvedResearch?.length ? { partial_acceptance: { reason: "approved_research_gaps", finding_ids: approvedResearch } } : {}) },
         },
         error_code: completionAssessment.satisfied
           ? null
@@ -1738,7 +1823,7 @@ export class AgentDagRunner {
           config: {
             gate_type: "input",
             category: COMPLETION_CONTRACT_GATE_CATEGORY,
-            prompt: completionLimitReason === "tool_budget"
+            prompt: completionAssessment.missing_required_workspace_inputs?.length ? completionRecoveryPrompt(completionAssessment, completionAttempts) : completionLimitReason === "tool_budget"
               ? `This step reached its ${task.budget.max_tool_rounds}-round tool budget. Completed work and files are saved. Continue with four more tool rounds, keep the partial result, or stop here.`
               : missingWebTools
               ? retryWebTools.length
@@ -1754,7 +1839,7 @@ export class AgentDagRunner {
               properties: {
                 // Offer only the choices that make sense: after an interruption
                 // with no completed work there is nothing partial to keep.
-                decision: { enum: providerUnavailable ? ["continue", "stop"] : missingWebTools && !retryWebTools.length ? ["accept_partial", "stop"] : ["continue", "accept_partial", "stop"] },
+                decision: { enum: providerUnavailable || completionAssessment.missing_required_workspace_inputs?.length ? ["continue", "stop"] : missingWebTools && !retryWebTools.length ? ["accept_partial", "stop"] : ["continue", "accept_partial", "stop"] },
                 max_completion_attempts: { type: "integer", minimum: completionAttempts + 1 },
                 ...(completionLimitReason === "tool_budget" ? { max_tool_rounds: { type: "integer", minimum: task.budget.max_tool_rounds + 1 } } : {}),
               },
@@ -1801,11 +1886,15 @@ export class AgentDagRunner {
             task,
             config: {
               gate_type: "input",
-              category: completionAssessment.artifact_authorization ? ARTIFACT_AUTHORIZATION_GATE_CATEGORY : COMPLETION_CONTRACT_GATE_CATEGORY,
+              category: completionAssessment.artifact_worker_unavailable
+                ? WORKSPACE_RUNTIME_GATE_CATEGORY
+                : completionAssessment.artifact_authorization
+                  ? ARTIFACT_AUTHORIZATION_GATE_CATEGORY
+                  : COMPLETION_CONTRACT_GATE_CATEGORY,
               prompt: completionRecoveryPrompt(completionAssessment, completionAttempts),
               input_schema: {
                 type: "object",
-                properties: { decision: { enum: ["continue", "accept_partial", "stop"] } },
+                properties: { decision: { enum: completionAssessment.missing_required_workspace_inputs?.length ? ["continue", "stop"] : ["continue", "accept_partial", "stop"] } },
                 required: ["decision"],
               },
               auto_resume: true,
@@ -1818,6 +1907,9 @@ export class AgentDagRunner {
             completion_decision_execution_generation: Number(agentRun.metadata.execution_generation || 0),
             recovery_reason: completionRecoveryReason(completionAssessment),
             recovery_retryable: true,
+            ...(completionAssessment.artifact_worker_unavailable
+              ? { error_code: completionAssessment.artifact_worker_unavailable.error_code }
+              : {}),
           };
           appendDagNodeEvent({ dag, node, type: "node.waiting_human", payload: { gate_id: gate.gate_id, gate_type: gate.gate_type, prompt: gate.prompt, agent_run_id: agentRun.agent_run_id, child_session_id: session.session_id, reason: "completion_contract_blocked", recovery_reason: completionRecoveryReason(completionAssessment), issues: completionAssessment.issues } });
         }
@@ -1870,6 +1962,53 @@ export class AgentDagRunner {
       flushReasoningDelta();
       const message = error instanceof Error ? error.message : "Sub Agent execution failed.";
       const taskControlCode = signalCode(nodeController.signal);
+      if (taskControlCode === "subagent_steering_interrupt" && !isManualPauseSignal(dagSignal) && getAgentDag(dag.workspace_id, dag.dag_id)?.status !== "cancelled") {
+        runJsonStorageTransaction(() => {
+          const latestTask = getAgentTask(dag.workspace_id, task.task_id);
+          if (latestTask) Object.assign(task, latestTask);
+          agentRun.status = "cancelled";
+          agentRun.error_code = "subagent_steering_interrupt";
+          agentRun.error_message = message.slice(0, 2_000);
+          agentRun.finished_at = nowIso();
+          saveAgentRun(agentRun, { recovery: true });
+          task.status = "queued";
+          task.assigned_agent_run_id = null;
+          saveAgentTask(task, { recovery: true });
+          node.status = "queued";
+          node.metadata = {
+            ...node.metadata,
+            steering_resume_run_id: agentRun.agent_run_id,
+            next_execution_origin: "revision",
+            retry_not_before: null,
+          };
+          const activeNode = dag.nodes.find((candidate) => candidate.node_id === node.node_id);
+          if (activeNode && activeNode !== node) Object.assign(activeNode, node);
+          this.saveDag(dag, { recovery: true });
+        });
+        if (subAgentSessionId) {
+          updateSubAgentSessionLifecycle({
+            sessionId: subAgentSessionId,
+            status: "running",
+            objective: task.objective,
+            summary: `${task.title}: applying mid-flight steering instruction.`,
+            taskStatus: "queued",
+          });
+        }
+        recordRunEvent(
+          "agent.progress",
+          "info",
+          `${task.title} interrupted to apply steering instruction.`,
+          { phase: "steering_interrupted", error_code: "subagent_steering_interrupt" },
+          `agent.steering.interrupted:${agentRun.agent_run_id}`,
+        );
+        await this.emitNodeActivity(dag, node, task, {
+          agentRunId: agentRun.agent_run_id,
+          childSessionId: subAgentSessionId,
+          status: "started",
+          summary: `${task.title}: applying steering instruction and continuing.`,
+        });
+        return;
+      }
       if (taskControlCode === "subagent_task_paused" || taskControlCode === "subagent_task_cancelled") {
         const latest = getAgentDag(dag.workspace_id, dag.dag_id);
         if (latest) {
@@ -1976,7 +2115,7 @@ export class AgentDagRunner {
         workspaceRuntimeFailure = {
           failed_action: {
             action_id: typeof (error as { action_id?: unknown })?.action_id === "string" ? String((error as { action_id: string }).action_id) : agentRun.agent_run_id,
-            tool_name: "workspace_run_command",
+            tool_name: typeof (error as { tool_name?: unknown })?.tool_name === "string" ? String((error as { tool_name: string }).tool_name) : "workspace_run_command",
             error_code: errorWorkspaceCode,
           },
           successful_actions: [],
@@ -2097,8 +2236,8 @@ export class AgentDagRunner {
               total_tokens: Math.max(0, usedTokens),
               tool_rounds: Math.max(0, usedToolRounds),
               input_token_accounting: "estimated",
-              estimated_cost_usd: usedEstimatedCostUsd > 0 ? usedEstimatedCostUsd : null,
-              cost_status: usageCostStatus(usedTokens, usedEstimatedCostUsd > 0 ? usedEstimatedCostUsd : null),
+              estimated_cost_usd: usedEstimatedCostUsd,
+              cost_status: usageCostStatus(usedTokens, usedEstimatedCostUsd),
             } satisfies AgentRunUsageProjection,
           };
           saveAgentRun(agentRun, { recovery: agentRun.status !== "running" });

@@ -1,15 +1,35 @@
 import { createHash } from "node:crypto";
 import { AgentDependencyResultReadError, readAgentDependencyResultPage, resolveAgentDependencyResultField } from "./agent-dependency-result-reader.js";
-import { canonicalDependencyJson } from "./dependency-result-content.js";
+import { canonicalDependencyJson, DEPENDENCY_RESULT_FIELDS, validateDependencyResultBinding } from "./dependency-result-content.js";
 import { getAgentDag, getAgentTask, listAgentResults } from "./agent-orchestration-store.js";
 import { dependencySelections, type AgentDependencySelection } from "./agent-dependency-contract.js";
 import { dependencyResultFieldDigest } from "./dependency-result-content.js";
-import type { AgentArtifactReference, AgentTaskRecord, SessionRecord } from "./types.js";
+import { researchRequirements, type ResearchFinding } from "./research-findings.js";
+import { isPlainObject } from "./utils.js";
+import type { AgentArtifactReference, AgentDagNode, AgentDagRecord, AgentTaskRecord, SessionRecord } from "./types.js";
+
+export function pinnedResearchFindings(dag: AgentDagRecord, consumer: AgentDagNode): ResearchFinding[] {
+  const bindings = isPlainObject(consumer.metadata.dependency_result_bindings) ? consumer.metadata.dependency_result_bindings : {};
+  return consumer.depends_on.flatMap(id => {
+    const producer = dag.nodes.find(node => node.node_id === id);
+    if (!producer) return [];
+    const requirements = researchRequirements(producer.output_contract);
+    if (!requirements.length) return [];
+    const binding = isPlainObject(bindings[id]) ? bindings[id] : null;
+    const result = binding && listAgentResults(producer.task_id).find(row => row.result_id === binding.result_id);
+    if (!result || !binding) return requirements.map(row => ({ ...row, status: "pending" as const }));
+    validateDependencyResultBinding({ binding, result, expectedNode: producer, expectedTaskId: producer.task_id, context: "dependency" });
+    const contract = result.verification.evidence?.completion_contract;
+    const research = isPlainObject(contract) && isPlainObject(contract.research) ? contract.research.findings : null;
+    const rows = Array.isArray(research) ? research as ResearchFinding[] : [];
+    return requirements.map(requirement => rows.find(row => row.id === requirement.id) ?? { ...requirement, status: "pending" as const });
+  });
+}
 
 export const DEPENDENCY_REFERENCE_SCHEMA = {
   type: "object", properties: {
     result_id: { type: "string", minLength: 1, maxLength: 200 },
-    field: { type: "string", enum: ["summary", "typed_output", "artifact_refs"] },
+    field: { type: "string", enum: DEPENDENCY_RESULT_FIELDS },
     digest: { type: "string", pattern: "^sha256:[0-9a-f]{64}$" },
     start: { type: "integer", minimum: 0 }, end: { type: "integer", minimum: 0 },
     sha256: { type: "string", pattern: "^[0-9a-f]{64}$" },

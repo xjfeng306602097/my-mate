@@ -16,7 +16,8 @@ import { AgentTaskFileCapabilityError } from "../src/agent-task-file-contract.js
 import { listWorkerEvidence, saveWorkerEvidence } from "../src/runtime/worker-evidence-store.js";
 import { getRuntimeJobRecord, saveRuntimeJobRecord } from "../src/runtime/runtime-job-store.js";
 import { resetTestRoot } from "./helpers.js";
-import { completionContractForReply } from "../src/conversation-provider.js";
+import { completionContractForReply, deepSeekConversationIntent } from "../src/conversation-provider.js";
+import { createSessionAttachment, deleteSessionAttachment } from "../src/session-attachment-store.js";
 import { projectConversationCapabilities, projectConversationCompletionContext } from "../src/conversation-capability-projection.js";
 import { accountWorkerCheckpoint, projectWorkerUsage, workerUsageEvidence } from "../src/runtime-worker-conversation-accounting.js";
 import { resetLongTaskBudgetClocksForTest } from "../src/long-task-budget-clock.js";
@@ -37,7 +38,7 @@ const claudeAdapterModuleUrl = pathToFileURL(path.resolve(
   "../../runtime-worker/src/provider-adapters/claude-sdk.js",
 )).href;
 
-function setupSession() {
+function setupSession(deepSeek = false) {
   resetTestRoot();
   const connection = upsertProviderConnection({
     connection_id: "worker-conversation-provider",
@@ -72,9 +73,15 @@ function setupSession() {
         provider_connection_id: connection.connection_id,
         model: connection.default_model,
         allow_runtime_override: false,
+        ...(deepSeek ? { routing_mode: "pinned" as const } : {}),
       },
-      tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 2 },
-      workspace_policy: { read: true, write: false, allowed_project_ids: [] },
+      ...(deepSeek ? {
+        system_prompt: "Frozen DeepSeek instructions",
+        runtime_policy: { runtime: "native" as const, executor: "deepseek-harness" as const, sandbox: "docker" as const, timeout_seconds: 30 },
+        skill_policy: { dynamic_activation: false, locked_skills: [], denied_skills: [] },
+      } : {}),
+      tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: deepSeek ? 0 : 2 },
+      workspace_policy: { read: !deepSeek, write: false, allowed_project_ids: [] },
     },
   });
   return createSession({
@@ -82,6 +89,7 @@ function setupSession() {
     provider_connection_id: connection.connection_id,
     model: connection.default_model || "worker-conversation-model",
     created_by: "test",
+    ...(deepSeek ? { agent_id: "worker-conversation-agent" } : {}),
     initial_message: "Start the worker turn",
   });
 }
@@ -174,6 +182,67 @@ async function completeWorker(mock: ReturnType<typeof mockDispatcher>, job: Runt
   await mock.emitEvidence(evidence(job, "model_text", output, 100, { text: output }));
   await mock.emitEvent({ ...eventBase(job, "worker.completed", 101), kind: "worker.completed", report: { status: "completed", progress: { message: output } } } as WorkerEvent);
 }
+
+test("a second DeepSeek chat turn replays only earlier visible text from the same session", { timeout: 5_000 }, async () => {
+  const session = setupSession(true);
+  const other = createSession({ title: "Separate conversation", initial_message: "foreign-secret", created_by: "test" });
+  createSessionMessage({ session_id: other.session_id, role: "user", kind: "text", content: { text: "foreign-secret" } });
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  const firstInput = "Remember the phrase pennyroyal lighthouse.";
+  const firstOutput = "I will remember it.";
+  const secondInput = "What phrase did I tell you?";
+  const first = dispatcher.dispatch({ sessionId: session.session_id, content: firstInput, onDelta: () => {} });
+  while (!mock.jobs.length) await new Promise(resolve => setImmediate(resolve));
+  await completeWorker(mock, mock.jobs[0]!, firstOutput);
+  await first;
+  createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "orchestrator_turn",
+    content: { narrative_reply: "technical-projection" } });
+  createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text",
+    content: { text: "hidden-recovery", recovery_attempt: true, publish_to_conversation: false } });
+  createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text",
+    content: { text: "A visible note.", reasoning_content: "private-reasoning", reasoning_blocks: [{ signature: "private-signature" }] } });
+  createSessionMessage({ session_id: session.session_id, role: "system", kind: "text", content: { text: "private-system-event" } });
+  createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", created_at: "2100-01-01T00:00:00.000Z",
+    content: { text: "future-message" } });
+  const second = dispatcher.dispatch({ sessionId: session.session_id, content: secondInput, onDelta: () => {} });
+  while (mock.jobs.length < 2) await new Promise(resolve => setImmediate(resolve));
+  const { envelope } = mock.jobs[1]!;
+  assert.equal(mock.jobs[1]!.harness.agent_runtime, "deepseek-harness");
+  assert.equal(envelope.timeout_seconds, 30);
+  assert.equal(envelope.agent_binding_snapshot?.system_prompt, "Frozen DeepSeek instructions");
+  assert.equal(envelope.intent.split(firstInput).length - 1, 1);
+  assert.equal(envelope.intent.split(firstOutput).length - 1, 1);
+  assert.ok(envelope.intent.indexOf(firstInput) < envelope.intent.indexOf(firstOutput));
+  assert.ok(envelope.intent.includes("A visible note."));
+  assert.equal(envelope.intent.split(secondInput).length - 1, 1);
+  assert.ok(envelope.intent.endsWith(secondInput));
+  assert.doesNotMatch(envelope.intent, /foreign-secret|technical-projection|hidden-recovery|private-|future-message/);
+  await completeWorker(mock, mock.jobs[1]!, "Pennyroyal lighthouse.");
+  await second;
+});
+
+test("DeepSeek chat rejects foreign source text and attachments, and can start a new text turn after removal", { timeout: 5_000 }, async () => {
+  const session = setupSession(true);
+  const other = createSession({ title: "Separate conversation", created_by: "test" });
+  const foreign = createSessionMessage({ session_id: other.session_id, role: "user", kind: "text", content: { text: "Foreign text" } });
+  assert.throws(() => deepSeekConversationIntent({
+    session, connectionId: "worker-conversation-provider", model: "worker-conversation-model",
+    sourceMessageId: foreign.message_id, content: "A new turn", systemPrompt: "",
+  }), { code: "deepseek_harness_source_message_missing" });
+  const attachment = createSessionAttachment({ sessionId: session.session_id, request: { storage_uri: "attachment://sample.png", mime_type: "image/png" } });
+  const mock = mockDispatcher();
+  const dispatcher = new RuntimeWorkerConversationTurnDispatcher(mock as unknown as WorkerRuntimeDispatcher);
+  await assert.rejects(dispatcher.dispatch({ sessionId: session.session_id, content: "Read my attachment", onDelta: () => {} }),
+    { code: "deepseek_harness_attachments_unsupported" });
+  assert.equal(mock.jobs.length, 0);
+  assert.equal(getLatestTaskCheckpoint(session.session_id, session.workspace_id)?.status, "failed");
+  deleteSessionAttachment(session.session_id, attachment.attachment_id);
+  const turn = dispatcher.dispatch({ sessionId: session.session_id, content: "Say hello", onDelta: () => {} });
+  while (!mock.jobs.length) await new Promise(resolve => setImmediate(resolve));
+  await completeWorker(mock, mock.jobs[0]!, "Hello.");
+  await turn;
+});
 
 test("native turns discover the restored task browser without exposing another task or stale heartbeat", async () => {
   const session = setupSession();

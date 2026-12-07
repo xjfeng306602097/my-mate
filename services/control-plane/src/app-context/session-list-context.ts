@@ -19,7 +19,7 @@ import type { SessionListFilters } from "../app-helpers/session-route-types.js";
 import { buildMobileRunSummary, buildMobileWorkflowSummaries, buildMobileInboxItems } from "../app-helpers/mobile-projection.js";
 import { getSessionMetadataObject } from "../app-helpers/session-state.js";
 
-import { sessionMatchesVisibility, compactPresentationSession, type SessionSummaryProjection, listSessionSummaries, buildMissionListItem } from "../app-helpers/session-summary.js";
+import { sessionMatchesVisibility, compactPresentationSession, hasCurrentPartialAgentDagDelivery, currentPartialDeliveryMissingInputCount, currentPartialDeliveryResearchCoverage, type SessionSummaryProjection, listSessionSummaries, buildMissionListItem } from "../app-helpers/session-summary.js";
 import { getDefaultSessionListFilters } from "../app-helpers/mission-detail.js";
 
 export interface SessionListContextDeps {
@@ -260,6 +260,9 @@ export function createSessionListContext(deps: SessionListContextDeps) {
           hidden: compact.hidden,
           agent_dag_acceptance_pending: presentation.acceptancePending,
           workspace_change_review_pending: compact.status === "waiting_human" && metadata.latest_orchestrator_intent === "workspace_change_review",
+          agent_dag_partial_delivery: hasCurrentPartialAgentDagDelivery(compact),
+          agent_dag_missing_input_count: currentPartialDeliveryMissingInputCount(compact),
+          agent_dag_research_coverage: currentPartialDeliveryResearchCoverage(compact),
           mission_spec_contract: presentation.acceptancePending ? compact.mission_spec_contract || null : null,
           metadata: { local_project_id: localProjectId, awaiting_user_reply: metadata.awaiting_user_reply === true, latest_agent_dag_status: metadata.latest_agent_dag_status },
           awaiting_user_reply: metadata.awaiting_user_reply === true,

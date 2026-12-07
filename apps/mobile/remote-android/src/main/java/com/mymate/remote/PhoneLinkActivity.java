@@ -21,6 +21,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -31,9 +32,14 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
+import javax.net.ssl.SSLHandshakeException;
+import org.json.JSONObject;
 import javax.crypto.spec.GCMParameterSpec;
 
 public final class PhoneLinkActivity extends Activity {
@@ -58,22 +64,34 @@ public final class PhoneLinkActivity extends Activity {
     private PermissionRequest cameraRequest;
     private SharedPreferences preferences;
     private final Bridge bridge = new Bridge();
+    private final ExecutorService lanExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean lanBusy = new AtomicBoolean();
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        SharedPreferences manual = getSharedPreferences(RemoteActivity.CONNECTION_PREFERENCES, MODE_PRIVATE);
+        String lastMode = manual.getString(RemoteActivity.CONNECTION_MODE, "");
+        if (!"qr".equals(lastMode) && !manual.getString("origin", "").isEmpty()) {
+            startActivity(new Intent(this, RemoteActivity.class));
+            finish();
+            return;
+        }
         preferences = getSharedPreferences("phone_link", MODE_PRIVATE);
         web = new WebView(this);
-        web.setBackgroundColor(0xFFF5F7F4);
-        setContentView(web);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xFFF6F8F5);
+        web.setBackgroundColor(0xFFF6F8F5);
+        root.addView(web, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         if (Build.VERSION.SDK_INT >= 30) {
             getWindow().setDecorFitsSystemWindows(false);
-            web.setOnApplyWindowInsetsListener((view, insets) -> {
-                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 android.graphics.Insets keyboard = insets.getInsets(WindowInsets.Type.ime());
                 view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
                 return insets;
             });
         }
+        setContentView(root);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -151,6 +169,7 @@ public final class PhoneLinkActivity extends Activity {
         });
     }
     @Override protected void onDestroy() {
+        lanExecutor.shutdownNow();
         if (cameraRequest != null) cameraRequest.deny();
         cameraRequest = null;
         bridge.finishSave(false);
@@ -172,12 +191,36 @@ public final class PhoneLinkActivity extends Activity {
         return generator.generateKey();
     }
 
+    private void sendLanAnswer(String id, String response) {
+        runOnUiThread(() -> {
+            if (web == null || isFinishing()) return;
+            web.evaluateJavascript("globalThis.dispatchEvent(new CustomEvent('my-mate-lan-answer',{detail:{id:"
+                + JSONObject.quote(id) + ",response:" + JSONObject.quote(response) + "}}))", null);
+        });
+    }
+
     public final class Bridge {
         private String state = "idle";
         private Uri destination;
         private OutputStream output;
 
         @JavascriptInterface public boolean isDebug() { return BuildConfig.DEBUG; }
+        @JavascriptInterface public void exchangeLanOffer(String id, String target, String pin, String body) {
+            if (id == null || !id.matches("[a-f0-9-]{36}") || target == null || target.length() > 240
+                    || pin == null || body == null || body.length() > 96 * 1024 || lanExecutor.isShutdown()) return;
+            if (!lanBusy.compareAndSet(false, true)) {
+                sendLanAnswer(id, "{\"type\":\"busy\"}");
+                return;
+            }
+            lanExecutor.execute(() -> {
+                String response;
+                try { response = LanOfferClient.exchange(target, pin, body); }
+                catch (SSLHandshakeException error) { response = "{\"type\":\"identity_error\"}"; }
+                catch (Exception error) { response = "{\"type\":\"offline\"}"; }
+                finally { lanBusy.set(false); }
+                sendLanAnswer(id, response);
+            });
+        }
 
         @JavascriptInterface public synchronized String getLink() {
             String stored = preferences.getString("sealed_link", "");
@@ -205,7 +248,25 @@ public final class PhoneLinkActivity extends Activity {
             } catch (Exception error) { return false; }
         }
 
-        @JavascriptInterface public void openManual() { runOnUiThread(() -> startActivity(new Intent(PhoneLinkActivity.this, RemoteActivity.class))); }
+        @JavascriptInterface public void openManual() {
+            runOnUiThread(() -> {
+                getSharedPreferences(RemoteActivity.CONNECTION_PREFERENCES, MODE_PRIVATE)
+                    .edit().putString(RemoteActivity.CONNECTION_MODE, "manual").apply();
+                startActivity(new Intent(PhoneLinkActivity.this, RemoteActivity.class));
+            });
+        }
+
+        @JavascriptInterface public boolean openHttpsPairing(String target) {
+            final String page;
+            try { page = ConnectionAddress.httpsPairingPage(target); }
+            catch (IllegalArgumentException error) { return false; }
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                startActivity(new Intent(PhoneLinkActivity.this, RemoteActivity.class).putExtra(RemoteActivity.HTTPS_PAIRING_PAGE, page));
+                finish();
+            });
+            return true;
+        }
 
         @JavascriptInterface public synchronized boolean beginSave(String name) {
             if (!"idle".equals(state) || name == null) return false;

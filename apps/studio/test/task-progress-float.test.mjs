@@ -59,6 +59,19 @@ test("workflow steps become a checklist; boundary nodes are left out", () => {
   assert.match(card, /data-action="open-task-next-step">Details/u);
 });
 
+test("a partial delivery keeps evidence coverage visible when every step has ended", () => {
+  const guidance = { statusKey: "partial_delivery", tone: "warn", statusLabel: "Partial delivery · 1/12 indicators verified" };
+  const detail = dagDetail(["succeeded", "succeeded", "succeeded"]);
+  const model = buildTaskProgressFloatModel({ detail, guidance, expanded: false });
+  const pill = renderTaskProgressFloat(model, escape);
+  assert.match(pill, /is-collapsed warn[\s\S]*Partial delivery · 1\/12 indicators verified/u);
+  assert.doesNotMatch(pill, /task-progress-float-count|&#10003;/u);
+  const card = renderTaskProgressFloat({ ...model, expanded: true }, escape);
+  assert.match(card, /Partial delivery · 1\/12 indicators verified/u);
+  assert.doesNotMatch(card, /progressbar|3 of 3 done/u);
+  assert.match(card, /Collect price pages/u);
+});
+
 test("the Main Agent's checklist shows for direct work; a bare objective does not", () => {
   const detail = {
     session: { session_id: "t", status: "running" },

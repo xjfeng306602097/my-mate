@@ -61,6 +61,7 @@ export const STABLE_DIRECT_TOOL_NAMES = [
   "workspace_git_commit",
   "workspace_git_branch",
   "workspace_git_stash",
+  "workspace_git_worktree",
   "workspace_run_command",
   "workspace_shell_exec",
   "workspace_shell_close",
@@ -150,6 +151,7 @@ const WORKSPACE_CHANGE_TOOLS = [
   "workspace_git_commit",
   "workspace_git_branch",
   "workspace_git_stash",
+  "workspace_git_worktree",
   "workspace_run_command",
   "workspace_shell_exec",
   "workspace_shell_close",
@@ -177,12 +179,14 @@ const CLOCK_PATTERN = /(?:\b(?:what(?:'s|\s+is)?\s+the\s+)?(?:current\s+)?(?:loc
 const CLOCK_FALSE_POSITIVE_PATTERN = /(?:time\s+(?:limit|budget|complexity)|时间(?:限制|预算|复杂度))/iu;
 const CURRENT_FACT_PATTERN = /(?:\b(?:current|currently|latest|today(?:'s)?|tonight|now|live|real[-\s]?time|up[-\s]?to[-\s]?date|look\s+up|search\s+(?:the\s+)?web|find\s+online)\b|(?:今天|今日|当前|现在|最新|实时|查一下|查询一下|搜索一下|网上查|联网查))/iu;
 const WEB_FACT_DOMAIN_PATTERN = /(?:\b(?:weather|forecast|temperature|exchange\s+rate|currency|price|stock|market|news|score|schedule|flight|traffic|availability|release|version|rate|ranking)\b|天气|预报|气温|汇率|币价|价格|股价|行情|新闻|比分|赛程|航班|路况|库存|可用性|发布|版本|利率|排名)/iu;
-const EXPLICIT_WEB_PATTERN = /(?:\b(?:web|online|internet|website|source\s+(?:url|link)|online\s+source)\b|网页|网站|联网|互联网|来源链接)/iu;
+const EXPLICIT_WEB_PATTERN = /(?:\b(?:web|online|internet|website|source\s+(?:url|link)|online\s+source)\b|网页|网站|联网|互联网|来源链接|网上(?:找|查|搜))/iu;
 const WRITE_OR_COMMAND_PATTERN = /(?:\b(?:create|generate|write|edit|modify|update|delete|move|rename|refactor|implement|fix|build|install|run|test|format|lint|compile|save|export)\b|创建|生成|新建|写入|写到|保存到|修改|编辑|更新|删除|移动|重命名|重构|实现|修复|开发|构建|安装|运行|执行|测试|格式化|编译|导出)/iu;
 // A file extension starts with a letter: "glm-5.2" or "v1.4" is a version, not a file.
 const WORKSPACE_TARGET_PATTERN = /(?:\b(?:file|folder|directory|repo|repository|workspace|code|source|project|page|component|test|build|command)\b|\.[A-Za-z]\w{0,11}\b|文件|目录|仓库|工作区|代码|源码|项目|页面|组件|测试|构建|命令|登录页)/iu;
 const NEGATED_FILE_OPERATION_PATTERN = /(?:不要|别|无需|不需要|不得|禁止|勿|不)\s*(?:创建|生成|写入|保存|导出|修改|编辑|运行|执行)?\s*(?:任何|一个|一份|新的?)?\s*(?:文件|文档|file|document|artifact)|(?:do\s+not|don't|never|without|avoid|no\s+need\s+to)\s+(?:create|generate|write|save|export|edit|run|execute)?\s*(?:a|any|new)?\s*(?:file|document|artifact)/iu;
 const WORKSPACE_READ_PATTERN = /(?:\b(?:read|inspect|search|find|list|review|explain|summari[sz]e|analy[sz]e)\b|读取|查看|检查|搜索|查找|列出|评审|解释|总结|分析)/iu;
+const CODE_REVIEW_PATTERN = /^(?:please\s+|can you\s+)?(?:code review|review (?:the )?(?:changes|patch|diff)|look over (?:this|the) patch)\b|^(?:(?:请(?:帮我)?|帮我|麻烦你)\s*)?(?:代码审查|审查代码|(?:审一下|过一遍|看一遍)[^。！？\n]{0,20}(?:提交|改动|补丁))/iu;
+const PRINTABLE_ARTIFACT_PATTERN = /^(?:(?:请(?:帮我)?|帮我|麻烦你)\s*)?(?:整理|做成|排成)[^。！？\n]{0,36}(?:可打印|打印版)|^(?:please\s+|can you\s+)?(?:prepare|turn it into|make)\b[^.!?\n]{0,36}\b(?:print-ready|printable)\b/iu;
 const ARTIFACT_PATTERN = /(?:\b(?:pptx?|presentation|slides?|docx?|document|xlsx?|spreadsheet|pdf)\b|演示文稿|幻灯片|文档|表格|电子表格)/iu;
 const SCHEDULE_PATTERN = /(?:\b(?:reminders?|remind\s+me|recurring\s+tasks?|cron(?:\s+jobs?)?|scheduled\s+tasks?|my\s+schedules?)\b|定时任务|计划任务|日程提醒|提醒我|创建日程|查看日程|修改日程|删除日程|每隔.+(?:提醒|执行)|每天.+(?:提醒|执行)|每周.+(?:提醒|执行)|每月.+(?:提醒|执行))/iu;
 const MEMORY_PATTERN = /(?:\b(?:memory|recall|remember\s+(?:that|this|my|for\s+future)|forget\s+(?:the\s+)?(?:saved\s+)?memory)\b|记住|记忆|忘记(?:这条|这个)?记忆|回忆|想起)/iu;
@@ -331,6 +335,14 @@ export function projectConversationCapabilities(
   const writeRequested = hasAffirmativeConversationWriteRequest(intentMessage);
   const workspaceChange = writeRequested && workspaceTarget;
 
+  if (!webIntent && !writeRequested && PRINTABLE_ARTIFACT_PATTERN.test(routingMessage)) {
+    return narrowedProjection(input, {
+      profile: "artifact_generation", confidence: "high",
+      tool_names: ["workspace_list", "workspace_read_text", "pdf_create"],
+      finalization_mode: "agent_loop", reason: "The request asks for a printable deliverable.",
+    });
+  }
+
   if (workspaceChange) {
     return narrowedProjection(input, {
       profile: "workspace_change",
@@ -366,7 +378,9 @@ export function projectConversationCapabilities(
   }
 
   // Opting out of capture is a constraint on another task, not a request to manage saved Memory.
-  const memoryIntent = intentMessage.replace(/(?:不要|不需要|无需|禁止|别|不)(?:(?:写入|存入|保存到?|记录到?)\s*)?(?:长期)?记忆|\b(?:do not|don't|never)\s+(?:save|store|record|write)\b[^.!?;\n]{0,50}\bmemory\b/giu, " ");
+  const memoryIntent = intentMessage
+    .replace(/(?:不要|不需要|无需|禁止|别|不)\s*(?:(?:写入|存入|保存到?|记录到?|从|根据|依据|基于|依赖|凭|使用|引用|调用|参考)\s*)?(?:已有|已保存的?|长期)?\s*记忆/giu, " ")
+    .replace(/\b(?:do not|don't|never|without)\s+(?:save|store|record|write|use|rely|answer|fill|infer|recall)\b[^.!?;,\n]{0,50}\bmemory\b/giu, " ");
   if (MEMORY_PATTERN.test(memoryIntent)) {
     return narrowedProjection(input, {
       profile: "memory_operation",
@@ -379,6 +393,14 @@ export function projectConversationCapabilities(
 
   if (explicitWebIntent && webIntent) {
     return webProjection(input);
+  }
+
+  if (!writeRequested && CODE_REVIEW_PATTERN.test(routingMessage)) {
+    return narrowedProjection(input, {
+      profile: "workspace_read", confidence: "high",
+      tool_names: ["workspace_list", "workspace_read_text"],
+      finalization_mode: "agent_loop", reason: "The request asks for a read-only review of code changes.",
+    });
   }
 
   if (workspaceTarget && WORKSPACE_READ_PATTERN.test(routingMessage)) {

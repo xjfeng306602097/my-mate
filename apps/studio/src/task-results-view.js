@@ -3,6 +3,7 @@ import { canPreviewAppliedWorkspaceHtml, groupAgentOutputs, taskOutputKeys } fro
 import { canPreviewWorkspaceText, formatWorkspaceBytes } from "./workspace-change-diff-model.js";
 import { renderWorkspaceSnapshotAction } from "./task-files-view.js";
 import { compactArtifactDiffLines } from "./artifact-preview-model.js";
+import { hasPartialTaskDelivery, userTaskStatus } from "./task-status-vocabulary.js";
 
 function taskResultFileType(item) {
   const extension = String(item?.title || "").split(".").pop()?.toUpperCase() || "";
@@ -113,6 +114,7 @@ export function buildTaskResultItemsView(detail, { state, getExecutionDeliverabl
 
 
 export function taskResultEmptyState(status) {
+  if (status === "partial_delivery") return { title: "No file attachments", detail: "The partial result is in the conversation." };
   if (["completed", "succeeded", "success"].includes(status)) return { title: "Task completed · No file attachments", detail: "The result is in the conversation. This task did not produce a separate file." };
   if (["failed", "error"].includes(status)) return { title: "No files were produced", detail: "The task could not finish. Open the conversation to review the failure and recovery options." };
   if (["cancelled", "canceled"].includes(status)) return { title: "Task stopped · No file attachments", detail: "Open the conversation to review any saved progress." };
@@ -155,17 +157,18 @@ export function renderTaskResultsView(detail, { state, buildTaskResultItems, esc
                 </article>`).join("")}</div>`
     : '<div class="task-workboard-empty"><strong>No matching files</strong><p>Try a different name or path.</p></div>';
 
-  const executionStatus = workspaceChangeSet?.status === "pending"
+  const executionStatus = hasPartialTaskDelivery(detail) ? "partial_delivery" : workspaceChangeSet?.status === "pending"
     ? "waiting_human"
     : detail?.task_checkpoint?.status || detail?.agent_dag?.status || detail?.latest_run?.status || detail?.workspace_state?.run_status || detail?.session?.status || "not started";
   const empty = taskResultEmptyState(executionStatus);
+  const display = executionStatus === "partial_delivery" ? userTaskStatus(executionStatus, detail) : { tone: statusTone(executionStatus), label: taskStatusLabel(executionStatus) };
   const decisionCount = getExecutionQueueItems(detail).length + (workspaceChangeSet?.status === "pending" ? 1 : 0);
   return `
     <section class="task-workboard-panel" data-workspace-focus="task-results">
       <div class="task-results-heading">
         <div class="task-workboard-title">
           <span class="task-workboard-file-icon" aria-hidden="true">&#9636;</span>
-          <div><h3>${escapeHtml(String(resultItems.length))} file${resultItems.length === 1 ? "" : "s"}</h3><div class="task-workboard-delta-summary">${addedLineCount ? `<span class="is-added">+${escapeHtml(String(addedLineCount))}</span>` : ""}${deletedLineCount ? `<span class="is-deleted">-${escapeHtml(String(deletedLineCount))}</span>` : ""}<span class="${escapeHtml(statusTone(executionStatus))}">${escapeHtml(taskStatusLabel(executionStatus))}</span>${decisionCount ? `<span class="warn">${escapeHtml(`${decisionCount} to review`)}</span>` : ""}</div></div>
+          <div><h3>${escapeHtml(String(resultItems.length))} file${resultItems.length === 1 ? "" : "s"}</h3><div class="task-workboard-delta-summary">${addedLineCount ? `<span class="is-added">+${escapeHtml(String(addedLineCount))}</span>` : ""}${deletedLineCount ? `<span class="is-deleted">-${escapeHtml(String(deletedLineCount))}</span>` : ""}<span class="${escapeHtml(display.tone)}">${escapeHtml(display.label)}</span>${decisionCount ? `<span class="warn">${escapeHtml(`${decisionCount} to review`)}</span>` : ""}</div></div>
         </div>
         <div class="task-workboard-header-actions">
           ${detail?.session?.status === "completed" ? `<button class="secondary compact-button" type="button" data-action="create-skill-from-task">Save as Skill</button>` : ""}

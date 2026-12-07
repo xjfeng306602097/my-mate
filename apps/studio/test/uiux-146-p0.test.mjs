@@ -40,7 +40,7 @@ import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarku
 test("U-01: the Task status set is small and every raw status maps into it", () => {
   assert.deepEqual(Object.values(USER_TASK_STATUS).map((status) => status.label), [
     "New task", "Ready", "In progress", "Waiting for your reply", "Needs your decision", "Changes ready to apply",
-    "Paused", "Completed", "Failed", "Cancelled",
+    "Paused", "Partial delivery", "Completed", "Failed", "Cancelled",
   ]);
   const labels = new Set(Object.values(USER_TASK_STATUS).map((status) => status.label));
   for (const raw of ["draft", "planning", "running", "waiting_human", "blocked", "awaiting_approval", "paused",

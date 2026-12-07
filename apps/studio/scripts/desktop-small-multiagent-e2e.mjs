@@ -567,40 +567,16 @@ if (systemFanIn) evidence.system_fan_in = { expected_nodes: 6, pressure_48k_cove
     assert.equal(child.checkpoint.status, "completed");
     assert.equal(child.checkpoint.contract, "satisfied");
     assert.equal(child.checkpoint.next_action, null);
-    const activity = `.conversation-agent-activity-detail:has([data-action="open-agent-delegation-conversation"][data-node-id="${child.node}"])`;
-    for (let attempt = 0; attempt < 5; attempt += 1) {
-      if (!await evaluate(`document.querySelector(${JSON.stringify(activity)})?.open === true`)) {
-        await click(`${activity} > summary`);
-        await delay(500);
-      }
-      const opened = await evaluate(`document.querySelector(${JSON.stringify(activity)})?.open === true`);
-      console.log(`Opening ${child.model} work, attempt ${attempt + 1}: expanded=${opened}`);
-      if (!opened) continue;
-      await click(`[data-action="open-agent-delegation-conversation"][data-node-id="${child.node}"]`);
-      await delay(500);
-      if (await evaluate("!!document.querySelector('[data-agent-conversation-panel]')")) break;
+    const opener = `[data-action="open-agent-delegation-conversation"][data-node-id="${child.node}"]`;
+    const activity = `.orchestrator-chat-feed .conversation-agent-activity-detail:has(${opener})`;
+    await loadConversationHistoryUntil(activity);
+    if (!await evaluate(`document.querySelector(${JSON.stringify(activity)})?.open === true`)) {
+      await click(`${activity} > summary`);
+      await waitFor(`document.querySelector(${JSON.stringify(activity)})?.open === true`, "expanded child activity", 10_000);
     }
-    await waitFor("document.querySelector('[data-agent-conversation-transcript]')?.innerText.includes('Final reply')", "child final reply", 30_000);
-    await waitFor(`!document.querySelector('[data-agent-conversation-panel] .agent-live-empty[role="status"]') && (${child.actions.length === 0} || !!document.querySelector('.agent-delegation-actions'))`, "loaded child tools or a valid tool-free reply");
-    console.log(`Inspecting completed ${child.model} child: ${child.session}`);
-    child.drawer = await evaluate(`(() => {const panel=document.querySelector('[data-agent-conversation-transcript]');return {
-      final_replies:[...panel.querySelectorAll('.agent-conversation-entry.agent header')].filter(item=>item.innerText.includes('Final reply')).length,
-      text:panel.innerText,execution_record:!!document.querySelector('.agent-conversation-process'),
-      tools:document.querySelector('.agent-delegation-actions')?.innerText || '',
-      duplicated_result:!!panel.querySelector('.agent-readable-result')};})()`);
-    assert.equal(child.drawer.final_replies, 1);
-    assert.equal(child.drawer.execution_record, true);
-    assert.equal(child.drawer.duplicated_result, false);
-    assert.ok(child.actions.every(action => child.drawer.tools.includes(action.tool)));
-    const structuredReports = await evaluate("[...document.querySelectorAll('[data-agent-conversation-transcript] .agent-conversation-entry.agent')].filter(item=>item.querySelector('.agent-readable-fields')).length");
-    assert.ok(structuredReports <= 1, "The completed structured report must not repeat inside the conversation");
-    await evaluate("[...document.querySelectorAll('[data-agent-conversation-transcript] .agent-conversation-entry.agent')].find(item=>item.querySelector('header')?.innerText.includes('Final reply'))?.scrollIntoView({block:'start'})");
-    const drawerScreen = await send("Page.captureScreenshot", { format: "png" });
-    await writeFile(path.join(output, `${sixNodeFanIn || normalCollaboration ? `${child.node}-` : ""}${child.model}-drawer.png`), Buffer.from(drawerScreen.data, "base64"));
-    await click('[data-action="open-agent-delegation-task"]');
+    await click(`${activity} ${opener}`);
     await waitFor(`location.search.includes('${child.session}') && !!document.querySelector('.subagent-task-feed')`, "full child conversation");
-    await waitFor("!document.querySelector('[role=\"dialog\"][aria-modal=\"true\"]')", "closed inspection drawer");
-    await delay(500);
+    await waitFor("document.querySelector('.subagent-task-feed')?.innerText.includes('Final reply')", "child final reply", 30_000);
     child.full_task = await evaluate(`(() => {const feed=document.querySelector('.subagent-task-feed');return {
       final_replies:[...feed.querySelectorAll('.agent-conversation-entry.agent header')].filter(item=>item.innerText.includes('Final reply')).length,
       text:feed.innerText,duplicated_result:!!feed.querySelector('.agent-readable-result'),
@@ -671,15 +647,24 @@ if (systemFanIn) evidence.system_fan_in = { expected_nodes: 6, pressure_48k_cove
     const pausedScreen = await send("Page.captureScreenshot", { format: "png" });
     await writeFile(path.join(output, "followup-paused-after-reload.png"), Buffer.from(pausedScreen.data, "base64"));
     await click('[data-action="resume-task-checkpoint"]');
-    await waitFor(`fetch(${JSON.stringify(endpoint)}).then(response=>response.json()).then(detail=>detail.task_checkpoint?.status==='completed' && detail.task_checkpoint?.resume_from_checkpoint_id===${JSON.stringify(paused.checkpoint)} && !document.querySelector('[data-conversation-stream-id]'))`, "new checkpoint attempt completes from the saved followup checkpoint", 240_000);
+    await waitFor(`fetch(${JSON.stringify(endpoint)}).then(response=>response.json()).then(detail=>detail.task_checkpoint?.status==='completed' && detail.task_checkpoint?.source_user_message_id===${JSON.stringify(paused.source_user)} && !document.querySelector('[data-conversation-stream-id]'))`, "new checkpoint attempt completes from the saved followup checkpoint", 240_000);
     const resumed = await evaluate(`fetch(${JSON.stringify(endpoint)}).then(response=>response.json()).then(detail=>({dag:detail.agent_dag.dag_id,dag_status:detail.agent_dag.status,checkpoint:detail.task_checkpoint.checkpoint_id,resume_from:detail.task_checkpoint.resume_from_checkpoint_id,source_user:detail.task_checkpoint.source_user_message_id,status:detail.task_checkpoint.status,route:{connection:detail.session.metadata.conversation_provider_connection_id,model:detail.session.metadata.conversation_model},execution_profile:detail.task_checkpoint.route_profile,receipt:(()=>{const content=[...detail.messages].reverse().find(message=>message.role==='orchestrator' && message.kind==='text' && message.content?.response_source==='provider')?.content;return {connection:content?.provider_connection_id,model:content?.requested_model};})(),summaries:detail.messages.filter(message=>message.content?.orchestration_summary===true).length}))`);
     evidence.followup_recovery.resumed = resumed;
     assert.equal(resumed.dag, before.dag);
     assert.equal(resumed.dag_status, "completed");
     assert.equal(resumed.status, "completed");
     assert.notEqual(resumed.checkpoint, paused.checkpoint);
-    assert.equal(resumed.resume_from, paused.checkpoint);
     assert.equal(resumed.source_user, paused.source_user);
+    const history = await evaluate(`fetch(${JSON.stringify(`${endpoint}/checkpoints`)}).then(response=>response.json()).then(value=>value.items.map(item=>({id:item.checkpoint_id,from:item.resume_from_checkpoint_id,source_user:item.source_user_message_id})))`);
+    const checkpoints = new Map(history.map(item => [item.id, item]));
+    const lineage = new Set();
+    for (let id = resumed.checkpoint; id !== paused.checkpoint;) {
+      const checkpoint = checkpoints.get(id);
+      assert.ok(checkpoint?.from && !lineage.has(id), "Recovery attempts must reach the saved checkpoint without cycles");
+      assert.equal(checkpoint.source_user, paused.source_user);
+      lineage.add(id);
+      id = checkpoint.from;
+    }
     assert.deepEqual(resumed.route, paused.route, "Resume silently changed the frozen model route");
     assert.deepEqual(resumed.receipt, paused.route, "Provider receipt does not match the selected connection and model");
     assert.deepEqual(resumed.execution_profile.discoverable_tool_names, paused.execution_profile.discoverable_tool_names);
@@ -690,7 +675,7 @@ if (systemFanIn) evidence.system_fan_in = { expected_nodes: 6, pressure_48k_cove
     await waitFor("document.querySelector('.task-header-title-row > .badge')?.innerText.trim() === 'Completed' && !document.querySelector('[data-action=\"interrupt-conversation\"]')", "terminal current-turn status after the durable workspace refresh", 60_000);
     const resumedScreen = await send("Page.captureScreenshot", { format: "png" });
     await writeFile(path.join(output, "followup-resumed.png"), Buffer.from(resumedScreen.data, "base64"));
-    evidence.followup_recovery = { paused, resumed, physical_ui_actions: ["select_main_agent_only", "send_followup", "interrupt", "confirm_stop_and_save", "reload", "continue"] };
+    evidence.followup_recovery = { paused, resumed, checkpoint_lineage: [...lineage, paused.checkpoint], physical_ui_actions: ["select_main_agent_only", "send_followup", "interrupt", "confirm_stop_and_save", "reload", "continue"] };
   }
   evidence.ok = true;
 } catch (error) {

@@ -27,6 +27,8 @@ export interface SpawnIsolatedOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   maxBuffer?: number;
+  /** Observe decoded stdout while the isolated process is still running. */
+  onStdout?: (chunk: string) => void;
   limits?: JobObjectLimits;
   mode?: IsolationMode;
   /** Trusted client binary (git): Job Object instead of fail-closed on Windows non-trusted-local. */
@@ -49,18 +51,33 @@ export function spawnIsolated(file: string, args: string[], options: SpawnIsolat
     });
     const max = options.maxBuffer ?? 8 * 1024 * 1024;
     let stdout = ""; let stderr = ""; let timedOut = false;
+    let stdoutBytes = 0;
+    let stdoutError: { cause: unknown } | undefined;
     const kill = () => { child.kill(); };
     const timer = options.timeoutMs ? setTimeout(() => { timedOut = true; kill(); }, options.timeoutMs) : null;
     const onAbort = () => kill();
     options.signal?.addEventListener("abort", onAbort, { once: true });
     if (options.signal?.aborted) kill();
-    child.stdout.on("data", (c: Buffer) => { if (stdout.length < max) stdout += c.toString("utf8"); });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (stdout.length < max) stdout += chunk;
+      if (stdoutError || timedOut || options.signal?.aborted || !options.onStdout) return;
+      try {
+        stdoutBytes += Buffer.byteLength(chunk, "utf8");
+        if (stdoutBytes > max) throw Object.assign(new Error("Isolated process exceeded its stdout limit."), { code: "native_output_limit" });
+        options.onStdout(chunk);
+      } catch (cause) {
+        stdoutError = { cause };
+        kill();
+      }
+    });
     child.stderr.on("data", (c: Buffer) => { if (stderr.length < max) stderr += c.toString("utf8"); });
     child.once("error", (error) => { if (timer) clearTimeout(timer); reject(error); });
     child.once("close", (code) => {
       if (timer) clearTimeout(timer);
       options.signal?.removeEventListener("abort", onAbort);
-      resolve({ code, stdout, stderr, timedOut, mode });
+      if (stdoutError) reject(stdoutError.cause);
+      else resolve({ code, stdout, stderr, timedOut, mode });
     });
     child.stdin.on("error", () => undefined);
     child.stdin.end(options.input ?? "");

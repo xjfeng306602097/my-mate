@@ -1,4 +1,5 @@
-import { listProviderConnections, providerConnectionStatus, providerModelConfigurationRevision, providerModelVerification, resolveProviderModelLimits } from "./provider-connection-store.js";
+import { getProviderConnection, listDelegationProviderConnections, listProviderConnections, providerConnectionStatus, providerModelConfigurationRevision, providerModelVerification, resolveProviderModelLimits } from "./provider-connection-store.js";
+import { isDesktopAgentConnection } from "./desktop-codex-conversation.js";
 import { getProviderCircuitState } from "./provider-circuit-breaker.js";
 import { getActiveWorkspaceId } from "./request-security.js";
 import { isPlainObject, slugify } from "./utils.js";
@@ -40,6 +41,7 @@ export interface ProviderModelCandidate {
 }
 
 export interface ProviderModelSearchInput {
+  includeDesktop?: boolean;
   workspaceId: string;
   query?: string | null;
   matchMode?: MatchMode;
@@ -112,7 +114,9 @@ function allCandidates(input: ProviderModelSearchInput): ProviderModelCandidate[
   const contextMinimum = positiveInteger(input.minimumContextWindow, "minimumContextWindow");
   const outputMinimum = positiveInteger(input.minimumOutputTokens, "minimumOutputTokens");
   const candidates: ProviderModelCandidate[] = [];
-  for (const connection of listProviderConnections().filter((item) => item.workspace_id === workspaceId && (!connectionId || item.connection_id === connectionId))) {
+  const explicitDesktop = connectionId && isDesktopAgentConnection(connectionId) ? getProviderConnection(connectionId) : null;
+  const connections = explicitDesktop ? [explicitDesktop] : input.includeDesktop ? listDelegationProviderConnections() : listProviderConnections();
+  for (const connection of connections.filter((item) => item.workspace_id === workspaceId && (!connectionId || item.connection_id === connectionId))) {
     const credential = providerConnectionStatus(connection);
     for (const model of [...new Set([...connection.models, ...(connection.default_model ? [connection.default_model] : [])])]) {
       const match = modelMatch(connection, model, query, mode);

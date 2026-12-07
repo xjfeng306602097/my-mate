@@ -1,10 +1,12 @@
 const http = require("node:http");
+const { randomBytes } = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const WebSocket = require("ws");
 const { RemoteDeviceStore, equal } = require("./remote-device-store.cjs");
+const { PhoneInvitation } = require("./phone-link-auth.cjs");
 
 const COOKIE = "my_mate_remote";
 const MAX_BUFFER = 4 * 1024 * 1024;
@@ -20,7 +22,7 @@ const ASSETS = new Map([
 function publicOrigin(value) {
   if (!String(value || "").trim()) return "";
   const url = new URL(String(value).trim());
-  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/") throw new Error("请输入不带路径的 HTTPS 地址，例如 https://my-pc.example.ts.net。");
+  if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/") throw new Error("请输入不带路径的 HTTPS 地址，例如 https://phone.example.com。");
   return url.origin;
 }
 function cookieToken(req) {
@@ -47,6 +49,8 @@ class RemoteAccessHost {
     this.options = options;
     this.store = new RemoteDeviceStore(options.storeFile);
     this.store.state.publicOrigin = publicOrigin(this.store.state.publicOrigin);
+    this.httpsInvitation = new PhoneInvitation();
+    this.httpsProbe = null;
     this.server = null;
     this.sockets = new Map();
     this.starting = null;
@@ -75,11 +79,12 @@ class RemoteAccessHost {
     if (!input.enabled) {
       this.store.state.enabled = false;
       this.store.pairing = null;
+      this.httpsInvitation.clear();
       await this.stop();
     } else {
       const previous = this.store.state.publicOrigin;
       this.store.state.publicOrigin = origin;
-      if (previous !== origin) this.closeClients();
+      if (previous !== origin) { this.httpsInvitation.clear(); this.closeClients(); }
       await this.start();
       this.store.state.enabled = true;
     }
@@ -116,6 +121,33 @@ class RemoteAccessHost {
   issuePairing() {
     if (!this.store.state.enabled || !this.server?.listening) throw new Error("请先开启手机访问。");
     return { ...this.store.issuePairing(this.credential()), ...this.status() };
+  }
+  async issueHttpsPairing() {
+    const { enabled, publicOrigin: origin } = this.status();
+    if (!enabled || !this.server?.listening || !origin) throw new Error("请先开启手机访问并保存公网 HTTPS 地址。");
+    if (this.httpsProbe) throw new Error("正在验证公网入口，请稍后重试。");
+    const probe = { path: `/remote/pairing-check/${randomBytes(18).toString("base64url")}`,
+      proof: randomBytes(18).toString("base64url") };
+    this.httpsProbe = probe;
+    let response;
+    try {
+      const request = this.options.publicFetch || fetch;
+      response = await request(`${origin}${probe.path}`, { credentials: "omit", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(8_000) });
+    } catch {
+      throw new Error("电脑无法访问公网 HTTPS 地址。请检查网络、DNS 和 HTTPS 证书。");
+    } finally { this.httpsProbe = null; }
+    void response.body?.cancel().catch(() => {});
+    if (this.store.state.publicOrigin !== origin || !this.store.state.enabled || !this.server?.listening) {
+      throw new Error("手机访问设置已更改，请重新生成二维码。");
+    }
+    if (response.status >= 500) {
+      throw new Error(`公网入口已响应（HTTP ${response.status}）。请检查隧道是否在线，以及目标是否为手机访问服务。`);
+    }
+    if (response.status !== 204 || response.headers.get("x-my-mate-pairing-check") !== probe.proof) {
+      throw new Error("公网 HTTPS 地址未连到本机手机访问服务。请核对隧道的目标地址。");
+    }
+    const { secret, expiresAt } = this.httpsInvitation.issue(this.credential());
+    return { text: `${origin}/#mymate-pair-${secret}`, expiresAt };
   }
   async stop() {
     for (const socket of this.sockets.keys()) socket.terminate();
@@ -174,6 +206,10 @@ class RemoteAccessHost {
     res.setHeader("content-security-policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     const origin = this.requestOrigin(req);
     const url = new URL(req.url, origin);
+    if (req.method === "GET" && origin === this.store.state.publicOrigin && url.pathname === this.httpsProbe?.path) {
+      res.writeHead(204, { "x-my-mate-pairing-check": this.httpsProbe.proof });
+      return res.end();
+    }
     const asset = ASSETS.get(url.pathname);
     if (req.method === "GET" && asset) {
       res.setHeader("content-type", asset[1]);
@@ -183,9 +219,31 @@ class RemoteAccessHost {
     if (req.method === "POST" && url.pathname === "/remote/pair") {
       if (req.headers.origin !== origin || !String(req.headers["content-type"] || "").startsWith("application/json")) return json(res, 403, { message: "请求来源不被允许。" });
       const input = await body(req);
+      const credential = this.credential();
+      let claim;
+      const name = typeof input.name === "string" ? input.name.trim().slice(0, 80) || "手机" : "手机";
+      if (input.invite !== undefined) {
+        if (origin !== this.store.state.publicOrigin) return json(res, 403, { message: "请使用二维码中的公网地址。" });
+        claim = this.httpsInvitation.claim(input.invite, credential);
+        if (!claim) return json(res, 401, { message: "二维码已失效，请在电脑上重新生成。" });
+        const accepted = await this.options.onConfirmPairing?.(name);
+        const valid = this.httpsInvitation.consume(claim, this.credential());
+        if (res.destroyed) return;
+        if (!valid || !accepted || this.store.state.publicOrigin !== origin || !this.store.state.enabled) {
+          return json(res, 401, { message: "电脑未确认配对，或邀请已过期。" });
+        }
+      }
       const response = await this.gateway("/api/auth/me");
       if (!response.ok) return json(res, 503, { message: "电脑端身份暂时不可用。" });
-      const paired = this.store.pair(input.code, input.name, await response.json(), this.credential());
+      const identity = await response.json();
+      if (res.destroyed) return;
+      if (!this.store.state.enabled || credential !== this.credential() || (claim && this.store.state.publicOrigin !== origin)) {
+        return json(res, 401, { message: "手机访问设置已更改，请重新配对。" });
+      }
+      if (claim && (!identity?.principal?.principal_id || !identity.selected_workspace?.workspace_id)) {
+        return json(res, 503, { message: "电脑端身份暂时不可用。" });
+      }
+      const paired = claim ? this.store.enroll(name, identity, credential) : this.store.pair(input.code, input.name, identity, credential);
       res.setHeader("set-cookie", `${COOKIE}=${paired.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${origin.startsWith("https:") ? "; Secure" : ""}`);
       return json(res, 200, { device: { id: paired.device.id, name: paired.device.name }, csrf: this.store.csrf(paired.device) });
     }

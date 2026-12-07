@@ -99,5 +99,5 @@ test("the Workspace Diff modal keeps review actions and the selected file contra
   assert.match(html, /aria-label="Workspace Diff preview"/);
   assert.match(html, /data-action="select-workspace-diff-preview-file"/);
   assert.match(html, /data-action="review-task-workspace-change"/);
-  assert.match(html, /const ready = true;/);
+  assert.match(html.replace(/<[^>]+>/gu, ""), /const ready = true;/);
 });

@@ -8,8 +8,9 @@ export interface CommandOutcome { exit_code: number | null; timed_out: boolean; 
 
 export function runArgv(argv: string[], cwd: string, timeoutMs: number): CommandOutcome {
   // A nested `node --test` must not inherit the parent test runner context, or it reports success unconditionally.
-  const env: NodeJS.ProcessEnv = { ...process.env, CI: "1", PYTHONDONTWRITEBYTECODE: "1" };
-  delete env.NODE_TEST_CONTEXT;
+  const allowed = new Set(["PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "VIRTUAL_ENV"]);
+  const env: NodeJS.ProcessEnv = { CI: "1", PYTHONDONTWRITEBYTECODE: "1" };
+  for (const [name, value] of Object.entries(process.env)) if (allowed.has(name.toUpperCase())) env[name] = value;
   const result = spawnSync(argv[0]!, argv.slice(1), {
     cwd, timeout: timeoutMs, encoding: "utf8", windowsHide: true, maxBuffer: 32 * 1024 * 1024,
     env,

@@ -6,6 +6,7 @@ const fromBase64 = text => Uint8Array.from(atob(text.replace(/-/g, "+").replace(
 const toBase64Url = bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const encoder = new TextEncoder();
 const failure = message => new Error(message || "暂时连不上电脑，请稍后重试。");
+const privateIpv4 = /^(?:10\.[0-9]{1,3}|192\.168|172\.(?:1[6-9]|2[0-9]|3[01]))\.[0-9]{1,3}\.[0-9]{1,3}$/u;
 
 function validateLink(data, allowLocal) {
   const credential = data?.invite || data?.token;
@@ -14,9 +15,11 @@ function validateLink(data, allowLocal) {
     throw failure("请扫描电脑端 My Mate 显示的配对二维码。");
   }
   const relay = new URL(data.relay);
-  if ((relay.protocol !== "wss:" && !(allowLocal && relay.protocol === "ws:" && relay.hostname === "127.0.0.1"))
+  const lan = relay.protocol === "https:" && secretPattern.test(data.pin || "") && !!relay.port && privateIpv4.test(relay.hostname);
+  if ((!lan && relay.protocol !== "wss:" && !(allowLocal && relay.protocol === "ws:" && relay.hostname === "127.0.0.1"))
       || relay.username || relay.password || relay.search || relay.hash || relay.pathname !== "/") throw failure("二维码中的连接地址无效。");
-  return { v: 1, route: data.route, key: data.key, relay: relay.origin, ...(data.invite ? { invite: data.invite } : { token: data.token }) };
+  return { v: 1, route: data.route, key: data.key, relay: relay.origin, ...(lan ? { pin: data.pin } : {}),
+    ...(data.invite ? { invite: data.invite } : { token: data.token }) };
 }
 
 export function parseInvitation(text, allowLocal = false) {
@@ -33,11 +36,17 @@ export async function verifyAnswer(link, nonce, offer, answer) {
 }
 
 async function dial(link, onFrame, onClose, onStatus, registerCancel) {
-  const signaling = new WebSocket(`${link.relay}/v1/phone/${link.route}`);
+  const url = `${link.relay}/v1/phone/${link.route}`;
+  const signaling = link.pin ? null : new WebSocket(url);
   const nonce = crypto.randomUUID();
   let pc, channel, send, offer, disconnectedTimer, settled = false, authenticated = false;
   let signalStep = 0;
-  const dispose = () => { clearTimeout(disconnectedTimer); pc?.close(); signaling.close(); };
+  const dispose = () => {
+    clearTimeout(disconnectedTimer);
+    if (acceptLanEvent) globalThis.removeEventListener("my-mate-lan-answer", acceptLanEvent);
+    pc?.close(); signaling?.close();
+  };
+  let acceptLanEvent;
   return await new Promise((resolve, reject) => {
     const timer = setTimeout(() => fail(failure("连接超时，请确认电脑保持在线。")), 65_000);
     function fail(error) {
@@ -45,10 +54,9 @@ async function dial(link, onFrame, onClose, onStatus, registerCancel) {
       settled = true; clearTimeout(timer); dispose(); reject(error);
     }
     registerCancel(() => fail(failure("连接已取消。")));
-    signaling.onclose = () => { if (signalStep < 2) fail(failure()); };
-    signaling.onmessage = async event => {
+    const processSignal = async data => {
       try {
-        const message = JSON.parse(event.data);
+        const message = JSON.parse(data);
         if (message.type === "ice" && signalStep === 0) {
           signalStep = 1;
           pc = new RTCPeerConnection({ iceServers: message.iceServers });
@@ -78,14 +86,31 @@ async function dial(link, onFrame, onClose, onStatus, registerCancel) {
             if (pc.connectionState === "disconnected") disconnectedTimer = setTimeout(disconnect, 5000);
           };
           offer = await gather(pc, await pc.createOffer());
-          if (!settled) signaling.send(JSON.stringify({ type: "offer", nonce, sdp: offer }));
+          if (settled) return;
+          const payload = JSON.stringify({ type: "offer", nonce, sdp: offer });
+          if (signaling) signaling.send(payload);
+          else globalThis.MyMateAndroid.exchangeLanOffer(nonce, url, link.pin, payload);
         } else if (message.type === "answer" && signalStep === 1 && offer) {
           signalStep = 2;
           if (!await verifyAnswer(link, nonce, offer, message)) return fail(failure("无法验证电脑身份，请在电脑上重新扫码配对。"));
           if (!settled) await pc.setRemoteDescription({ type: "answer", sdp: message.sdp });
-        } else fail(failure(message.type === "busy" ? "连接请求较多，请稍后重试。" : "电脑暂时离线，请确认 My Mate 正在运行。"));
+        } else if (message.type === "identity_error") fail(failure("无法验证电脑身份，请在电脑上重新扫码配对。"));
+        else fail(failure(message.type === "busy" ? "连接请求较多，请稍后重试。"
+          : link.pin ? "无法通过 Wi-Fi 连接电脑，请检查两台设备的网络和电脑防火墙。" : "电脑暂时离线，请确认 My Mate 正在运行。"));
       } catch (error) { fail(error); }
     };
+    if (signaling) {
+      signaling.onclose = () => { if (signalStep < 2) fail(failure()); };
+      signaling.onmessage = event => { void processSignal(event.data); };
+    } else if (typeof globalThis.MyMateAndroid?.exchangeLanOffer === "function") {
+      acceptLanEvent = event => {
+        if (event.detail?.id !== nonce) return;
+        globalThis.removeEventListener("my-mate-lan-answer", acceptLanEvent);
+        void processSignal(event.detail.response);
+      };
+      globalThis.addEventListener("my-mate-lan-answer", acceptLanEvent);
+      void processSignal('{"type":"ice","iceServers":[]}');
+    } else fail(failure("请更新 Android 版 My Mate 后再扫码。"));
   });
 }
 

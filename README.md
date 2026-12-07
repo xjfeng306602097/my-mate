@@ -28,8 +28,9 @@ Windows and macOS do not currently provide equivalent native process isolation.
 The local Desktop identity is intended for a single user on loopback; see
 [security and data handling](SECURITY.md) before operating services on a network.
 
-Provider behavior depends on the configured endpoint and model. Recent live
-checks used DeepSeek; Codex and Claude live acceptance remain incomplete.
+Provider behavior depends on the configured endpoint and model. Live checks
+cover DeepSeek and read-only Local Codex in source Desktop. Full Codex Worker
+and Claude acceptance remain incomplete.
 Websites can reject retrieval, and multi-source research can take several
 minutes or return missing fields. See [retrieval limits](#web-retrieval) for evidence and cache behavior. APIs and local data
 formats can change during Alpha; back up your data before upgrading.
@@ -155,6 +156,21 @@ a valid signature. Unsigned local builds are development candidates.
 
 Desktop source contracts run on Windows, Linux and macOS in CI; this does not
 establish signed installer or native write-isolation support on every platform.
+
+### Local Codex in Desktop
+
+On trusted-local Windows Desktop, sign in using the Codex CLI and select
+**Local Codex** in the conversation model menu. Refresh the Local agents list
+under **Provider & Skills** after signing in. Restart Desktop services after
+installing or moving the CLI so that the service can find the executable.
+
+Text turns use the native account's default model through an ephemeral
+`codex exec` process in a temporary directory. The process reads its own login
+and runs with a read-only sandbox and user configuration disabled. Shell,
+plugin, MCP, and web-search tools are disabled. My Mate records the reply and
+checkpoint in the conversation.
+The first version displays the reply when the CLI completes. Use a configured
+tool-capable model for files and workflows.
 
 The Claude SDK can use a trusted installed CLI through the absolute path in
 `MY_MATE_CLAUDE_CODE_EXECUTABLE`. An installed or apparently logged-in CLI still

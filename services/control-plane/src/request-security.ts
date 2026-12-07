@@ -195,6 +195,8 @@ export function requiredPermission(req: Request): WorkspacePermission {
   }
   if (path.startsWith("/session-recall")) return "memory.read";
   if (path.startsWith("/skill-host")) return method === "GET" ? "workspace.read" : "registry.manage";
+  if (path.startsWith("/im/channels")) return method === "GET" ? "workspace.read" : "registry.manage";
+  if (path.startsWith("/computer-use")) return method === "GET" ? "workspace.read" : "registry.manage";
   if (path.startsWith("/notifications")) return "workspace.read";
   if (path.startsWith("/schedules")) return method === "GET" ? "workspace.read" : "mission.edit";
   if (method === "GET") return path === "/audit-events" ? "audit.read" : "workspace.read";

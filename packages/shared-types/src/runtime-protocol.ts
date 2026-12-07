@@ -9,6 +9,7 @@ export type RuntimeAgentRuntime =
   | "local"
   | "codex"
   | "claude-sdk"
+  | "deepseek-harness"
   | "kimi"
   | "glm"
   | (string & {});
@@ -154,6 +155,7 @@ export interface RuntimeHarnessSpec {
   runtime_agent_ref: string | null;
   harness_profile: string | null;
   provider_connection?: {
+    max_output_tokens?: number;
     connection_id: string;
     agent_runtime: string;
     provider: string;

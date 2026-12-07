@@ -53,6 +53,37 @@ same SBOM and Critical vulnerability gate.
 - `glm`: the Claude Agent SDK harness pointed at a GLM
   Anthropic-compatible endpoint, default model `glm-5.2`.
 - `kimi`: Kimi command/stream-json compatibility harness.
+- `deepseek-harness`: the official DeepSeek Harness (DSH) in its dedicated Linux Worker image.
+
+### Run a DeepSeek Harness Agent
+
+Build the image from the repository root on a Docker host with Linux Landlock ABI 3 or later.
+
+```sh
+docker build --target deepseek-harness --build-arg MY_MATE_RUNTIME_WORKER_IMAGE=my-mate-runtime-worker:deepseek-harness -f services/runtime-worker/Dockerfile -t my-mate-runtime-worker:deepseek-harness .
+```
+
+Start the Control Plane with the Docker Worker dispatcher (`MY_MATE_RUNTIME_DISPATCHER=docker-worker`).
+Set `MY_MATE_DEEPSEEK_WORKER_IMAGE` on the Control Plane if your Docker host uses a different image tag.
+Include the pinned model endpoint in the Worker's production egress policy. For example, a firewall allowlist
+for the official API would include `api.deepseek.com:443`. The existing Manager connectivity rules still apply.
+The image supplies the official DSH release `0.2.2-rc.5` and its own Node 24 interpreter.
+The Worker checks its installation and kernel sandbox before advertising this harness.
+
+In Studio, open the Agent editor, choose **DeepSeek Harness · Worker** under **Recommended settings → Model routing**,
+and pin a verified Chat Completions connection and model. Publish the Agent and assign it a text analysis or review node.
+The published Agent version stores `runtime_policy.executor = "deepseek-harness"`. Its
+`model_policy.provider_connection_id` and `model_policy.model` identify the pinned model route and credential.
+My Mate can gate the node on approval, supply upstream results as text, and pass its answer to the next reviewer.
+Each execution starts a private DSH session with an empty workspace and zero tools. My Mate retains the Worker receipt,
+usage when reported, and terminal evidence. An interrupted accepted turn requires review before another model request.
+
+To replay the mixed DAG on Windows, point `MY_MATE_TEST_WORKFLOW_CLAUDE_BIN` and/or
+`MY_MATE_TEST_WORKFLOW_CODEX_BIN` at signed-in native CLIs and set `MY_MATE_TEST_WORKFLOW_DEEPSEEK_DOCKER=1`.
+If Docker runs in a dedicated WSL distribution, also set `MY_MATE_TEST_WORKFLOW_DOCKER_WSL_DISTRO` to its name.
+From `services/control-plane`, run
+`node --experimental-sqlite --import tsx --test --test-name-pattern "mixed DAG" test/orchestration-protocol-reviewer-coverage.test.ts`.
+The DSH process uses a loopback model fixture inside Docker. Each enabled Desktop reviewer uses its own signed-in provider.
 
 Codex and Claude no longer use one-shot commands by default. Set
 `MY_MATE_CODEX_HARNESS=command` or `MY_MATE_CLAUDE_HARNESS=command` together
@@ -87,8 +118,10 @@ also apply to bridged calls and are restored from completed action receipts.
 
 This bridge does not change Codex built-in tool admission: app-server cannot
 enforce a finite budget before every native tool starts. Finite-budget Codex
-turns still require the Direct execution boundary. Claude/GLM MCP handlers
-consume the tool budget before invoking the bridge.
+turns still require the Direct execution boundary. On supported Claude/GLM SDK routes, a
+pre-tool hook checks native tools and MCP handlers check bridged tools before execution.
+Bounded turns require the verified bundled CLI and a host policy that preserves these checks.
+Routes with an unknown hook policy report the finite budget as unsupported.
 
 Compatibility command harnesses receive the normalized task prompt on stdin. The complete
 `RuntimeWorkerJob` is written under `.my-mate/jobs` in the mounted workspace,

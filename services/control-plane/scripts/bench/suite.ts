@@ -17,6 +17,10 @@ export interface SuiteOptions {
   scenario?: string | null;
   log?: (line: string) => void;
   pricingCatalog?: PricingCatalog;
+  memoryRecall?: boolean;
+  streamOutput?: boolean;
+  modelRoutingPolicy?: RunContext["modelRoutingPolicy"];
+  fetchImpl?: typeof fetch;
 }
 
 export function ensureFixtureConnection(): void {
@@ -42,8 +46,10 @@ export async function runSuite(tasks: BenchTask[], options: SuiteOptions): Promi
   const pricingCatalog = structuredClone(options.pricingCatalog ?? loadPricingCatalog());
   for (const task of tasks) {
     const ctx: RunContext = {
-      mode: fixture ? "fixture" : "live", connectionId, model, maxToolRounds: options.maxToolRounds, pricingCatalog,
-      fetchImpl: fixture ? createFixtureFetch(task, options.fixtureAgent!) : undefined,
+      mode: fixture ? "fixture" : "live", connectionId, model, maxToolRounds: options.maxToolRounds, pricingCatalog, memoryRecall: options.memoryRecall,
+      modelRoutingPolicy: options.modelRoutingPolicy,
+      fetchImpl: fixture ? createFixtureFetch(task, options.fixtureAgent!) : options.fetchImpl,
+      streamOutput: options.streamOutput,
     };
     const result = await runTask(task, ctx);
     results.push(result);

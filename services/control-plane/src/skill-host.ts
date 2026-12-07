@@ -6,6 +6,12 @@ import { DATA_DIR, REPO_ROOT, SKILL_INVOCATIONS_DIR, SKILL_PACKAGES_DIR } from "
 import { getJsonStorageBackend, renameWithRetry } from "./storage-backend.js";
 import { getSkillWorkspaceProfile, recordSkillEvaluation } from "./skill-platform-store.js";
 import { scanSkillPackage } from "./skill-marketplace.js";
+import {
+  discoverOpenStandardSkillDirectories,
+  readOpenStandardSkillPackage,
+  type OpenStandardSkillDiscoveryOptions,
+} from "./skill-open-standard.js";
+import { normalizeSkillText, rankSkillSearch, skillKeywordScore, skillSearchTerms } from "./skill-search.js";
 import type {
   SessionRecord,
   SkillInvocationRecord,
@@ -352,7 +358,7 @@ export class SkillHost {
   private readonly errors: SkillPackageStatus[] = [];
   private discovered = false;
 
-  discover(): SkillPackageStatus[] {
+  discover(options: { openStandard?: OpenStandardSkillDiscoveryOptions } = {}): SkillPackageStatus[] {
     this.packages.clear();
     this.errors.length = 0;
     const add = (directory: string, source: SkillPackageSource, workspaceId: string | null) => {
@@ -382,6 +388,67 @@ export class SkillHost {
     }
     for (const customRoot of (process.env.MY_MATE_SKILL_DIRS || "").split(path.delimiter).map((item) => item.trim()).filter(Boolean)) {
       for (const directory of scanDirectories(path.resolve(customRoot))) add(directory, "custom", null);
+    }
+    const openCandidates = discoverOpenStandardSkillDirectories({
+      dataDir: DATA_DIR,
+      repoRoot: REPO_ROOT,
+      ...(options.openStandard || {}),
+    });
+    for (const candidate of openCandidates) {
+      const globalKey = packageKey(null, candidate.skillId);
+      const scopedKey = packageKey(candidate.workspaceId, candidate.skillId);
+      // Native my-mate.skill.json packages always take precedence over open-standard skills.
+      if (this.packages.has(globalKey) || this.packages.has(scopedKey)) continue;
+      const result = readOpenStandardSkillPackage(
+        candidate.dirPath,
+        candidate.source,
+        candidate.origin,
+        candidate.workspaceId,
+      );
+      if (!result.ok) {
+        this.errors.push({
+          skill_id: result.skillId,
+          workspace_id: result.workspaceId,
+          name: result.name,
+          version: "0.0.0",
+          description: "Open-standard Skill blocked during security scan or validation.",
+          category: "open-standard",
+          risk_level: "T2",
+          allowed_tools: [],
+          required_capabilities: [],
+          permission_scopes: [],
+          activation_keywords: [],
+          negative_keywords: [],
+          activation_policy: "explicit_only",
+          platforms: [],
+          resources: [],
+          scripts: [],
+          input_schema: {},
+          output_contract: {},
+          source: result.source,
+          enabled: false,
+          status: "error",
+          error: result.error,
+          compatibility: "blocked",
+          missing_requirements: [],
+          instructions_digest: "",
+          root_path: result.rootPath,
+          manifest_path: result.manifestPath,
+          metadata: {
+            open_standard: true,
+            open_standard_origin: result.origin,
+            scan_blockers: result.blockers,
+          },
+          publisher: null,
+          license: null,
+          trust_level: result.source === "open_project" ? "workspace" : "community",
+        });
+        continue;
+      }
+      const key = packageKey(result.pkg.workspaceId, result.pkg.manifest.id);
+      if (this.packages.has(packageKey(null, result.pkg.manifest.id)) || this.packages.has(key)) continue;
+      this.packages.set(key, result.pkg);
+      indexPackage(result.pkg, result.pkg.workspaceId);
     }
     this.discovered = true;
     return this.listPackages("default");
@@ -457,14 +524,12 @@ export class SkillHost {
   }
 
   search(workspaceId: string, query: string, limit = 5): SkillPackageStatus[] {
-    const terms = query.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(Boolean);
+    const normalized = normalizeSkillText(query);
+    if (!normalized) return [];
+    const terms = skillSearchTerms(normalized);
     return this.listPackages(workspaceId)
       .filter((item) => item.status === "ready")
-      .map((item) => {
-        const haystack = [item.skill_id, item.name, item.description, item.category, ...item.activation_keywords].join(" ").toLowerCase();
-        const score = terms.reduce((sum, term) => sum + (haystack.includes(term) ? 1 : 0), 0);
-        return { item, score };
-      })
+      .map((item) => ({ item, score: rankSkillSearch(item, normalized, terms) }))
       .filter((entry) => entry.score > 0)
       .sort((left, right) => right.score - left.score || left.item.skill_id.localeCompare(right.item.skill_id))
       .slice(0, Math.min(12, Math.max(1, limit)))
@@ -472,7 +537,7 @@ export class SkillHost {
   }
 
   recommend(workspaceId: string, text: string): { status: SkillPackageStatus; source: "explicit" | "intent" } | null {
-    const normalized = text.trim().toLowerCase();
+    const normalized = normalizeSkillText(text);
     if (!normalized || /(?:what|which|list|available).{0,20}skills?|skills?.{0,20}(?:available|list)|(?:有什么|有哪些|列出|可用).{0,8}skill/iu.test(normalized)) return null;
     const profile = getSkillWorkspaceProfile(workspaceId);
     const ready = this.listPackages(workspaceId).filter((item) =>
@@ -484,14 +549,6 @@ export class SkillHost {
       /(?:use|using|with|activate|load|使用|启用|调用|用)/iu.test(normalized));
     if (explicit) return { status: explicit, source: "explicit" };
     if (!profile.auto_activation) return null;
-    const explicitWorkspaceIntent = /(?:\bworkspace(?:\s+(?:operations?|tools?|sandbox|files?|directory))?\b|workspace_(?:list|read_text|search|apply_operations|run_command|status)\b|\u5de5\u4f5c\u533a(?:\u64cd\u4f5c|\u5de5\u5177|\u6587\u4ef6|\u76ee\u5f55|\u6c99\u7bb1)?)/iu.test(text);
-    if (explicitWorkspaceIntent) {
-      const workspaceSkill = ready.find((item) =>
-        item.activation_policy === "auto" &&
-        item.allowed_tools.includes("workspace_apply_operations") &&
-        item.allowed_tools.includes("workspace_status"));
-      if (workspaceSkill) return { status: workspaceSkill, source: "intent" };
-    }
     // A capability id is a stronger intent signal than generic prose such as
     // "current" or "test". Prefer the auto Skill that actually declares the
     // requested tool before applying keyword scoring.
@@ -509,14 +566,16 @@ export class SkillHost {
     const ranked = ready
       .filter((item) => item.activation_policy === "auto")
       .map((item) => {
-        const negative = item.negative_keywords.some((keyword) => normalized.includes(keyword.toLowerCase()));
-        const matches = item.activation_keywords.filter((keyword) => normalized.includes(keyword.toLowerCase()));
-        const specificity = matches.reduce((score, keyword) => score + Math.min(24, [...keyword].length), 0);
-        return { item, score: negative ? -1 : specificity };
+        const negative = skillKeywordScore(normalized, item.negative_keywords);
+        return { item, score: negative ? -1 : skillKeywordScore(normalized, item.activation_keywords) };
       })
       .filter((entry) => entry.score > 0)
       .sort((left, right) => right.score - left.score || left.item.skill_id.localeCompare(right.item.skill_id));
-    return ranked[0] ? { status: ranked[0].item, source: "intent" } : null;
+    if (ranked[0]) return { status: ranked[0].item, source: "intent" };
+    if (!/(?:\bworkspace\s+(?:operations?|tools?)\b|工作区(?:操作|工具))/iu.test(normalized)) return null;
+    const workspaceSkill = ready.find(item => item.activation_policy === "auto" &&
+      item.allowed_tools.includes("workspace_apply_operations") && item.allowed_tools.includes("workspace_status"));
+    return workspaceSkill ? { status: workspaceSkill, source: "intent" } : null;
   }
 
   load(input: { workspaceId: string; session: SessionRecord; skillId: string; actionId: string | null; activationSource?: SkillInvocationRecord["activation_source"] }) {

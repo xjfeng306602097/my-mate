@@ -86,3 +86,16 @@ HEALTHCHECK --interval=5s --timeout=2s --start-period=2s --retries=3 \
   CMD ["node", "-e", "fetch('http://127.0.0.1:4040/health').then((response)=>process.exit(response.ok?0:1)).catch(()=>process.exit(1))"]
 
 CMD ["node", "dist/src/daemon.js"]
+
+# Dedicated DSH image. Its Node 24 interpreter is private to the native CLI.
+FROM node:24-alpine AS dsh-dependencies
+RUN npm install --prefix /opt/deepseek --omit=dev --no-audit --no-fund \
+    @deepseek-ai/dsh@0.2.2-rc.5 @deepseek-ai/dsh-llm-pi-ai@0.2.2-rc.5
+
+FROM runtime AS deepseek-harness
+COPY --from=dsh-dependencies /usr/local/bin/node /app/deepseek/bin/node
+COPY --from=dsh-dependencies /opt/deepseek/node_modules /app/deepseek/node_modules
+ENV MY_MATE_DEEPSEEK_DSH_ROOT=/app/deepseek/node_modules/@deepseek-ai/dsh
+ENV MY_MATE_DEEPSEEK_NODE=/app/deepseek/bin/node
+
+FROM runtime AS default

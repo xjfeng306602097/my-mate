@@ -1,6 +1,6 @@
 import { extractedHtml, findWebEvidence } from "./web-capabilities.js";
 
-export function compactWebPageEvidence(content: Record<string, unknown>, query?: string, locator?: Record<string, unknown>): Record<string, unknown> | null {
+export function compactWebPageEvidence(content: Record<string, unknown>, query?: string, locator?: Record<string, unknown>, researchMetrics?: readonly string[]): Record<string, unknown> | null {
   if (typeof content.content !== "string") return null;
   let readable = content.content;
   let links = Array.isArray(content.links) ? content.links : [];
@@ -19,6 +19,11 @@ export function compactWebPageEvidence(content: Record<string, unknown>, query?:
     if (Buffer.byteLength(JSON.stringify([...retainedLinks, link]), "utf8") <= 1_600) retainedLinks.push(link);
   }
   if (retainedLinks.length) page.links = retainedLinks;
+  const publicationCandidates = Array.isArray(content.source_index_candidates)
+    ? content.source_index_candidates.filter((candidate): candidate is string => typeof candidate === "string").slice(0, 3) : [];
+  if (publicationCandidates.length && Buffer.byteLength(JSON.stringify(publicationCandidates), "utf8") <= 900) {
+    page.source_index_candidates = publicationCandidates;
+  }
   for (const key of ["ok", "code", "url", "title", "source_label", "source_id", "status", "fetched_at", "evidence_kind", "document_format", "truncated",
     "message", "recovery_hint", "fetch_mode",
     "find", "find_match", "find_offset", "find_source_chars", "find_source_truncated", "find_representation", "find_match_kind"]) {
@@ -30,11 +35,31 @@ export function compactWebPageEvidence(content: Record<string, unknown>, query?:
     if (content.find_match === true && typeof content.find_excerpt === "string" && typeof content.find === "string") {
       page.find_excerpt = findWebEvidence(content.find_excerpt, content.find, Math.min(240, Math.floor(characters / 4))).find_excerpt;
       page.content_excerpt = readable.slice(0, Math.min(320, characters));
-    } else page.content_excerpt = webEvidenceExcerpt(readable, query, characters);
+    } else page.content_excerpt = researchMetricExcerpts(readable, researchMetrics, characters) || webEvidenceExcerpt(readable, query, characters);
     if (characters < 1_800) delete page.links;
     if (Buffer.byteLength(JSON.stringify(page), "utf8") <= 5 * 1024) return page;
   }
   return null;
+}
+
+function researchMetricExcerpts(text: string, metrics: readonly string[] = [], maxChars: number): string {
+  if (!metrics.length || text.length <= maxChars) return "";
+  const labels = [...new Set(metrics.map(metric => metric.replace(/\s*[(（][^()（）]*[)）]/gu, "").trim()).filter(Boolean))];
+  const locations = labels.map(label => findWebEvidence(text, label, 0)).filter(match => match.find_match === true)
+    .slice(0, Math.max(1, Math.floor(maxChars / 120)));
+  const separator = "\n...[excerpt]...\n";
+  const windowSize = Math.floor(maxChars / Math.max(1, locations.length)) - separator.length;
+  const ranges = locations.map(match => {
+    const start = Math.max(0, Number(match.find_offset) - Math.min(52, Math.floor(windowSize / 3)));
+    return { start, end: Math.min(text.length, start + windowSize) };
+  }).sort((a, b) => a.start - b.start);
+  const merged: typeof ranges = [];
+  for (const range of ranges) {
+    const previous = merged.at(-1);
+    if (previous && range.start <= previous.end) previous.end = Math.max(previous.end, range.end);
+    else merged.push(range);
+  }
+  return merged.map(({ start, end }) => text.slice(start, end)).join(separator);
 }
 
 function queryTerms(query: string): string[] {

@@ -37,6 +37,8 @@ function readRequestBody(req) {
 }
 
 async function proxyApi(req, res) {
+  const disconnect = new AbortController();
+  res.once("close", () => disconnect.abort());
   try {
     const target = `${GATEWAY_BASE_URL}${req.url}`;
     const pathname = new URL(req.url || "/", "http://studio.local").pathname;
@@ -60,6 +62,7 @@ async function proxyApi(req, res) {
         ...(req.headers["idempotency-key"] ? { "idempotency-key": req.headers["idempotency-key"] } : {}),
       },
       body,
+      signal: disconnect.signal,
     });
     const contentType = upstream.headers.get("content-type") || "application/json; charset=utf-8";
     const isSse = /^\/api\/sessions\/[^/]+\/stream$/u.test(pathname) ||
@@ -77,7 +80,7 @@ async function proxyApi(req, res) {
 
     if (isSse && upstream.body) {
       const upstreamStream = Readable.fromWeb(upstream.body);
-      req.on("close", () => upstreamStream.destroy());
+      res.once("close", () => upstreamStream.destroy());
       upstreamStream.on("error", () => {
         if (!res.writableEnded) {
           res.end();

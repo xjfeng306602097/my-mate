@@ -613,6 +613,7 @@ test("Workflow status separates failed and skipped nodes from succeeded progress
 test("a pending workspace change set defaults to the Outputs tab", () => {
   const { renderTaskWorkspaceRail } = createRailHarness();
   const html = renderTaskWorkspaceRail(railDetail({
+    session: { session_id: "task-1", status: "completed" },
     agent_dag: {
       dag_id: "dag-1",
       status: "completed",
@@ -630,7 +631,7 @@ test("a pending workspace change set defaults to the Outputs tab", () => {
   }));
   assert.match(html, /aria-selected="true"[^>]*tabindex="0"[^>]*data-action="select-task-rail-tab" data-tab="outputs"/);
   assert.match(html, /<section class="task-output-rail"/);
-  assert.match(html, /Awaiting change review/);
+  assert.match(html, /Changes ready to apply/);
   assert.match(html, /data-action="open-workspace-diff-preview"/);
   assert.ok(!html.includes('data-action="review-task-workspace-change"'));
 });

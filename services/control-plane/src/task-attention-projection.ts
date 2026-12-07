@@ -6,6 +6,42 @@ import type {
   TaskCheckpointRecord,
 } from "./types.js";
 
+const ARTIFACT_WORKER_UNAVAILABLE_CODES = new Set([
+  "artifact_worker_image_unavailable",
+  "artifact_worker_docker_unavailable",
+  "artifact_worker_registry_unavailable",
+]);
+
+function isArtifactWorkerCode(value: unknown): value is string {
+  return typeof value === "string" && ARTIFACT_WORKER_UNAVAILABLE_CODES.has(value);
+}
+
+/** Extracts an active Artifact Worker runtime blocker code from a DAG's blocking state or blocked nodes. */
+export function artifactWorkerErrorCodeForDag(dag: Pick<AgentDagRecord, "blocking_reason" | "nodes"> | null | undefined): string | null {
+  if (!dag) return null;
+  if (isArtifactWorkerCode(dag.blocking_reason?.code)) return dag.blocking_reason!.code;
+  const details = dag.blocking_reason?.details;
+  if (details && typeof details === "object" && !Array.isArray(details)) {
+    const code = (details as Record<string, unknown>).artifact_worker_error_code;
+    if (isArtifactWorkerCode(code)) return code;
+  }
+  for (const node of dag.nodes || []) {
+    if (node.status !== "blocked") continue;
+    const meta = node.metadata;
+    if (meta && typeof meta === "object" && !Array.isArray(meta)) {
+      if (isArtifactWorkerCode(meta.error_code)) return meta.error_code;
+      const block = meta.workspace_runtime_block;
+      if (block && typeof block === "object" && !Array.isArray(block)) {
+        const failed = (block as Record<string, unknown>).failed_action;
+        if (failed && typeof failed === "object" && !Array.isArray(failed) && isArtifactWorkerCode((failed as Record<string, unknown>).error_code)) {
+          return String((failed as Record<string, unknown>).error_code);
+        }
+      }
+    }
+  }
+  return null;
+}
+
 type AttentionInput = {
   sessionStatus?: string | null;
   dagStatus?: string | null;
@@ -83,6 +119,19 @@ export function projectTaskAttention(input: AttentionInput): TaskAttentionProjec
   const pendingGate = (input.gates || []).find((gate) => gate.status === "pending");
   if (pendingGate) {
     const category = gateCategory(pendingGate);
+    const gateWorkerError = text(input.artifactWorkerErrorCode);
+    const workerUnavailable = gateWorkerError && isArtifactWorkerCode(gateWorkerError) &&
+      (category === "workspace_runtime" || category === "completion_contract");
+    if (workerUnavailable) {
+      const promptText = text(pendingGate.prompt);
+      const nextAction = promptText && /(?:Docker Desktop|Artifact Worker)/iu.test(promptText)
+        ? promptText
+        : gateWorkerError === "artifact_worker_docker_unavailable"
+          ? "Start Docker Desktop, then approve the Gate to render the missing files."
+          : "Build or install the configured Artifact Worker image, then approve the Gate to render the missing files.";
+      return state("waiting", "workspace_runtime", gateWorkerError, true, nextAction, "gate");
+    }
+    const workspaceRuntimePrompt = category === "workspace_runtime" ? text(pendingGate.prompt) : null;
     return state(
       "waiting",
       category,
@@ -95,7 +144,9 @@ export function projectTaskAttention(input: AttentionInput): TaskAttentionProjec
           : category === "provider_configuration"
             ? "Configure or enable the selected Provider, then approve the Gate."
             : category === "workspace_runtime"
-              ? "Restore the Workspace runtime, then approve the Gate."
+              ? (workspaceRuntimePrompt && /(?:Docker Desktop|Artifact Worker)/iu.test(workspaceRuntimePrompt)
+                  ? workspaceRuntimePrompt
+                  : "Restore the Workspace runtime, then approve the Gate.")
               : category === "workspace_authorization"
                 ? "Authorize the Workspace capability in Desktop, then approve the Gate."
                 : category === "completion_contract" || category === "loop_limit"

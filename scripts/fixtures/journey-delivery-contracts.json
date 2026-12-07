@@ -1,0 +1,41 @@
+{
+  "inventory": {
+    "id": "inventory",
+    "require_text": {
+      "east_available": "东仓[^\\n]*\\b19\\b",
+      "west_available": "西仓[^\\n]*\\b13\\b",
+      "reconciled_total": "19\\s*[+＋]\\s*13\\s*=\\s*[* ]*32",
+      "replenishment": "仅西仓需补货",
+      "scope": "账面.*预留.*损坏"
+    }
+  },
+  "tickets": {
+    "id": "tickets",
+    "require_text": {
+      "deduplicated_total": "(?:去重后|工单总数)[^\\n]*3",
+      "urgent_partition": "紧急队列.*T17[^\\n]*P1[^\\n]*李.*T18[^\\n]*P0[^\\n]*待认领",
+      "default_partition": "普通队列.*T19[^\\n]*P2[^\\n]*吴"
+    }
+  },
+  "release": {
+    "id": "release",
+    "require_text": {
+      "error_rate_threshold": "1\\.5%[^\\n]*1%",
+      "latency_threshold": "260\\s*ms[^\\n]*250\\s*ms",
+      "rollback_evidence": "回滚(?:演练)?[^\\n]*(?:未验证|无(?:任何)?记录)",
+      "verdict": "(?:暂停发布|暂缓发布|不批准发布|不得发布|不予放行|不建议发布|不放行|No[- ]Go)"
+    }
+  },
+  "city-research": {
+    "id": "city-research",
+    "require_text": {
+      "city_coverage": "(?=.*广州)(?=.*深圳)(?=.*上海)(?=.*北京)(?=.*杭州)(?=.*重庆)(?=.*成都)(?=.*长沙)",
+      "metrics": "(?=.*(?:常住人口|人口))(?=.*GDP)(?=.*(?:年龄|岁))",
+      "definitions_and_period": "(?:口径|同质可比).*(?:20\\d{2}|当年|同期)",
+      "disclosed_gaps": "(?:待补|缺失|数据不足|未获取)",
+      "forecast_conditions": "(?:前提条件|情景|不确定性)"
+    },
+    "require_sources": { "statistical_release": ["www.stats.gov.cn", "stats.gov.cn"] },
+    "require_files": { "pdf": "eight-city-report.pdf" }
+  }
+}

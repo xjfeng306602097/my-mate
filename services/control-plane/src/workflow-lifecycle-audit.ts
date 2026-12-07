@@ -187,11 +187,17 @@ export function auditWorkflowLifecycle(input: AuditWorkflowLifecycleInput): Work
 
 export function auditPersistedWorkflowLifecycle(
   rootDag: AgentDagRecord,
-  options: { sessionDags?: AgentDagRecord[]; allChangeSets?: RuntimeWorkspaceChangeSet[]; now?: string } = {},
+  options: {
+    sessionDags?: AgentDagRecord[];
+    dags?: AgentDagRecord[];
+    agentRuns?: AgentRunRecord[];
+    gates?: AgentDagGateRecord[];
+    allChangeSets?: RuntimeWorkspaceChangeSet[];
+    now?: string;
+  } = {},
 ): WorkflowLifecycleAuditReport {
-  const sessionDags = options.sessionDags || listAgentDags(rootDag.workspace_id);
-  const dags = collectWorkflowDags(rootDag, sessionDags);
-  const runs = dags.flatMap((dag) => listWorkflowAgentRuns(rootDag.workspace_id, dag.dag_id));
+  const dags = options.dags || collectWorkflowDags(rootDag, options.sessionDags || listAgentDags(rootDag.workspace_id));
+  const runs = options.agentRuns || dags.flatMap((dag) => listWorkflowAgentRuns(rootDag.workspace_id, dag.dag_id));
   const runIds = new Set(runs.map((run) => run.agent_run_id));
   const nodeIds = new Set(dags.flatMap((dag) => dag.nodes.map((node) => node.node_id)));
   const sessionIds = new Set([...dags.map((dag) => dag.session_id), ...runs.flatMap((run) => run.session_id ? [run.session_id] : [])]);
@@ -206,7 +212,7 @@ export function auditPersistedWorkflowLifecycle(
     rootDag,
     dags,
     agentRuns: runs,
-    gates: dags.flatMap((dag) => listAgentDagGates(rootDag.workspace_id, dag.dag_id)),
+    gates: options.gates || dags.flatMap((dag) => listAgentDagGates(rootDag.workspace_id, dag.dag_id)),
     leases: dags.map((dag) => getAgentDagLease(rootDag.workspace_id, dag.dag_id)),
     changeSets,
     checkpoints,
@@ -217,12 +223,59 @@ export function auditPersistedWorkflowLifecycle(
 export function auditAllPersistedWorkflowLifecycles(): WorkflowLifecycleAuditReport[] {
   const allChangeSets = listRuntimeWorkspaceChangeSets();
   const allDags = listAllAgentDags();
+  const dagsByWorkspace = new Map<string, AgentDagRecord[]>();
+  for (const dag of allDags) {
+    const list = dagsByWorkspace.get(dag.workspace_id) || [];
+    list.push(dag);
+    dagsByWorkspace.set(dag.workspace_id, list);
+  }
   return allDags
     .filter((dag) => !dag.parent_dag_id)
     .map((rootDag) => auditPersistedWorkflowLifecycle(rootDag, {
-      sessionDags: allDags.filter((dag) =>
-        dag.workspace_id === rootDag.workspace_id
-      ),
+      sessionDags: dagsByWorkspace.get(rootDag.workspace_id) || [rootDag],
       allChangeSets,
     }));
+}
+
+export function auditAllPersistedWorkflowLifecyclesChunked(
+  onComplete: (reports: WorkflowLifecycleAuditReport[]) => void,
+  onError?: (error: unknown) => void,
+  chunkSize = 5,
+): void {
+  try {
+    const allChangeSets = listRuntimeWorkspaceChangeSets();
+    const allDags = listAllAgentDags();
+    const dagsByWorkspace = new Map<string, AgentDagRecord[]>();
+    for (const dag of allDags) {
+      const list = dagsByWorkspace.get(dag.workspace_id) || [];
+      list.push(dag);
+      dagsByWorkspace.set(dag.workspace_id, list);
+    }
+    const roots = allDags.filter((dag) => !dag.parent_dag_id);
+    const reports: WorkflowLifecycleAuditReport[] = [];
+    let index = 0;
+    const step = () => {
+      try {
+        const end = Math.min(roots.length, index + Math.max(1, chunkSize));
+        while (index < end) {
+          const rootDag = roots[index++]!;
+          reports.push(auditPersistedWorkflowLifecycle(rootDag, {
+            sessionDags: dagsByWorkspace.get(rootDag.workspace_id) || [rootDag],
+            allChangeSets,
+          }));
+        }
+        if (index < roots.length) {
+          const next = setTimeout(step, 25);
+          next.unref?.();
+          return;
+        }
+        onComplete(reports);
+      } catch (error) {
+        onError?.(error);
+      }
+    };
+    step();
+  } catch (error) {
+    onError?.(error);
+  }
 }

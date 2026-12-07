@@ -83,6 +83,11 @@ export function workflowRunFacts(
   const aggregation = agentDagAggregationProjection(rootDag.workspace_id, rootDag, {
     latestSummary: prefetched.aggregationSummary,
     agentRuns: prefetched.agentRunsByDagId?.get(rootDag.dag_id),
+    ownedDags: dags,
+    ownedAgentRuns: agentRuns,
+    ownedGates: gates,
+    allChangeSets: sessionChangeSets,
+    parentSession: session,
   });
   const retryPlan = getAgentDagRetryPlan(rootDag.workspace_id, rootDag.dag_id);
   const summary = projectWorkflowRunSummary({
@@ -103,6 +108,10 @@ export function workflowRunListSummaries(
   rootDags: AgentDagRecord[],
   sessionDags: AgentDagRecord[],
   allSessionChangeSets?: ReturnType<typeof listRuntimeWorkspaceChangeSets>,
+  prefetched?: {
+    resultsByTaskId?: ReadonlyMap<string, AgentResultRecord[]>;
+    gatesByDagId?: ReadonlyMap<string, AgentDagGateRecord[]>;
+  },
 ): WorkflowRunSummary[] {
   if (!rootDags.length) return [];
   const dagsByRoot = collectWorkflowDagsByRoot(rootDags, sessionDags);
@@ -115,16 +124,35 @@ export function workflowRunListSummaries(
   for (const dag of dagsById.values()) {
     agentRunsByDagId.set(dag.dag_id, listWorkflowAgentRuns(dag.workspace_id, dag.dag_id));
     for (const node of dag.nodes) {
-      resultsByTaskId.set(node.task_id, listAgentResults(node.task_id));
+      const existingResults = prefetched?.resultsByTaskId?.get(node.task_id);
+      resultsByTaskId.set(node.task_id, existingResults !== undefined ? existingResults : listAgentResults(node.task_id));
     }
   }
   const dagIds = new Set(dagsById.keys());
   const gatesByDagId = new Map<string, AgentDagGateRecord[]>();
-  for (const dagId of dagIds) gatesByDagId.set(dagId, []);
-  for (const gate of listAgentDagGates(rootDags[0]!.workspace_id)) {
-    if (!dagIds.has(gate.dag_id)) continue;
-    const gates = gatesByDagId.get(gate.dag_id)!;
-    gates.push(gate);
+  const missingGateDagIds: string[] = [];
+  for (const dagId of dagIds) {
+    const existingGates = prefetched?.gatesByDagId?.get(dagId);
+    if (existingGates !== undefined) {
+      gatesByDagId.set(dagId, existingGates);
+    } else {
+      gatesByDagId.set(dagId, []);
+      missingGateDagIds.push(dagId);
+    }
+  }
+  if (missingGateDagIds.length > 0) {
+    const workspaceId = rootDags[0]!.workspace_id;
+    if (missingGateDagIds.length <= 12) {
+      for (const dagId of missingGateDagIds) {
+        gatesByDagId.set(dagId, listAgentDagGates(workspaceId, dagId));
+      }
+    } else {
+      const missingSet = new Set(missingGateDagIds);
+      for (const gate of listAgentDagGates(workspaceId)) {
+        if (!missingSet.has(gate.dag_id)) continue;
+        gatesByDagId.get(gate.dag_id)!.push(gate);
+      }
+    }
   }
   const aggregationSummaries = findLatestSessionMessagesByKey(
     rootDags[0]!.session_id,

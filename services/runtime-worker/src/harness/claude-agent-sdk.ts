@@ -13,11 +13,34 @@ import { checkpointEvidence } from "./checkpoint-evidence.js";
 import { createTaskContextReader, taskContextToolName } from "./task-context.js";
 import { createConversationTools } from "./conversation-tools.js";
 import { spawn } from "node:child_process";
+import { lstatSync } from "node:fs";
+import { createRequire } from "node:module";
 import { nativeSandboxInvocation } from "@my-mate/execution-runtime/native-sandbox";
 import { providerExecutionFailure } from "../provider-adapters/utils.js";
 
 type ClaudeQuery = (params: Parameters<typeof query>[0]) => AsyncIterable<unknown>;
 let claudeQuery: ClaudeQuery = query;
+const sdkVersion = createRequire(import.meta.url)("@anthropic-ai/claude-agent-sdk/package.json").version;
+
+export function supportsClaudeSdkToolBudget(runtime: "claude-sdk" | "glm", env: NodeJS.ProcessEnv): boolean {
+  if (sdkVersion !== "0.1.77" || env.MY_MATE_CLAUDE_CODE_EXECUTABLE) return false;
+  const baseUrl = runtime === "glm" ? env.MY_MATE_GLM_ANTHROPIC_BASE_URL : env.ANTHROPIC_BASE_URL;
+  // Claude Code may load remote managed policy from the first-party endpoint.
+  // Managed policy can suppress SDK callbacks before tool execution.
+  const endpoint = baseUrl ? URL.parse(baseUrl) : null;
+  if (!endpoint || endpoint.host === "api.anthropic.com") return false;
+  const managedSettings = process.platform === "win32"
+    ? ["C:/Program Files/ClaudeCode/managed-settings.json", "C:/ProgramData/ClaudeCode/managed-settings.json"]
+    : [process.platform === "darwin" ? "/Library/Application Support/ClaudeCode/managed-settings.json" : "/etc/claude-code/managed-settings.json"];
+  return managedSettings.every((file) => {
+    try {
+      lstatSync(file);
+      return false;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+  });
+}
 
 export function setClaudeAgentSdkQueryForTest(next: ClaudeQuery | null): void {
   claudeQuery = next || query;
@@ -82,6 +105,13 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
       const budget = readToolRoundBudget(job);
       assertBudgetAvailable(budget);
       const configuredEnv = { ...process.env, ...job.provision.env };
+      const runtime = job.harness.agent_runtime === "glm" ? "glm" : "claude-sdk";
+      if (budget.remaining !== null && !supportsClaudeSdkToolBudget(runtime, configuredEnv)) {
+        throw Object.assign(new Error("Finite tool budgets require bundled Claude Code in a configuration where managed settings cannot suppress admission hooks."), {
+          code: "runtime_worker_tool_budget_requires_direct_boundary",
+          max_tool_rounds: budget.limit,
+        });
+      }
       const model = job.harness.runtime_agent_ref ||
         (job.harness.agent_runtime === "glm"
           ? configuredEnv.MY_MATE_GLM_MODEL || "glm-5.2"
@@ -115,12 +145,14 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
       else signal.addEventListener("abort", abort, { once: true });
       let iterator: AsyncIterator<unknown> | null = null;
       let providerError: string | null = null;
+      let budgetExceeded = false;
+      const budgetFailure = () => Object.assign(new Error("Runtime Worker tool-round budget was exhausted before the native Claude tool could execute."), {
+        code: "runtime_worker_tool_budget_exhausted",
+        consumed_tool_rounds: budget.consumed,
+        max_tool_rounds: budget.limit,
+      });
       try {
-        let budgetExceeded = false;
-        const configuredMaxTurns = Math.max(1, Number(env.MY_MATE_AGENT_MAX_TURNS) || 8);
-        const maxTurns = budget.remaining === null
-          ? configuredMaxTurns
-          : Math.max(1, Math.min(configuredMaxTurns, budget.remaining));
+        const maxTurns = Math.max(1, Number(env.MY_MATE_AGENT_MAX_TURNS) || 8);
         const stream = claudeQuery({
           prompt: [promptFrom(job), contextReader?.prompt].filter(Boolean).join("\n\n"),
           options: {
@@ -172,25 +204,26 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
             },
             permissionMode: "bypassPermissions",
             allowDangerouslySkipPermissions: true,
-            // `maxTurns` limits conversational turns, not tool rounds. The
-            // SDK permission callback is the pre-execution admission point.
-            canUseTool: async (toolName, input, options) => {
-              if (contextReader && toolName === contextTool || conversationToolNames.has(toolName)) return { behavior: "allow" as const, updatedInput: input, toolUseID: options.toolUseID };
-              if (!consumeToolRound(budget)) {
-                budgetExceeded = true;
-                return {
-                  behavior: "deny" as const,
-                  message: "Runtime Worker tool-round budget exhausted before this tool could execute.",
-                  interrupt: true,
-                  toolUseID: options.toolUseID,
-                };
-              }
-              return {
-                behavior: "allow" as const,
-                updatedInput: input,
-                toolUseID: options.toolUseID,
-              };
-            },
+            ...(budget.remaining === null ? {} : {
+              strictMcpConfig: true,
+              hooks: {
+                PreToolUse: [{ hooks: [async (input) => {
+                  if (input.hook_event_name !== "PreToolUse") return {};
+                  const name = input.tool_name;
+                  // The Worker-owned MCP handlers count at their execution boundary.
+                  if ((contextReader && name === contextTool) || conversationToolNames.has(name)) return {};
+                  if (consumeToolRound(budget)) return {};
+                  budgetExceeded = true;
+                  return {
+                    hookSpecificOutput: {
+                      hookEventName: "PreToolUse" as const,
+                      permissionDecision: "deny" as const,
+                      permissionDecisionReason: "Runtime Worker tool-round budget exhausted before this tool could execute.",
+                    },
+                  };
+                }] }],
+              },
+            }),
             maxTurns,
             abortController,
             env,
@@ -224,13 +257,7 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
           }
         }
         for (const event of adapter.finish()) await emit(event);
-        if (budgetExceeded) {
-          throw Object.assign(new Error("Runtime Worker tool-round budget was exhausted before the native Claude tool could execute."), {
-            code: "runtime_worker_tool_budget_exhausted",
-            consumed_tool_rounds: budget.consumed,
-            max_tool_rounds: budget.limit,
-          });
-        }
+        if (budgetExceeded) throw budgetFailure();
         if (timedOut) {
           throw new Error(`Claude Agent SDK timed out after ${timeoutMs}ms${stderrTail ? `: ${stderrTail.slice(-1500)}` : "."}`);
         }
@@ -247,6 +274,7 @@ export function createClaudeAgentSdkHarness(): HarnessClient {
         });
       } catch (error) {
         if (signal.aborted || (error as { code?: unknown } | null)?.code) throw error;
+        if (budgetExceeded) throw budgetFailure();
         throw providerExecutionFailure(error, [providerError, stderrTail].filter(Boolean).join("\n"), env);
       } finally {
         clearTimeout(timer);

@@ -1,0 +1,201 @@
+.computer-use-settings-card {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+  padding: 20px 0;
+  border-top: 1px solid var(--color-border-subtle, #efeff2);
+}
+
+.computer-use-settings-card h3 {
+  margin: 0 0 4px;
+  font-size: 15px;
+  color: var(--color-text, #18181b);
+}
+
+.computer-use-settings-card p {
+  margin: 0;
+  color: var(--color-text-muted, #6b6b76);
+  font-size: 13px;
+}
+
+.computer-use-settings-card button {
+  flex-shrink: 0;
+}
+
+.computer-use-settings-panel {
+  width: min(640px, calc(100vw - 28px));
+  max-height: 88dvh;
+  overflow: auto;
+  border: 1px solid var(--color-border, #e6e6ea);
+  border-radius: var(--radius-card, 16px);
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #18181b);
+  padding: 24px;
+  box-shadow: var(--shadow-float, 0 18px 48px rgb(24 24 27 / 14%));
+}
+
+.computer-use-settings-panel::backdrop {
+  background: rgb(24 24 27 / 36%);
+  backdrop-filter: blur(3px);
+}
+
+.computer-use-settings-heading,
+.computer-use-status-header,
+.computer-use-lock-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.computer-use-settings-heading h2 {
+  margin: 0;
+  font-size: 18px;
+  letter-spacing: -0.015em;
+}
+
+.computer-use-settings-panel p {
+  color: var(--color-text-muted, #6b6b76);
+  line-height: 1.6;
+  font-size: 13px;
+}
+
+.computer-use-settings-panel .error-message:empty,
+.computer-use-settings-notice:empty {
+  display: none;
+}
+
+.computer-use-settings-panel .error-message {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control, 10px);
+  border: 1px solid #fecaca;
+  background: var(--color-danger-soft, #fdf0f0);
+  color: var(--color-danger, #c2262d);
+  font-size: 13px;
+}
+
+.computer-use-settings-notice {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control, 10px);
+  border: 1px solid #bbf7d0;
+  background: var(--color-success-soft, #edf8f1);
+  color: var(--color-success, #15803d);
+  font-size: 13px;
+}
+
+.computer-use-settings-block {
+  margin-top: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-border-subtle, #efeff2);
+}
+
+.computer-use-settings-block h3 {
+  margin: 0;
+  font-size: 14px;
+  color: var(--color-text, #18181b);
+}
+
+.computer-use-badge,
+.computer-use-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.computer-use-badge.is-ready,
+.computer-use-badge.is-unlocked {
+  background: var(--color-success-soft, #edf8f1);
+  color: var(--color-success, #15803d);
+}
+
+.computer-use-badge.is-missing,
+.computer-use-badge.is-locked {
+  background: var(--color-warning-soft, #fff7e8);
+  color: var(--color-warning, #a15c07);
+}
+
+.computer-use-pill {
+  background: var(--color-surface-muted, #f4f4f5);
+  color: var(--color-text, #18181b);
+}
+
+.computer-use-meta-grid {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.computer-use-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+
+.computer-use-meta-label {
+  color: var(--color-text-muted, #6b6b76);
+  min-width: 84px;
+}
+
+.computer-use-install-hint,
+.computer-use-security-note {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--color-surface-sunken, #fafafa);
+  border: 1px solid var(--color-border-subtle, #efeff2);
+  font-size: 12.5px;
+}
+
+.computer-use-install-hint code {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--color-surface, #ffffff);
+  border: 1px solid var(--color-border, #e6e6ea);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+label.computer-use-consent-toggle {
+  display: flex !important;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--color-text, #18181b);
+  cursor: pointer;
+}
+
+label.computer-use-consent-toggle input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex: 0 0 auto;
+}
+
+.computer-use-settings-actions {
+  margin-top: 14px;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 640px) {
+  .computer-use-settings-card {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 12px;
+  }
+}

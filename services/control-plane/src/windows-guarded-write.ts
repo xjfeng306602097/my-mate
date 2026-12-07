@@ -1,5 +1,7 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 // Windows has no openat API in Node. Pin every ancestor without write/delete
@@ -11,8 +13,30 @@ using System.IO;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 public static class GuardedWorkspaceWrite {
+  public class Request {
+    public string root { get; set; }
+    public string relative { get; set; }
+    public string content { get; set; }
+    public string receipt { get; set; }
+  }
+  public static int Main() {
+    try {
+      Console.InputEncoding = new UTF8Encoding(false, true);
+      var json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+      var request = json.Deserialize<Request>(Console.In.ReadToEnd());
+      if (request == null || String.IsNullOrWhiteSpace(request.receipt)) return 1;
+      Write(request.root, request.relative, Convert.FromBase64String(request.content));
+      Console.Out.WriteLine("my-mate-guarded-write:" + request.receipt);
+      return 0;
+    } catch (Exception error) {
+      Console.Error.WriteLine(error.GetType().Name);
+      return 1;
+    }
+  }
   [StructLayout(LayoutKind.Sequential)] struct Info {
     public uint Attributes;
     public System.Runtime.InteropServices.ComTypes.FILETIME Creation, Access, Write;
@@ -30,6 +54,7 @@ public static class GuardedWorkspaceWrite {
   // Node supplies an absolute drive path. Extended Win32 names keep both the
   // output and its longer temporary name independent of legacy MAX_PATH.
   static string NativePath(string value) { return @"\\?\" + value; }
+  static string AppendPath(string directory, string name) { return directory.TrimEnd('\\') + "\\" + name; }
   static Info Inspect(SafeFileHandle handle) {
     Info info;
     if (!GetFileInformationByHandle(handle, out info)) throw Error("Inspect handle");
@@ -46,23 +71,23 @@ public static class GuardedWorkspaceWrite {
     var pins = new List<SafeFileHandle>();
     SafeFileHandle temporary = null;
     try {
-      string volume = Path.GetPathRoot(root);
-      if (volume.Length != 3 || volume[1] != ':') throw new IOException("workspace_root_unsupported");
+      if (root.Length < 3 || root[1] != ':' || root[2] != '\\') throw new IOException("workspace_root_unsupported");
+      string volume = root.Substring(0, 3);
       string current = volume;
       Pin(current, pins);
       foreach (string part in root.Substring(volume.Length).Split(new char[]{'\\','/'}, StringSplitOptions.RemoveEmptyEntries)) {
-        current = Path.Combine(current, part);
+        current = AppendPath(current, part);
         Pin(current, pins);
       }
       string[] segments = relative.Split('/');
       for (int index = 0; index < segments.Length - 1; index++) {
-        current = Path.Combine(current, segments[index]);
+        current = AppendPath(current, segments[index]);
         // Its parent remains pinned; a competing creator can only cause this
         // operation or the subsequent no-follow open to fail closed.
         if (!CreateDirectory(NativePath(current), IntPtr.Zero) && Marshal.GetLastWin32Error() != 183) throw Error("Create workspace directory");
         Pin(current, pins);
       }
-      string target = Path.Combine(current, segments[segments.Length - 1]);
+      string target = AppendPath(current, segments[segments.Length - 1]);
       using (var existing = CreateFile(NativePath(target), 0x80, 1, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
         if (!existing.IsInvalid) {
           var info = Inspect(existing);
@@ -72,7 +97,7 @@ public static class GuardedWorkspaceWrite {
           if (code != 2) throw Error("Inspect workspace target");
         }
       }
-      string tempName = Path.Combine(current, ".my-mate-" + Guid.NewGuid().ToString("N") + ".tmp");
+      string tempName = AppendPath(current, ".my-mate-" + Guid.NewGuid().ToString("N") + ".tmp");
       temporary = CreateFile(NativePath(tempName), 0x40010000, 0, IntPtr.Zero, 1, 0x00200080, IntPtr.Zero);
       if (temporary.IsInvalid) throw Error("Create workspace file");
       using (var stream = new FileStream(temporary, FileAccess.Write)) {
@@ -114,11 +139,37 @@ public static class GuardedWorkspaceWrite {
 }
 `;
 
-const script = `$ErrorActionPreference = 'Stop'\n$ProgressPreference = 'SilentlyContinue'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\nAdd-Type -TypeDefinition @'\n${source}\n'@\ntry {\n $request = [Console]::In.ReadToEnd() | ConvertFrom-Json\n if ([string]::IsNullOrWhiteSpace([string]$request.receipt)) { throw "workspace_write_receipt_missing" }\n [GuardedWorkspaceWrite]::Write($request.root, $request.relative, [Convert]::FromBase64String($request.content))\n [Console]::Out.WriteLine("my-mate-guarded-write:" + [string]$request.receipt)\n} catch { [Console]::Error.WriteLine($_.Exception.ToString()); exit 1 }`;
+let writer: string | undefined;
+let writerStarted = false;
 
-export function writeWindowsWorkspaceFile(root: string, relative: string, content: string | Buffer): void {
-  const executable = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const encodedScript = Buffer.from(script, "utf16le").toString("base64");
+function getWriter(): string {
+  if (writer) return writer;
+  const framework = path.join(process.env.SystemRoot || "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-windows-writer-"));
+  const input = path.join(directory, "writer.cs");
+  const executable = path.join(directory, "writer.exe");
+  const cleanup = () => {
+    try {
+      fs.rmSync(input, { force: true });
+      fs.rmSync(executable, { force: true });
+      fs.rmdirSync(directory);
+    } catch { /* The OS may still be closing the executable. */ }
+  };
+  try {
+    fs.writeFileSync(input, source, { flag: "wx" });
+    execFileSync(path.join(framework, "csc.exe"), ["/nologo", "/target:exe", `/out:${executable}`, `/reference:${path.join(framework, "System.Web.Extensions.dll")}`, input], {
+      cwd: directory, windowsHide: true, timeout: 30_000, stdio: "ignore",
+    });
+    fs.rmSync(input);
+    process.once("exit", cleanup);
+    return writer = executable;
+  } catch {
+    cleanup();
+    throw Object.assign(new Error("Could not compile the native Windows workspace writer."), { code: "workspace_guarded_write_failed" });
+  }
+}
+
+export function invokeWindowsGuardedWriter(executable: string, root: string, relative: string, content: string | Buffer, timeoutMs = 30_000): void {
   let lastFailure: Error | undefined;
   // A clean exit without a receipt has been observed, but its cause is not
   // established. The write may have completed, so retry the same idempotent
@@ -127,9 +178,9 @@ export function writeWindowsWorkspaceFile(root: string, relative: string, conten
     const receipt = randomUUID();
     const acknowledgement = `my-mate-guarded-write:${receipt}`;
     const startedAt = Date.now();
-    const result = spawnSync(executable, ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodedScript], {
+    const result = spawnSync(executable, [], {
       input: JSON.stringify({ root: path.resolve(root), relative, content: Buffer.from(content).toString("base64"), receipt }),
-      encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024,
+      encoding: "utf8", windowsHide: true, timeout: timeoutMs, maxBuffer: 64 * 1024,
     });
     if (!result.error && result.status === 0 && String(result.stdout || "").trim() === acknowledgement) return;
     const output = String(result.stdout || "").trim();
@@ -141,4 +192,10 @@ export function writeWindowsWorkspaceFile(root: string, relative: string, conten
     if (result.error || result.status !== 0) break;
   }
   throw lastFailure || Object.assign(new Error("Guarded Windows write failed."), { code: "workspace_guarded_write_failed" });
+}
+
+export function writeWindowsWorkspaceFile(root: string, relative: string, content: string | Buffer): void {
+  // Windows can delay the first launch of a newly compiled executable.
+  invokeWindowsGuardedWriter(getWriter(), root, relative, content, writerStarted ? 30_000 : 90_000);
+  writerStarted = true;
 }

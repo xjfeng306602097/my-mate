@@ -57,15 +57,17 @@ export function registerAgentDagRunControlRoutes<
       if (["completed", "failed", "cancelled"].includes(dag.status)) {
         return res.json({ ok: true, dag_id: dag.dag_id, status: dag.status, terminal: true });
       }
-      if (dag.status === "waiting_human" && dependencies.listAgentDagGates(workspaceId, dagId).some(gate => gate.status === "pending")) {
+      if (dag.status === "waiting_human" && dependencies.listAgentDagGates(workspaceId, dag.dag_id).some(gate => gate.status === "pending")) {
         return res.status(409).json({
           code: "agent_dag_waiting_human",
           message: "Resolve the pending Human Gate or reviewer decision before resuming this DAG.",
         });
       }
-      void dependencies.runAgentDag({ workspaceId, dagId })
-        .then(() => dependencies.synthesizeAgentDagOutcome(workspaceId, dagId))
-        .catch(() => {});
+      void dependencies.runAgentDag({ workspaceId, dagId: dag.dag_id })
+        .then(() => dependencies.synthesizeAgentDagOutcome(workspaceId, dag.dag_id))
+        .catch((error) => {
+          console.error(`Agent DAG run failed for ${workspaceId}/${dag.dag_id}:`, error);
+        });
       return res.status(202).json({
         ok: true,
         accepted: true,

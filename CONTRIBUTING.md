@@ -59,4 +59,34 @@ keep discussion respectful and report security issues privately using
 
 ## Headless smoke
 
-`npm run smoke:headless` boots a real Control Plane and drives one `my-mate exec` turn against a scripted local mock model (no API keys, no Docker, no network). It checks project-instruction injection, search/glob/apply_patch/read tools, the PostToolUse hook and secret hygiene, then writes evidence to `output/headless-smoke/`. Run it after changes to the conversation loop, tools, hooks or the CLI.
+`npm run smoke:headless` boots a real Control Plane and Gateway and drives one
+`my-mate exec` turn against a scripted local model (no provider keys, Docker or
+external network). Add `-- --direct` to exercise Control Plane without Gateway.
+It checks project instructions, search/glob/apply_patch/read receipts and hooks,
+then fetches the transaction-bound preview and compares its bytes and SHA-256
+with the pending Change Set. Only then does the launcher apply that exact
+fixture through the existing Desktop capability, replay its idempotency key,
+and use a separate process to check the actual files and unchanged fixtures.
+The model receives no apply credential. Preview, apply or disk-check failures
+exit nonzero. Run this after changes to the conversation loop, tools, hooks or CLI.
+
+For a real model, use `npm run smoke:headless:live` with an existing verified
+connection (default `deepseek`) in the source SQLite database. Set
+`MY_MATE_LIVE_PROVIDER_SOURCE_DB` / `MY_MATE_LIVE_PROVIDER_CONNECTION_ID` to select
+another database / connection. Supply its vault key through
+`MY_MATE_PROVIDER_SECRET_KEY`, or name an existing API-key environment variable
+in `MY_MATE_LIVE_PROVIDER_API_KEY_ENV`. With the Desktop vault on Windows, use:
+
+```powershell
+& ./apps/desktop/node_modules/.bin/electron.cmd ./apps/desktop/scripts/run-live-provider-probe.cjs --headless
+```
+
+This launcher reads the existing Desktop vault with Electron safeStorage;
+`MY_MATE_DESKTOP_USER_DATA_DIR` selects a custom profile. Real calls may incur
+provider charges. Both modes operate on a temporary workspace and data directory;
+live mode opens the source database read-only and copies only the selected
+connection and its encrypted credential. Tool rounds are capped at 8 and tool
+calls at 12. Evidence under `output/headless-smoke/` records the model mode,
+source commit and tree digest, preview digests, apply replay and independent
+verification result. Source changes during acceptance fail the run. Scripted
+success alone does not establish real-provider acceptance.

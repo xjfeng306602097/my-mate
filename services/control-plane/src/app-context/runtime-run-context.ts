@@ -13,7 +13,7 @@ import { listRuntimeWorkspaceChangeSets } from "../runtime/workspace-change-set.
 
 import { agentDagDeliveryAssessment, agentDagFinalDeliveryText, buildAgentDagAggregationPrompt, qualifiedAgentDagFinalResult, summaryContradictsAcceptedReviewer } from "../agent-dag-aggregation.js";
 import { coordinationIdentity } from "../agent-dag-coordination.js";
-import { agentDagAggregationProjection, agentDagCompletionBarrier, createAgentDagDelivery } from "../agent-dag-delivery.js";
+import { agentDagAggregationProjection, agentDagCompletionBarrier, createAgentDagDelivery, isAgentDagDeliveryRun } from "../agent-dag-delivery.js";
 import { applyNodeAction, type NodeAction, type RunAction } from "../control-actions.js";
 
 import { appendConversationEvent } from "../conversation-event-store.js";
@@ -74,7 +74,7 @@ import { getPublishedAgentVersion, listAgentDefinitions, listAgentRuns, listWork
 
 import { listLatestAgentDagRouteEvents } from "../agent-dag-event-store.js";
 
-import { getAgentDag, getAgentTask, listAgentResults, saveAgentDag } from "../agent-orchestration-store.js";
+import { getAgentDag, getAgentTask, listAgentDagGates, listAgentResults, saveAgentDag } from "../agent-orchestration-store.js";
 
 import { getProviderConnection, hasVerifiedProviderModel, providerModelVerification } from "../provider-connection-store.js";
 import type { AutopilotControllerRecord, DagProposalRecord, RuntimeSummary, RunValidationMode, RunRouteSource, SessionRecord, SessionMessageRecord } from "../types.js";
@@ -128,9 +128,9 @@ export function createRuntimeRunContext(deps: RuntimeRunContextDeps) {
     const lifecycleAudit = auditPersistedWorkflowLifecycle(dag);
     options?.onWorkflowLifecycleAudit?.(lifecycleAudit);
     if (!lifecycleAudit.valid) {
-      console.warn(`Workflow lifecycle invariant audit failed for ${dag.dag_id}: ${lifecycleAudit.issues.map((issue) => issue.code).join(", ")}`);
+      console.warn(`Workflow lifecycle invariant audit failed for ${dag.dag_id}: ${lifecycleAudit.issues.map((issue) => `${issue.code} (${issue.summary})`).join(", ")}`);
     }
-    const currentAggregation = agentDagAggregationProjection(workspaceId, dag);
+    const currentAggregation = agentDagAggregationProjection(workspaceId, dag, { ownedLeaseId: deliveryLease.lease_id });
     if (currentAggregation.status === "completed") {
       const saved = findLatestSessionMessage(parentSession.session_id, (message) => message.message_id === currentAggregation.summary_message_id);
       if (saved) projectAgentDagDelivery(dag, saved, deliveryLease.lease_id);
@@ -139,7 +139,7 @@ export function createRuntimeRunContext(deps: RuntimeRunContextDeps) {
     if (currentAggregation.status === "running") return null;
 
     for (const run of listWorkflowAgentRuns(workspaceId, dagId).filter((candidate) =>
-      candidate.metadata.orchestration_phase === "reduce" && candidate.status === "running")) {
+      isAgentDagDeliveryRun(dag, candidate) && candidate.status === "running")) {
       run.status = "failed";
       run.error_code = "agent_dag_delivery_interrupted";
       run.error_message = "Delivery was interrupted before publication; persisted results are preserved.";
@@ -157,7 +157,7 @@ export function createRuntimeRunContext(deps: RuntimeRunContextDeps) {
       : parentMessages.filter(message => message.role === "user" && message.created_at <= dag.created_at).at(-1);
     const mainHistory = sourceMessage ? [sourceMessage] : [];
     const savedMainReply = listWorkflowAgentRuns(workspaceId, dagId).find((run) =>
-      run.metadata.orchestration_phase === "reduce" && run.metadata.delivery_state_revision === dag.state_revision &&
+      isAgentDagDeliveryRun(dag, run) && run.metadata.delivery_state_revision === dag.state_revision &&
       run.metadata.delivery_dag_status === dag.status && isPlainObject(run.metadata.delivery_content) &&
       isPlainObject(run.metadata.delivery_content.completion_contract) && run.metadata.delivery_content.completion_contract.status === "satisfied");
     const nodeRuns = listAgentRuns(workspaceId).filter((run) => run.workflow_run_id === dag.dag_id && run.node_run_id);
@@ -276,7 +276,8 @@ export function createRuntimeRunContext(deps: RuntimeRunContextDeps) {
       workflowRunId: dag.dag_id,
       parentAgentRunId: parentRun?.agent_run_id || null,
       attempt: currentAggregation.attempt_count + 1,
-      metadata: { agent_dag_id: dag.dag_id, orchestration_phase: "reduce", cost_calibration: executionCostCalibrationProfile({ phase: "reduce", dag }) },
+      metadata: { agent_dag_id: dag.dag_id, orchestration_phase: "reduce", delivery_state_revision: dag.state_revision,
+        delivery_dag_status: dag.status, cost_calibration: executionCostCalibrationProfile({ phase: "reduce", dag }) },
     });
     parentSession.metadata = {
       ...getSessionMetadataObject(parentSession),
@@ -554,6 +555,15 @@ export function createRuntimeRunContext(deps: RuntimeRunContextDeps) {
       }
       };
       const content: Record<string, unknown> = directContent || (generated && isPlainObject(generated.assistantMessage.content) ? generated.assistantMessage.content : {});
+      if (delivery.status === "partial") {
+        const files = [...new Set([...latestResults.values()].flatMap((result) => {
+          const acceptance = result.verification.evidence.partial_acceptance;
+          return result.status === "partial" && isPlainObject(acceptance) && Array.isArray(acceptance.missing_workspace_inputs)
+            ? acceptance.missing_workspace_inputs.flatMap((item: unknown) => isPlainObject(item) && typeof item.path === "string" ? [item.path] : []) : [];
+        }))];
+        const note = `Partial delivery — optional workspace files not found: ${files.join(", ")}.`;
+        if (files.length && typeof content.text === "string" && !content.text.endsWith(note)) content.text += `\n\n${note}`;
+      }
       const completionContract = isPlainObject(content.completion_contract)
         ? content.completion_contract
         : null;
@@ -1523,6 +1533,92 @@ export function createRuntimeRunContext(deps: RuntimeRunContextDeps) {
       updated_at: timestamp,
     });
     const run = session.latest_run_id ? getRun(session.latest_run_id) : null;
+    const sessionMetadata = getSessionMetadataObject(session);
+    const latestAgentDagId = typeof sessionMetadata.latest_agent_dag_id === "string"
+      ? sessionMetadata.latest_agent_dag_id.trim()
+      : "";
+    const agentDag = !run && latestAgentDagId
+      ? getAgentDag(session.workspace_id || "default", latestAgentDagId)
+      : null;
+    if (agentDag && agentDag.session_id === session.session_id) {
+      const pendingDagGates = listAgentDagGates(agentDag.workspace_id, agentDag.dag_id).filter((gate) => gate.status === "pending");
+      if (pendingDagGates.length || agentDag.status === "waiting_human" || agentDag.status === "paused") {
+        const firstGate = pendingDagGates[0] || null;
+        const pendingGate = firstGate?.category === "workspace_authorization"
+          ? "workspace_authorization"
+          : firstGate?.gate_type === "input"
+            ? "human_input"
+            : "runtime_approval";
+        const handoffReason = firstGate?.prompt || agentDag.blocking_reason?.message || "A human decision is required.";
+        return updateAutopilotController(
+          controller,
+          {
+            status: "waiting_human",
+            phase: "decision",
+            handoff_reason: handoffReason,
+            pending_gate: pendingGate,
+          },
+          "wait_for_human",
+          `Autopilot paused at Agent DAG ${agentDag.dag_id} gate (${firstGate?.category || agentDag.blocking_reason?.code || agentDag.status}).`,
+        );
+      }
+      if (["ready", "running"].includes(agentDag.status)) {
+        return updateAutopilotController(
+          controller,
+          {
+            status: "running",
+            phase: "supervision",
+            handoff_reason: null,
+            pending_gate: null,
+          },
+          "supervise",
+          `Agent DAG ${agentDag.dag_id} is ${agentDag.status}; Autopilot is monitoring progress and gates.`,
+        );
+      }
+      const pendingDagWorkspaceChange = ["completed", "failed", "cancelled"].includes(agentDag.status)
+        ? listRuntimeWorkspaceChangeSets("pending").find((changeSet) => changeSet.run_id === agentDag.dag_id)
+        : null;
+      if (pendingDagWorkspaceChange) {
+        return updateAutopilotController(
+          controller,
+          {
+            status: "waiting_human",
+            phase: "change_review",
+            handoff_reason: "Review the generated Workspace Change Set before writing to the source project.",
+            pending_gate: "change_review",
+          },
+          "wait_for_change_review",
+          `Workspace Change Set ${pendingDagWorkspaceChange.change_set_id} is ready for review.`,
+        );
+      }
+      if (["failed", "cancelled"].includes(agentDag.status)) {
+        return updateAutopilotController(
+          controller,
+          {
+            status: "blocked",
+            phase: "recovery",
+            handoff_reason: agentDag.blocking_reason?.message || `Agent DAG ${agentDag.status}.`,
+            pending_gate: null,
+          },
+          "handoff_recovery",
+          "Autopilot preserved the Agent DAG failure and handed recovery control to the user.",
+        );
+      }
+      if (agentDag.status === "completed") {
+        return updateAutopilotController(
+          controller,
+          {
+            status: "completed",
+            phase: "completed",
+            completed_at: timestamp,
+            handoff_reason: null,
+            pending_gate: null,
+          },
+          "complete",
+          `Agent DAG ${agentDag.dag_id} completed.`,
+        );
+      }
+    }
     const pendingApprovals = [
       ...(run ? listApprovals("pending").filter((item) => item.run_id === run.run_id) : []),
       ...pendingConversationApprovals(sessionId),

@@ -67,6 +67,7 @@ const DURABLE_DAG_AUTHORIZATION_SIGNALS = new Set([
   "template_selected",
   "manual_graph_submitted",
   "explicit_orchestration_request",
+  "explicit_cross_harness_execution",
   "explicit_parallel_agent_count",
   "counted_agent_assignment",
   "explicit_agent_fan_out",
@@ -154,7 +155,10 @@ function collectSignals(input: {
     rationale.push("The request explicitly asks the Main Agent to complete the task independently.");
     return { signals, rationale, scores };
   }
-  const explicitlyAssignsAgents = hasCountedAgentAssignmentRequest(value) ||
+  const explicitCrossHarness = (input.userText || "").trim().split(/[\n:：]/u, 1)[0]!.split(/[。.!?！？；;]/u).some(clause =>
+    !/(?:不要|无需|不需要|禁止)|\b(?:do not|don't|never|without)\b/iu.test(clause) &&
+    /(?:^\s*(?:请|帮我|请帮我)?(?:用|使用|让|安排|调用|派给).{0,35}(?:不同|多个|跨).{0,20}(?:harness|执行引擎|执行环境).{0,40}(?:协作|完成|复核|核验|处理)|^\s*(?:please\s+)?(?:use|have|assign|run)\b.{0,55}\b(?:different|separate|multiple)\s+(?:harness(?:es)?|execution engines?)\b.{0,60}\b(?:collaborate|review|verify|complete|work)\b)/iu.test(clause));
+  const explicitlyAssignsAgents = explicitCrossHarness || hasCountedAgentAssignmentRequest(value) ||
     hasExplicitAgentFanOutRequest(value) ||
     hasFocusedAgentDelegationRequest(value) ||
     hasMultiAgentDelegationRequest(value);
@@ -179,6 +183,11 @@ function collectSignals(input: {
     signals.push("explicit_orchestration_request");
     scores.durable_dag += 45;
     rationale.push("The request explicitly asks for orchestration, a workflow, or a graph.");
+  }
+  if (explicitCrossHarness) {
+    signals.push("explicit_cross_harness_execution");
+    scores.durable_dag += 50;
+    rationale.push("The request asks distinct execution engines to collaborate with verifiable handoffs.");
   }
   if (hasExplicitDurableWorkflowRefusal(value)) {
     signals.push("orchestration_declined");

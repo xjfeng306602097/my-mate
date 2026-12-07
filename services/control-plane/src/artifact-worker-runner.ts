@@ -197,20 +197,20 @@ function dockerFailure(error: unknown): ArtifactWorkerError {
     );
   }
   if (code === "ENOENT") {
-    return new ArtifactWorkerError("artifact_worker_docker_unavailable", "Docker is unavailable, so the Artifact Worker could not start.");
+    return new ArtifactWorkerError("artifact_worker_docker_unavailable", "Docker is unavailable, so the Artifact Worker could not start. Do not retry this tool in this turn; report the blocker to the user.");
   }
   if (
     /cannot connect|failed to connect to the docker api|daemon is not running|docker engine|dockerdesktoplinuxengine|docker_engine|(?:named\s+)?pipe[\s\S]{0,160}(?:cannot find|not found|does not exist)/iu.test(diagnostic)
   ) {
-    return new ArtifactWorkerError("artifact_worker_docker_unavailable", "Docker Desktop is not running, so the Artifact Worker could not start.");
+    return new ArtifactWorkerError("artifact_worker_docker_unavailable", "Docker Desktop is not running, so the Artifact Worker could not start. Do not retry this tool in this turn; report the blocker so the user can start Docker Desktop.");
   }
   if (/no such image|pull access denied|unable to find image .* locally/iu.test(diagnostic)) {
-    return new ArtifactWorkerError("artifact_worker_image_unavailable", `Artifact Worker image ${ARTIFACT_WORKER_IMAGE} is not available locally.`);
+    return new ArtifactWorkerError("artifact_worker_image_unavailable", `Artifact Worker image ${ARTIFACT_WORKER_IMAGE} is not available locally. Do not retry this tool in this turn; report the missing image to the user.`);
   }
   if (/tls handshake timeout|proxyconnect|i\/o timeout|network is unreachable|connection (?:reset|refused)|unexpected eof|failed to (?:resolve|authorize)|temporary failure in name resolution/iu.test(diagnostic)) {
     return new ArtifactWorkerError(
       "artifact_worker_registry_unavailable",
-      "The Artifact Worker image registry is unavailable. Build or install the pinned image locally before retrying.",
+      "The Artifact Worker image registry is unavailable. Build or install the pinned image locally before retrying, and do not repeat this tool call in the same turn.",
     );
   }
   return new ArtifactWorkerError("artifact_worker_execution_failed", "The sandboxed Artifact Worker failed without exposing private output.");

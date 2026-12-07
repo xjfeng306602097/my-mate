@@ -1,8 +1,9 @@
 import { compactAgentRunEvents } from "./agent-run-status-model.js";
+import { taskDelivery, userTaskStatus } from "./task-status-vocabulary.js";
 const ACTIVE_PHASES = new Set(["clarify", "prepare", "ready", "running", "briefing", "plan", "execution"]);
 export const TASK_RAIL_MIN_WIDTH = 320;
 export const TASK_RAIL_MAX_WIDTH = 640;
-const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "file-and-model-constraints-v9";
+const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "file-and-model-constraints-v10";
 
 export function clampTaskRailWidth(value, availableWidth = Number.POSITIVE_INFINITY) {
   const requested = Number.isFinite(Number(value)) ? Math.round(Number(value)) : 420;
@@ -358,9 +359,10 @@ export function agentDagGateResolutionPayload(gate = {}, decision = "continue", 
 }
 
 function currentAgentDagTree(detail = {}) {
-  const current = detail.agent_dag || null;
+  const safeDetail = detail && typeof detail === "object" ? detail : {};
+  const current = safeDetail.agent_dag || null;
   const all = [...new Map([
-    ...(Array.isArray(detail.agent_dags) ? detail.agent_dags : []),
+    ...(Array.isArray(safeDetail.agent_dags) ? safeDetail.agent_dags : []),
     ...(current ? [current] : []),
   ].filter((dag) => dag?.dag_id).map((dag) => [dag.dag_id, dag])).values()];
   const currentId = String(current?.dag_id || "");
@@ -385,11 +387,12 @@ function currentAgentDagTree(detail = {}) {
 }
 
 export function normalizeGuideSteps(detail = {}) {
-  const projected = Array.isArray(detail.task_guide) ? detail.task_guide : [];
-  const dags = currentAgentDagTree(detail);
-  const dag = detail.agent_dag || dags[0] || null;
-  const delegationItems = Array.isArray(detail.agent_delegations) ? detail.agent_delegations : [];
-  const directTerminal = directGuideProjectionIsTerminal(detail);
+  const safeDetail = detail && typeof detail === "object" ? detail : {};
+  const projected = Array.isArray(safeDetail.task_guide) ? safeDetail.task_guide : [];
+  const dags = currentAgentDagTree(safeDetail);
+  const dag = safeDetail.agent_dag || dags[0] || null;
+  const delegationItems = Array.isArray(safeDetail.agent_delegations) ? safeDetail.agent_delegations : [];
+  const directTerminal = directGuideProjectionIsTerminal(safeDetail);
   const delegationKey = (dagId, nodeId) => `${String(dagId || "")}:${String(nodeId || "")}`;
   const delegations = new Map(delegationItems.map((item) => [delegationKey(item?.dag_id, item?.node_id), item]));
   const delegationFor = (dagId, nodeId) => {
@@ -691,9 +694,7 @@ export function taskProgressPresentation({ dagStatus = "", steps = [], guidance 
 
 export function taskResultPresentation(detail = {}) {
   const dag = detail?.agent_dag || null;
-  const storedDelivery = detail?.session?.metadata?.agent_dag_delivery || detail?.agent_dag_delivery || null;
-  const delivery = dag?.aggregation?.delivery || detail?.agent_dag_aggregation?.delivery ||
-    (storedDelivery && storedDelivery.dag_id === dag?.dag_id ? storedDelivery : null);
+  const delivery = taskDelivery(detail);
   const coordination = dag?.aggregation?.coordination || detail?.agent_dag_aggregation?.coordination;
   const pendingChangeSet = detail?.workspace_change_set?.status === "pending"
     ? detail.workspace_change_set
@@ -708,8 +709,7 @@ export function taskResultPresentation(detail = {}) {
   if (delivery?.status === "partial" && delivery.partial_accepted === true) {
     return {
       status: "partial",
-      label: "Partial delivery accepted",
-      tone: "warn",
+      ...userTaskStatus("partial_delivery", detail),
       acceptancePassed: false,
       canApplyChangeSet: false,
       partialAccepted: true,

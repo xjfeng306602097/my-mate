@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { AgentDagRunner, dependencyResultBundle, dependencyResultManifestBundle, limitDependencyResultBundle, MAX_DEPENDENCY_RESULT_BUNDLE_BYTES, semanticResultFailure, workerDependencyBundleValidationError } from "../src/agent-dag-runner.js";
+import { projectNativeDependencyResults } from "../src/agent-dag-dependencies.js";
 import { addAgentDagTask, cancelAgentDag, createAgentDag, ensureDefaultExecutionPolicy, getAgentDag, getAgentDagRetryPlan, getAgentTask, listAgentDagGates, listAgentDags, listAgentMessages, listAgentResults, listAgentTeams, pauseAgentDag, planAggregationFailureRecovery, recoverInterruptedAgentDags, repairAggregationFailureDags, resolveAgentDagGate, resumeAgentDag, retryAgentDag, saveAgentDag, saveAgentResult, saveAgentTask, upsertAgentTeam } from "../src/agent-orchestration-store.js";
 import { createAgentBindingSnapshot, createAgentRun, listAgentRuns, recoverOrphanedAgentRuns, saveAgentRun, upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
@@ -301,6 +302,38 @@ test("Worker dependency input rejects compacted page references but accepts comp
   const compactedEvidence = structuredClone(base);
   (compactedEvidence.dependencies[0]!.result! as Record<string, unknown>).evidence_refs_truncated = true;
   assert.equal(workerDependencyBundleValidationError(compactedEvidence), "unresolved_compacted_reference");
+
+  const wide = structuredClone(base);
+  wide.dependencies = Array.from({ length: 4 }, (_, i) => {
+    const row = structuredClone(base.dependencies[0]!);
+    row.node_id = `node:source-${i}`;
+    row.result.producer_node_id = row.node_id;
+    row.result_binding.producer_node_id = row.node_id;
+    row.result.result_id = `result:source-${i}`;
+    row.result.producer_result_id = row.result_binding.result_id = row.result.result_id;
+    row.result.summary = `Exact evidence ${i} ${i % 2 ? "数据".repeat(800) : "source".repeat(800)}`;
+    row.result.typed_output = { text: row.result.summary } as never;
+    row.result.content_digest = dependencyResultFieldDigest({ summary: row.result.summary, typed_output: row.result.typed_output });
+    return row;
+  });
+  assert.equal(workerDependencyBundleValidationError(wide), null);
+  assert.ok(Buffer.byteLength(JSON.stringify(wide)) > MAX_DEPENDENCY_RESULT_BUNDLE_BYTES);
+  const projected = projectNativeDependencyResults(wide);
+  assert.ok(Buffer.byteLength(JSON.stringify(projected)) <= MAX_DEPENDENCY_RESULT_BUNDLE_BYTES);
+  for (const [i, dependency] of projected.dependencies.entries()) {
+    assert.ok(dependency.result && "summary_path" in dependency.result);
+    assert.deepEqual(dependency.result.summary_path, ["text"]);
+    assert.deepEqual(dependency.result.typed_output, wide.dependencies[i]!.result.typed_output);
+    assert.equal(dependency.result.result_id, wide.dependencies[i]!.result.result_id);
+  }
+  const jsonSummary = structuredClone(base);
+  jsonSummary.dependencies[0]!.result.summary = '{ "accepted": true }';
+  const retained = projectNativeDependencyResults(jsonSummary).dependencies[0]!.result;
+  assert.ok(retained && "summary" in retained);
+  assert.equal(retained.summary, '{ "accepted": true }');
+  const irreducible = structuredClone(base);
+  irreducible.dependencies[0]!.result.summary = "exact data".repeat(4_000);
+  assert.throws(() => projectNativeDependencyResults(irreducible), { code: "agent_native_dependency_budget_exceeded" });
 });
 
 function configureAgents(web = false, additionalTools: string[] = []) {
@@ -4255,7 +4288,9 @@ for (const brief of [
     assert.equal(proposed.is_error, false, JSON.stringify(proposed.content));
     const proposalId = String((proposed.content.proposal as { proposal_id?: string })?.proposal_id || "");
     const proposal = getDagProposal(session.session_id, proposalId)!;
-    assert.deepEqual(proposal.dag_definition!.nodes[0]!.output_contract, { deliverable_labels: ["clock_verification", "loop_checks"] });
+    assert.deepEqual(proposal.dag_definition!.nodes[0]!.output_contract, {
+      delivery_mode: "conversation", deliverable_labels: ["clock_verification", "loop_checks"],
+    });
     const dag = compileDagProposalToAgentDag({ workspaceId: "default", proposal,
       orchestratorBinding: createAgentBindingSnapshot({ agentId: "default-agent" }), createdBy: "test" });
     let calls = 0;
@@ -4288,7 +4323,7 @@ test("DAG proposals merge node-level deliverable labels without changing executi
   assert.equal(result.is_error, false, JSON.stringify(result.content));
   const proposal = getDagProposal(session.session_id, String((result.content.proposal as { proposal_id: string }).proposal_id))!;
   const definition = proposal.dag_definition!.nodes[0]!;
-  assert.deepEqual(definition.output_contract, { deliverable_labels: ["Comparison", "Key differences"],
+  assert.deepEqual(definition.output_contract, { delivery_mode: "conversation", deliverable_labels: ["Comparison", "Key differences"],
     properties: { summary: { type: "string" } }, required: ["summary"] });
   assert.equal(Object.hasOwn(definition, "deliverable_labels"), false);
   assert.equal(definition.model_requirement?.model, "orchestration-model");

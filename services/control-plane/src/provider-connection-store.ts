@@ -1,5 +1,6 @@
 import path from "node:path";
 import { validateNativeWebSearchSetting } from "./provider-native-web-search.js";
+import { DESKTOP_CLAUDE_CONNECTION_ID, DESKTOP_CODEX_CONNECTION_ID, isDesktopAgentConnection, getDesktopAgentConnection } from "./desktop-codex-conversation.js";
 import { createHash } from "node:crypto";
 import { getProviderDescriptor, providerCredentialEnvNames } from "@my-mate/shared-types/provider-descriptor";
 import { PROVIDER_CONNECTIONS_DIR } from "./config.js";
@@ -8,6 +9,7 @@ import { getJsonStorageBackend } from "./storage-backend.js";
 import type {
   ProviderConnectionRecord,
   ProviderConnectionSnapshot,
+  AgentBindingSnapshot,
   ProviderConnectionVerification,
   ProviderModelDescriptor,
   RegistryStatus,
@@ -168,6 +170,7 @@ function normalizeVerification(
 }
 
 function modelVerifications(record: ProviderConnectionRecord): ProviderConnectionVerification[] {
+  if (isDesktopAgentConnection(record.connection_id)) return record.verification ? [record.verification] : [];
   const byModel = new Map<string, ProviderConnectionVerification>();
   // The latest model probe remains authoritative for its model, including
   // failures. A model-less verification is a connection-level assertion and
@@ -303,6 +306,7 @@ function assertSecretFreeMetadata(value: unknown, path = "metadata"): void {
 }
 
 function assertValid(record: ProviderConnectionRecord): void {
+  if (isDesktopAgentConnection(record.connection_id)) throw new Error("This connection is managed by My Mate Desktop.");
   const allowed = providerCredentialEnvNames(record.agent_runtime);
   if (!allowed.includes(record.credential_env)) {
     throw new Error(`Credential env ${record.credential_env} is not allowed for ${record.agent_runtime}.`);
@@ -328,7 +332,16 @@ export function listProviderConnections(status?: RegistryStatus): ProviderConnec
     .sort((left, right) => left.connection_id.localeCompare(right.connection_id));
 }
 
+/** Native text transports are discoverable for delegation only within the trusted desktop owner context. */
+export function listDelegationProviderConnections(status?: RegistryStatus): ProviderConnectionRecord[] {
+  const desktop = [getDesktopAgentConnection("codex"), getDesktopAgentConnection("claude")]
+    .filter((item): item is ProviderConnectionRecord => item !== null && (!status || item.status === status));
+  return [...listProviderConnections(status), ...desktop];
+}
+
 export function getProviderConnection(connectionId: string): ProviderConnectionRecord | null {
+  if (connectionId === DESKTOP_CODEX_CONNECTION_ID) return getDesktopAgentConnection("codex");
+  if (connectionId === DESKTOP_CLAUDE_CONNECTION_ID) return getDesktopAgentConnection("claude");
   const relational = readPrimaryProvider(connectionId, getActiveWorkspaceId() || undefined);
   if (relational !== undefined) return relational ? normalizeRecord(relational) : null;
   const file = connectionPath(connectionId);
@@ -358,8 +371,9 @@ function canRetainVerification(
 }
 
 export function upsertProviderConnection(input: UpsertProviderConnectionRequest): ProviderConnectionRecord {
-  ensureDir(PROVIDER_CONNECTIONS_DIR);
+  if (isDesktopAgentConnection(input.connection_id?.trim())) throw new Error("This connection is managed by My Mate Desktop.");
   const connectionId = slugify(input.connection_id || input.name) || "provider-connection";
+  ensureDir(PROVIDER_CONNECTIONS_DIR);
   const existingPath = connectionPath(connectionId);
   const activeWorkspaceId = getActiveWorkspaceId();
   if (getJsonStorageBackend().exists(existingPath)) {
@@ -584,9 +598,17 @@ export function deleteProviderConnectionRecord(connectionId: string): boolean {
 export function snapshotProviderConnection(
   connectionId: string | null | undefined,
   modelOverride?: string | null,
+  pin?: { binding: AgentBindingSnapshot; workspaceId: string },
 ): ProviderConnectionSnapshot | null {
   if (!connectionId) return null;
   const record = getProviderConnection(connectionId);
+  if (pin?.binding.runtime_policy?.executor === "deepseek-harness" &&
+      (!record || (record.workspace_id || "default") !== pin.workspaceId || record.status !== "active" ||
+        providerModelVerification(record, pin.binding.model)?.status !== "verified" || !record.models.includes(pin.binding.model) ||
+        record.protocol !== "openai-compatible" || connectionId !== pin.binding.provider_connection_id || modelOverride !== pin.binding.model ||
+        providerModelConfigurationRevision(record, pin.binding.model) !== pin.binding.connection_revision)) {
+    throw Object.assign(new Error("The pinned DeepSeek Harness model connection changed. Review its route before continuing."), { code: "agent_model_route_changed" });
+  }
   if (!record || record.status !== "active") return null;
   return {
     connection_id: record.connection_id,
@@ -595,6 +617,7 @@ export function snapshotProviderConnection(
     protocol: record.protocol,
     base_url: record.base_url,
     model: modelOverride?.trim() || record.default_model,
+    ...(pin?.binding.runtime_policy?.executor === "deepseek-harness" ? { max_output_tokens: resolveProviderModelLimits(record, pin.binding.model).max_output_tokens } : {}),
     credential_source: record.credential_source,
     credential_env: record.credential_env,
   };

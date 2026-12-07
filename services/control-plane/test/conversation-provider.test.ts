@@ -499,6 +499,27 @@ test("ordinary observation failures end naturally without pretending the request
   }
 });
 
+test("browser DNS failure is optional only if usable evidence covers the request", () => {
+  resetTestRoot();
+  const session = createSession({});
+  const url = "https://example.com/required";
+  const action = createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: "nav",
+    toolName: "browser_navigate", arguments: { url }, riskLevel: "T0" });
+  const failure = { ok: false, code: "browser_fake_ip_resolution_failed" };
+  completeConversationAction({ action, result: failure, errorCode: failure.code });
+  const base: Parameters<typeof completionContractForReply>[0] = {
+    session, text: "The publisher's current population figure is 120,000 residents.", userRequest: "Verify the current population from a public source.",
+    requiresWebEvidence: true, finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false,
+    toolResults: [{ tool_call_id: "nav", tool_name: "browser_navigate", action_id: action.action_id, is_error: true, content: failure }],
+  };
+  const receipt = { tool_call_id: "read", tool_name: "web_fetch", action_id: "public-page", is_error: false,
+    content: { ok: true, url: "https://example.org/report", content: "The annual statistical report states a population of 120,000 residents." } };
+  assert.equal(completionContractForReply(base).status, "incomplete");
+  assert.equal(completionContractForReply({ ...base, toolResults: [...base.toolResults, receipt] }).status, "satisfied");
+  assert.equal(completionContractForReply({ ...base, userRequest: `Verify the population using exactly ${url}`,
+    toolResults: [...base.toolResults, receipt] }).status, "incomplete");
+});
+
 test("corrected tool arguments and known command exits do not require every historical action to succeed", () => {
   const failures = [
     ["workspace_run_command", "idempotency_key_conflict"],
@@ -818,6 +839,31 @@ test("an unpersisted projection rejection does not weaken a real side-effect fai
 
   assert.equal(contract.status, "incomplete");
   assert.deepEqual(contract.failed_action_ids, ["action-failed-write"]);
+});
+
+test("an exhausted delegation projection cannot complete a Main Agent turn without a handoff", () => {
+  const rejected = Array.from({ length: 3 }, (_, index) => ({
+    tool_call_id: `reject-${index}`, tool_name: "delegate_batch", action_id: "", is_error: true,
+    content: { ok: false, code: "tool_not_allowed" },
+  }));
+  const base: Parameters<typeof completionContractForReply>[0] = {
+    userRequest: "Use parallel specialist help on the supplied salary notes.",
+    text: "Ready to help.",
+    finishReason: "stop",
+    continuationLimitReached: false,
+    toolRoundLimitReached: false,
+    toolResults: rejected,
+  };
+  assert.equal(completionContractForReply(base).status, "blocked");
+  const blocked = completionContractForReply({ ...base, repeatedToolCallLimitReached: true });
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.auto_resume_eligible, false);
+  assert.deepEqual(blocked.failed_action_ids, []);
+  assert.match(blocked.reason, /Switch Execution to Workflow/u);
+  assert.equal(completionContractForReply({ ...base, toolResults: [...rejected, {
+    tool_call_id: "dispatch", tool_name: "delegate_batch", action_id: "dispatch-action", is_error: false,
+    content: { ok: true, dag_id: "workflow-id" },
+  }], orchestrationBoundaryReached: true }).status, "satisfied");
 });
 
 test("legacy empty action failures reconcile without hiding real Provider interruptions", () => {

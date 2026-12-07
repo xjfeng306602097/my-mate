@@ -15,6 +15,10 @@ import {
 } from "../src/conversation-action-store.js";
 import { artifactWorkspaceAuthorization, executeConversationTool, getConversationToolDefinitions } from "../src/conversation-tools.js";
 import { ArtifactWorkerError } from "../src/artifact-worker-runner.js";
+import { completionContractForReply } from "../src/conversation-provider.js";
+import { createAgentBindingSnapshot } from "../src/agent-runtime-store.js";
+import { addAgentDagTask, createAgentDag } from "../src/agent-orchestration-store.js";
+import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { createSession, getSession, saveSession } from "../src/session-store.js";
 import { getSkillHost } from "../src/skill-host.js";
@@ -77,6 +81,46 @@ test("artifact generation inherits its owning Task sandbox grant and keeps revie
   assert.equal(denied.is_error, true);
   assert.equal(denied.content.code, "desktop_workspace_authorization_unavailable");
   assert.equal(renders, 2);
+});
+
+test("population PDF rejects an invalid denominator before rendering and accepts a corrected draft", async (t) => {
+  resetTestRoot();
+  const provider = upsertProviderConnection({ connection_id: "population-fixture", name: "Population fixture", agent_runtime: "codex",
+    provider: "openai", protocol: "openai-compatible", base_url: "https://fixture.invalid/v1", models: ["fixture"], default_model: "fixture", api_key: "fixture-key",
+    credential_source: "managed", credential_env: "OPENAI_API_KEY", status: "active", metadata: {} });
+  recordProviderConnectionVerification(provider.connection_id, { status: "verified", tested_at: new Date().toISOString(), model: "fixture", detail: "fixture", duration_ms: 1 });
+  const owner = createSession({ initial_message: "汇总广州市人口结构" });
+  owner.metadata.autonomy_mode = "autopilot";
+  saveSession(owner);
+  const binding = createAgentBindingSnapshot({ providerConnectionId: provider.connection_id });
+  binding.tool_policy.allowed_tools.push("pdf_create");
+  const dag = createAgentDag({ workspaceId: "default", sessionId: owner.session_id, title: "人口结构", objective: "汇总人口结构",
+    orchestratorBinding: binding, createdBy: "test", idempotencyKey: "population-pdf" });
+  const entry = addAgentDagTask({ dag, name: "人口结构报告", objective: "汇总人口结构和流动数据，生成 PDF", binding,
+    allowedTools: ["pdf_create"], idempotencyKey: "report" });
+  const child = createSession({ initial_message: entry.task.objective });
+  child.metadata = { ...child.metadata, autonomy_mode: "autopilot", agent_task_id: entry.task.task_id, coding_workspace_owner_session_id: owner.session_id };
+  saveSession(child);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mate-population-"));
+  t.after(() => fs.rmdirSync(directory));
+  registerWorkspaceBinding({ workspaceId: "default", sessionId: owner.session_id, desktopInstanceId: "desktop",
+    capabilityId: "population-fixture-grant", rootPath: directory, access: "sandbox-write", scope: "session" });
+  let renders = 0;
+  const render = (key: string, outputName: string, content: string) => executeConversationTool({ session: child,
+    call: { id: key, name: "pdf_create", arguments: { idempotency_key: key, output_name: outputName, title: "人口结构", content_markdown: content } },
+    createPdfArtifact: async () => { renders++; return { ok: true, output_name: outputName }; },
+  });
+  const rejected = await render("draft", "report.pdf", "| 广州 | 常住-户籍差≈818.96万【推断·外来常住近似】 |");
+  assert.equal(rejected.content.code, "population_denominator_invalid");
+  assert.equal(renders, 0);
+  const corrected = "广州外来常住人口未核实。常住总人口减户籍总人口得到的818.96万不能用于估算外来常住人口。";
+  const otherFile = await render("other", "other.pdf", corrected);
+  const accepted = await render("corrected", "report.pdf", corrected);
+  assert.equal(accepted.is_error, false, JSON.stringify(accepted.content));
+  assert.equal(renders, 2);
+  const context = { session: child, text: "已汇总人口结构。", finishReason: "stop" as const, continuationLimitReached: false, toolRoundLimitReached: false };
+  assert.equal(completionContractForReply({ ...context, toolResults: [rejected, otherFile] }).status, "incomplete");
+  assert.equal(completionContractForReply({ ...context, toolResults: [rejected, accepted] }).status, "satisfied");
 });
 
 test("Artifact Skills expose the governed create tools", () => {

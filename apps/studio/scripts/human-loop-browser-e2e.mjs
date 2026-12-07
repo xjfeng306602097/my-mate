@@ -50,7 +50,7 @@ try {
     env: { ...process.env, PORT: String(studioPort), MY_MATE_API_GATEWAY_BASE_URL: api }, stdio: ["ignore", "pipe", "pipe"] });
   frontend.stdout.on("data", chunk => { logs += chunk; }); frontend.stderr.on("data", chunk => { logs += chunk; });
   await until(() => fetch(studio).then(response => response.ok), "Studio");
-  browser = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", "--disable-gpu", "--no-first-run", `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${path.join(data, "edge")}`, "about:blank"], { windowsHide: true, stdio: "ignore" });
+  browser = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", "--disable-gpu", "--no-first-run", "--lang=en-US", "--accept-lang=en-US", `--remote-debugging-port=${cdpPort}`, `--user-data-dir=${path.join(data, "edge")}`, "about:blank"], { windowsHide: true, stdio: "ignore" });
   const target = await until(async () => (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()).find(item => item.type === "page"), "Edge page");
   const socket = new CdpWebSocket(target.webSocketDebuggerUrl);
   const pending = new Map(); let nextId = 0;
@@ -67,7 +67,7 @@ try {
   const url = `${studio}/?nav=orchestrator&session=${initial.session_id}`;
   evidence.url = url;
   await client.send("Page.navigate", { url });
-  await until(() => evaluate("!!document.querySelector('[data-human-open]:not([hidden])')"), "production Human Loop entry");
+  await until(() => evaluate("!!document.querySelector('.human-loop-dock [data-human-draft]')"), "production Human Loop entry");
   await click('#conversation-workflow-tab-workflows');
   await until(() => evaluate("document.querySelectorAll('.workflow-progress-panel [data-workflow-rework-from]').length===4"), "live workflow direct human return arrows");
   evidence.rework_routes = await evaluate("(() => { const names=new Map([...document.querySelectorAll('.workflow-progress-node')].map(node=>[node.dataset.nodeId,node.querySelector('strong').textContent]));return [...document.querySelectorAll('[data-workflow-rework-from]')].map(edge=>[names.get(edge.dataset.workflowReworkFrom),names.get(edge.dataset.workflowReworkTo)]);})()");
@@ -84,13 +84,13 @@ try {
   await screenshot("00-live-workflow-narrow");
   await client.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
   await click('#conversation-workflow-tab-conversation');
-  await until(() => evaluate("!!document.querySelector('[data-human-open]:not([hidden])')"), "return to Human Loop discussion");
+  await until(() => evaluate("!!document.querySelector('.human-loop-dock [data-human-draft]')"), "return to Human Loop discussion");
   checked("Live workflow map renders human rejection directly to the permitted developers, not to Review first, without cyclic dependencies or dispatching work");
   const before = await evaluate("document.querySelector('.task-conversation-title-row').getBoundingClientRect().width");
-  await click("[data-human-open]");
-  await until(() => evaluate("!!document.querySelector('[data-human-draft]')"), "production overlay");
+  // The Human Loop is an always-visible inline dock; there is no overlay to open.
+  await until(() => evaluate("!!document.querySelector('.human-loop-dock [data-human-draft]')"), "inline Human Loop dock");
   assert.equal(await evaluate("document.querySelector('.task-conversation-title-row').getBoundingClientRect().width"), before);
-  assert.equal(await evaluate("!!document.querySelector('.human-loop-panel select')"), false);
+  assert.equal(await evaluate("!!document.querySelector('.human-loop-dock select')"), false);
   await typeText("[data-human-draft]", "先讨论前端布局，不要修改。后端接口保持不变。");
   await screenshot("01-human-review-discuss");
   await click('[data-human-intent="discuss"]');
@@ -101,11 +101,10 @@ try {
   await until(async () => (await state()).jobs.some(job => job.intent === "discuss" && job.state === "waiting"), "discussion saved");
   assert.deepEqual((await state()).counts, initial.counts);
   checked("A real backend process crash after saving the reply and before consumption recovers from the durable outbox, without losing the reply or rerunning completed workers");
-  checked("Production overlay preserves conversation width; natural feedback requires no node selector; discussion dispatches no work");
+  checked("Inline Human Loop dock preserves conversation width; natural feedback requires no node selector; discussion dispatches no work");
   await client.send("Page.reload", { ignoreCache: true });
-  await until(() => evaluate("!!document.querySelector('[data-human-open]:not([hidden])')"), "restored review entry");
-  await click("[data-human-open]");
-  await until(() => evaluate("document.querySelector('.human-loop-panel')?.textContent.includes('建议只调整前端布局')"), "persisted discussion after reload");
+  await until(() => evaluate("!!document.querySelector('.human-loop-dock [data-human-draft]')"), "restored review entry");
+  await until(() => evaluate("document.querySelector('.human-loop-dock')?.textContent.includes('建议只调整前端布局')"), "persisted discussion after reload");
   await screenshot("02-persisted-discussion");
   const beforeContinue = (await state()).calls.length;
   await typeText("[data-human-draft]", "按讨论的执行，只改前端布局，后端接口保持不变。");
@@ -115,7 +114,7 @@ try {
   evidence.revision_order = (await state()).calls.slice(beforeContinue).filter(mode => ["frontend", "backend", "review"].includes(mode));
   assert.deepEqual(evidence.revision_order, ["frontend", "review"]);
   checked("Continue applies Agent-selected frontend-only rework through the real scheduler; backend stays at one generation; existing Review and a new Human Gate follow");
-  await until(() => evaluate("document.querySelector('.human-loop-panel')?.textContent.includes('请审核前后端成果') && !!document.querySelector('[data-human-intent=continue]:not([disabled])')"), "next review rendered");
+  await until(() => evaluate("document.querySelector('.human-loop-dock')?.textContent.includes('请审核前后端成果') && !!document.querySelector('[data-human-intent=continue]:not([disabled])')"), "next review rendered");
   await screenshot("03-revised-workflow-new-review");
   await typeText("[data-human-draft]", "人工审核通过，继续交付。");
   await click('[data-human-intent="continue"]');

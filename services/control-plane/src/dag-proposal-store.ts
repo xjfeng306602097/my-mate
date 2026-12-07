@@ -8,6 +8,9 @@ import { normalizeModelRequirement } from "./provider-model-resolution.js";
 import { saveAgentCapabilityPlan } from "./orchestration-fact-store.js";
 import { requiredTextDownloadExtension } from "./agent-task-file-contract.js";
 import { requiresTaskWebEvidence, WEB_EVIDENCE_TOOLS } from "./agent-task-web-contract.js";
+import { isResearchReadTool, researchRequirements } from "./research-findings.js";
+import { appendConversationEvent } from "./conversation-event-store.js";
+import { isUpstreamResultConsumer } from "./agent-task-execution-policy.js";
 import type {
   AgentCapabilityGap,
   AgentCapabilityPlanRecord,
@@ -118,6 +121,7 @@ export function buildProposalAgentRequirements(input: {
       const modelRequirement = normalizeModelRequirement(node.model_requirement ?? assignment?.model_requirement, assignment?.model);
       const requiredTools = node.allowed_tools.filter((tool) =>
         !(node.depends_on.length > 0 && tool.toLocaleLowerCase() === "agent_dependency_result_read"));
+      if (Array.isArray(node.metadata.required_workspace_inputs) && node.metadata.required_workspace_inputs.length && !requiredTools.includes("workspace_read_text")) requiredTools.push("workspace_read_text");
       const requiredDownloadExtension = requiredTextDownloadExtension(node.output_contract, [node.name, node.objective, ...(node.acceptance_criteria || []), ...(node.verification_steps || [])]);
       if (requiredDownloadExtension && !requiredTools.includes("text_file_create")) requiredTools.push("text_file_create");
       const workspaceTools = requiredTools.filter((tool) => tool.toLocaleLowerCase().startsWith("workspace_"));
@@ -188,19 +192,21 @@ export function proposalWebToolGaps(definition: NonNullable<DagProposalRecord["d
   return definition.nodes
     .filter((node) => !!node.agent_selector
       && node.metadata.allowed_tools_explicit === true
-      && requiresTaskWebEvidence({
+      && (researchRequirements(node.output_contract).length > 0 ? !node.allowed_tools.some(isResearchReadTool) : requiresTaskWebEvidence({
         objective: [node.name, node.objective, ...(node.acceptance_criteria || [])].join("\n"),
         evidenceMode: node.metadata.evidence_mode,
         requiresLiveVerification: node.metadata.requires_live_verification === true,
         requestedTools: node.allowed_tools,
-        isJoinAggregator: node.kind === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0,
-      })
-      && !node.allowed_tools.some((tool) => WEB_EVIDENCE_TOOLS.has(tool)))
+        isJoinAggregator: isUpstreamResultConsumer({ ...node, role: node.agent_selector?.role }) ||
+          node.kind === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0,
+      }) && !node.allowed_tools.some((tool) => WEB_EVIDENCE_TOOLS.has(tool))))
     .map((node) => ({
       gap_id: `capability_gap_web_tools_${node.node_id}`,
       requirement_id: `${definition.definition_id}:${node.node_id}`,
       kind: "tool" as const,
-      value: `${node.name || node.node_id} needs web research but its tool list has no web tool.`,
+      value: researchRequirements(node.output_contract).length
+        ? `${node.name || node.node_id} declares research findings but its tool list lacks a source reader.`
+        : `${node.name || node.node_id} needs web research but its tool list has no web tool.`,
       blocking: true,
       resolution_hint: "Add web_search and web_fetch to this step's Tools, or clear the list so it uses its Agent's tools.",
     }));
@@ -211,6 +217,19 @@ export function saveDagProposal(proposal: DagProposalRecord): DagProposalRecord 
   writePrimaryDagProposal(normalized as unknown as Record<string, unknown>);
   ensureDir(sessionDagProposalDir(normalized.session_id));
   writeJsonAtomic(dagProposalPath(normalized.session_id, normalized.proposal_id), normalized);
+  const session = normalized.status === "review_ready" ? getSession(normalized.session_id) : null;
+  if (session) appendConversationEvent({
+    workspaceId: session.workspace_id || "default",
+    sessionId: normalized.session_id,
+    type: "conversation.workspace_updated",
+    payload: {
+      type: "conversation.workspace_updated",
+      session_id: normalized.session_id,
+      proposal_id: normalized.proposal_id,
+      proposal_status: normalized.status,
+    },
+    idempotencyKey: `conversation.proposal_ready:${normalized.proposal_id}`,
+  });
   return normalized;
 }
 

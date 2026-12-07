@@ -9,7 +9,7 @@
   "allowed_tools": ["web_search", "web_fetch", "browser_navigate", "browser_snapshot", "browser_close"],
   "required_capabilities": ["web_search", "web_fetch"],
   "permission_scopes": ["network.public.read"],
-  "activation_keywords": ["research", "latest", "current", "trend", "调查", "研究", "最新", "趋势", "热度"],
+  "activation_keywords": ["research", "latest", "current", "trend", "调查", "研究", "最新", "趋势", "热度", "网上找", "检索公开资料", "查找官方来源", "官方资料", "look up official sources", "cross-check sources"],
   "negative_keywords": ["available skills", "skill list", "可用skill", "有哪些skill"],
   "activation_policy": "auto",
   "platforms": ["windows", "macos", "linux"],

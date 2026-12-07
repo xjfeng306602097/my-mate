@@ -80,6 +80,8 @@ function createFixtures() {
       forkInputs.push(input);
       return fork;
     },
+    startPartialDeliveryRepair: () => fork,
+    runPartialDeliveryRepair: async (_workspaceId, dagId) => { runCalls.push(dagId); },
     appendAuditEvent: (input) => { audits.push(input); return input; },
     resolveAuthorizedAgentDag: () => ({
       dag: { ...dag, status: aggregationMode === "not_terminal" ? "running" : "failed" },

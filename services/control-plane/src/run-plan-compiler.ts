@@ -10,7 +10,7 @@ import { getSkill } from "./registry-store.js";
 import { snapshotProviderConnection } from "./provider-connection-store.js";
 import { generateNodeRunId, isPlainObject, slugify } from "./utils.js";
 import { compileWorkPackage } from "./work-package.js";
-import { createAgentBindingSnapshot, getAgentDefinition } from "./agent-runtime-store.js";
+import { createAgentBindingSnapshot, getAgentDefinition, getAgentVersion, getPublishedAgentVersion } from "./agent-runtime-store.js";
 
 function uniqueStrings(values: string[]): string[] {
   return [...new Set(values.filter((item) => item.trim()).map((item) => item.trim()))];
@@ -85,14 +85,17 @@ export function compileRunPlan(
           agentVersion: node.agent_version || null,
           bindingMode: "pinned",
         });
-      } catch {
+      } catch (error) {
+        const version = node.agent_version ? getAgentVersion(node.agent_id, node.agent_version, run.workspace_id)
+          : getPublishedAgentVersion(node.agent_id, run.workspace_id);
+        if (version?.runtime_policy.executor) throw error;
         // The runtime surfaces unavailable Agent bindings through normal evidence.
       }
     }
     let providerConnection = agentBindingSnapshot
-      ? snapshotProviderConnection(agentBindingSnapshot.provider_connection_id, agentBindingSnapshot.model)
+      ? snapshotProviderConnection(agentBindingSnapshot.provider_connection_id, agentBindingSnapshot.model, { binding: agentBindingSnapshot, workspaceId: run.workspace_id })
       : null;
-    if (agentBindingSnapshot && !providerConnection && (node.agent_id || agentBindingSnapshot.agent_id)) {
+    if (agentBindingSnapshot && !agentBindingSnapshot.runtime_policy?.executor && !providerConnection && (node.agent_id || agentBindingSnapshot.agent_id)) {
       try {
         agentBindingSnapshot = createAgentBindingSnapshot({
           workspaceId: run.workspace_id,
@@ -107,7 +110,8 @@ export function compileRunPlan(
         // Preserve the pinned evidence; runtime validation will explain why no current binding is available.
       }
     }
-    const runtimeAgentRef = agentBindingSnapshot?.agent_id || node.agent_id || null;
+    const runtimeAgentRef = agentBindingSnapshot?.runtime_policy?.executor
+      ? agentBindingSnapshot.model : agentBindingSnapshot?.agent_id || node.agent_id || null;
     const snapshotSkills = agentBindingSnapshot?.skill_policy.locked_skills.map((item) => item.skill_id) || [];
     const snapshotTools = agentBindingSnapshot?.tool_policy.allowed_tools || [];
     const deniedSnapshotTools = new Set(agentBindingSnapshot?.tool_policy.denied_tools || []);
@@ -145,7 +149,7 @@ export function compileRunPlan(
       agent_version: agentBindingSnapshot?.agent_version || null,
       agent_binding_snapshot: agentBindingSnapshot,
       runtime_agent_ref: runtimeAgentRef,
-      agent_runtime: providerConnection?.agent_runtime || "local",
+      agent_runtime: agentBindingSnapshot?.runtime_policy?.executor || providerConnection?.agent_runtime || "local",
       harness_profile: null,
       provider_connection: providerConnection,
       allowed_skills: allowedSkills,

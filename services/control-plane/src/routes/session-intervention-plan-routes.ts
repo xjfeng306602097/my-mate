@@ -26,7 +26,7 @@ import { listSessionAttachments, deleteSessionAttachment } from "../session-atta
 import { listSessionInputAttachments } from "../conversation-artifact-sources.js";
 import { registerProposalReviewRoutes } from "./proposal-review-routes.js";
 import { listSessionDagProposals, refreshDagProposalCapabilityPlan } from "../dag-proposal-store.js";
-import { upgradeLegacyDagProposal, evaluateExplicitDagIntentConformance, DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION, compileDagProposalToAgentDag } from "../orchestration-protocol.js";
+import { upgradeLegacyDagProposal, evaluateExplicitDagIntentConformance, DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION, compileDagProposalToAgentDag, proposalSettledPaths } from "../orchestration-protocol.js";
 import { getConversationCapabilityToolNames } from "../conversation-tools.js";
 import { resolveSessionAgentBinding } from "../agent-runtime-store.js";
 import { getActiveSessionWorkspaceBinding } from "../workspace-binding-store.js";
@@ -1437,6 +1437,7 @@ export function registerSessionInterventionPlanRoutes(app: Express, dependencies
       const intentConformance = evaluateExplicitDagIntentConformance({
         objective: proposalIntentObjective,
         definition: currentProposal.dag_definition,
+        settledPaths: proposalSettledPaths(currentProposal),
       });
       if (intentConformance.status === "failed") {
         const previousHistory = Array.isArray(currentProposal.metadata.intent_conformance_history)

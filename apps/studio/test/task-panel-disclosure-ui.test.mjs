@@ -27,6 +27,7 @@ import {
   agentFieldLabel,
   buildSubAgentConversationPresentation,
   parseAgentStructuredResult,
+  subAgentResultPreview,
   visibleAgentResultEntries,
 } from "../src/agent-conversation-presenter.js";
 import { agentActivityStopNote, recoveryGateGroups, renderRecoveryGateGroupMarkup, renderAutomaticRetryNote, renderRecoveryGateMarkup, renderTaskDagControl } from "../src/task-recovery-view.js";
@@ -99,6 +100,7 @@ function createPanelHarness(stateOverrides = {}) {
       renderMarkdown: (value) => String(value || ""),
       buildSubAgentConversationPresentation,
       visibleAgentResultEntries,
+      subAgentResultPreview,
       agentInspectionView: { renderPendingTaskAgentDagGate: () => "" },
       parseAgentStructuredResult,
       activeTaskPreview: () => null,
@@ -497,9 +499,25 @@ test("structured Agent results preview their returned text instead of field name
     node_id: "n5",
     summary: JSON.stringify({ text: "The Agent returned the verified finding." }),
   }));
-  const summary = html.match(/class="conversation-agent-activity-inline-result"[\s\S]*?<\/div>/)?.[0] || "";
+  const summary = html.match(/<span class="conversation-activity-summary" data-agent-result-inline[^>]*>([^<]*)<\/span>/)?.[1] || "";
   assert.match(summary, /The Agent returned the verified finding\./);
   assert.doesNotMatch(summary, /Returned Text\./);
+});
+
+test("review receipts show a single verdict with its reasons in the collapsed card", () => {
+  const { renderAgentActivityMessage } = createPanelHarness({
+    workspaceDetail: { agent_delegations: [{
+      dag_id: "dag-1", node_id: "n5", status: "completed", node_name: "Verify totals", model: "claude-default",
+      result_output: { verdict: "accepted", issues: ["No physical count was provided."] },
+    }] },
+  });
+  const html = renderAgentActivityMessage(activityMessage("completed", {
+    agent_dag_id: "dag-1", node_id: "n5", model: "claude-default", summary: "Reviewer returned a structured result.",
+  }));
+  const summary = html.match(/<summary>([\s\S]*?)<\/summary>/)?.[1];
+  assert.match(summary, /Verify totals[\s\S]*Claude Code/);
+  assert.match(summary, /Accepted · No physical count was provided\./);
+  assert.equal((summary.match(/No physical count/g) || []).length, 1);
 });
 
 test("app.js source contract: progressive disclosure state and wiring stay intact", () => {

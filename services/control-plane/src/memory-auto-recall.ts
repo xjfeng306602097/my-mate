@@ -3,17 +3,17 @@ import { memoryScopeMatches, sessionMemoryScopes } from "./memory-scope-policy.j
 import { createHash } from "node:crypto";
 import { getMemorySettings } from "./memory-settings-store.js";
 import { activeCoreMemoryEntries, getCoreMemorySnapshot } from "./memory-snapshot-store.js";
-import { memoryContentKey, memoryRecallQuery, memoryRelevanceScorer, usableMemory } from "./memory-content-policy.js";
+import { memoryContentKey, memoryRecallQuery, memoryRelevanceScorer, memoryWordVariantMatcher, usableMemory } from "./memory-content-policy.js";
 import { recordAutomaticMemoryRecall } from "./memory-observability.js";
 import { searchMemoryRetrievalCached } from "./memory-retrieval-index.js";
 import { getRequestAuthContext } from "./request-security.js";
-import { getTaskWorkspace } from "./task-workspace-store.js";
 import { listSharedMemoryViews } from "./memory-sharing-store.js";
 import type { SessionMessageRecord, SessionRecord, TurnMemoryContextEntry } from "./types.js";
 import { memoryAgeField } from "./memory-age.js";
-import { resolveBoundSessionAgentId } from "./session-agent-id.js";
 import { memoryWorkingSetScore, recordMemoryAccesses } from "./memory-tier-store.js";
 import { listRecommendationFeedback } from "./memory-activation-store.js";
+
+const AUTOMATIC_RECALL_EMBEDDING_BUDGET_MS = 1_200;
 
 export interface AutomaticMemoryRecallContext {
   text: string | null;
@@ -71,15 +71,13 @@ export async function buildAutomaticMemoryRecallContext(
     // Explicit development/system contexts retain local Session ownership;
     // authenticated user/service contexts always supply their own principal.
     const principalId = memoryPrincipalId(session)!;
-    const taskWorkspace = getTaskWorkspace(session.session_id);
-    const agentId = resolveBoundSessionAgentId(session);
     const scopes = sessionMemoryScopes(session);
     const snapshot = getCoreMemorySnapshot(session.session_id, workspaceId);
     const coreEntries = snapshot ? activeCoreMemoryEntries(snapshot) : [];
     const snapshotIds = new Set(coreEntries.map((entry) => entry.memory_id));
     const cached = await searchMemoryRetrievalCached(
-      { query, workspaceId, principalId, agentId: settings.scope_policy.agent_memory_enabled ? agentId || undefined : undefined,
-        projectId: settings.scope_policy.project_memory_enabled ? taskWorkspace?.project_id || null : null, limit: 20 },
+      { query, workspaceId, principalId, agentId: scopes.agent || undefined, projectId: scopes.project, limit: 20,
+        embeddingBudgetMs: AUTOMATIC_RECALL_EMBEDDING_BUDGET_MS },
       settings.automatic_recall.cache_ttl_seconds,
     );
     const result = cached.result;
@@ -97,20 +95,31 @@ export async function buildAutomaticMemoryRecallContext(
       return [{ memory, evidence: { fused_score: score } }];
     });
     const scoreContent = memoryRelevanceScorer(query);
-    const visible = [...result.hits, ...sharedHits]
+    const projectQuestion = !!scopes.project && /本项目|当前项目|这个项目|该项目|\b(?:this|current)\s+(?:project|repo(?:sitory)?)\b/iu.test(query);
+    const candidates = [...result.hits, ...sharedHits]
       .filter(({ memory }) => usableMemory(memory) && !snapshotIds.has(memory.memory_id))
       .filter(({ memory }) => !dismissed.some((item) => item.memory_id === memory.memory_id && item.memory_version === memory.version))
-      .filter((hit) => scoreContent(hit.memory.content) > 0 || ("matched_by" in hit.evidence && Array.isArray(hit.evidence.matched_by) && hit.evidence.matched_by.includes("embedding") && "semantic_score" in hit.evidence && Number(hit.evidence.semantic_score) >= 0.78))
       .filter(({ memory }) => memoryScopeMatches(memory, scopes))
-      .map((hit) => ({
-        ...hit,
-        workingSet: memoryWorkingSetScore({
-          memory: hit.memory,
-          evidence: hit.evidence,
-          pinned: snapshotIds.has(hit.memory.memory_id),
-        }),
-      }))
-      .sort((left, right) => right.workingSet.score - left.workingSet.score
+      .map(hit => {
+        const lexical = scoreContent(hit.memory.content);
+        const evidence = hit.evidence;
+        const matches = "matched_by" in evidence && Array.isArray(evidence.matched_by) ? evidence.matched_by : [];
+        const embedding = matches.includes("embedding") && "semantic_score" in evidence ? Number(evidence.semantic_score) : 0;
+        const indexedLocally = matches.includes("lexical") || matches.includes("ngram");
+        return { ...hit, lexical, embedding, indexedLocally };
+      });
+    const bestEmbedding = Math.max(0, ...candidates.map(hit => hit.embedding));
+    const strong = candidates.map(hit => ({ ...hit, relevance: Math.max(hit.lexical, hit.embedding >= Math.max(0.78, bestEmbedding - 0.12) ? hit.embedding : 0) }))
+      .filter(hit => hit.relevance > 0);
+    const bestProject = projectQuestion ? Math.max(0, ...strong.filter(hit => hit.memory.scope_kind === "project").map(hit => hit.relevance)) : 0;
+    const matchesVariant = memoryWordVariantMatcher(query);
+    const variants = strong.length ? [] : candidates.filter(hit => hit.indexedLocally && hit.memory.sensitivity !== "private" && matchesVariant(hit.memory.content));
+    // A shared stem is a fallback only when the index finds a single plausible match.
+    const ranked = strong.length ? strong.filter(hit => !bestProject || hit.memory.scope_kind === "project"
+      || hit.relevance >= Math.max(0.45, bestProject * 0.75)) : variants.length === 1 ? [{ ...variants[0]!, relevance: 0.2 }] : [];
+    const visible = ranked.map(hit => ({ ...hit, workingSet: memoryWorkingSetScore({ memory: hit.memory, evidence: hit.evidence, pinned: false }) }))
+      .sort((left, right) => Number(bestProject > 0 && right.memory.scope_kind === "project") - Number(bestProject > 0 && left.memory.scope_kind === "project")
+        || right.relevance - left.relevance || right.workingSet.score - left.workingSet.score
         || right.memory.updated_at.localeCompare(left.memory.updated_at));
     const lines: string[] = [];
     const entries: TurnMemoryContextEntry[] = [];

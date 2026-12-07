@@ -129,10 +129,13 @@ function readFileClaim(filePath: string): WorkflowAuthorityClaim | null {
 
 function nextFileFencingToken(workspaceId: string, workflowKey: string): number {
   const target = fencePath(workspaceId, workflowKey);
+  const storage = getJsonStorageBackend();
   let current = 0;
   try {
-    const value = JSON.parse(fs.readFileSync(target, "utf8")) as { fencing_token?: unknown };
-    const token = Number(value.fencing_token);
+    const value = storage.exists(target)
+      ? storage.readJson<{ fencing_token?: unknown }>(target)
+      : JSON.parse(fs.readFileSync(target, "utf8")) as { fencing_token?: unknown };
+    const token = Number(value?.fencing_token);
     if (Number.isInteger(token) && token > 0) current = token;
   } catch {
     // First claim starts at generation one.

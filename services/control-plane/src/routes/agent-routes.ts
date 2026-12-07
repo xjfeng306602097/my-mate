@@ -38,7 +38,7 @@ import { agentDagTimingProjection } from "../agent-dag-timing.js";
 import { getAgentDagRunGridView } from "../agent-dag-grid-view.js";
 import { listAgentDagEvents, subscribeAgentDagEvents } from "../agent-dag-event-store.js";
 import { getNodeExecutionEvidenceView } from "../agent-dag-evidence-view.js";
-import { listAgentDagStateEdits, createAgentDagStateEdit, getAgentDagStateEdit, applyAgentDagStateEdit, rejectAgentDagStateEdit, forkAgentDag } from "../agent-dag-state-edit-store.js";
+import { listAgentDagStateEdits, createAgentDagStateEdit, getAgentDagStateEdit, applyAgentDagStateEdit, rejectAgentDagStateEdit, forkAgentDag, startPartialDeliveryRepair } from "../agent-dag-state-edit-store.js";
 import { registerAgentDagCompatibilityRoutes } from "./agent-dag-compatibility-routes.js";
 import { registerAgentEventStreamRoutes } from "./agent-event-stream-routes.js";
 import { registerAgentDagStateEditRoutes } from "./agent-dag-state-edit-routes.js";
@@ -49,6 +49,8 @@ import { getActiveSessionWorkspaceBinding } from "../workspace-binding-store.js"
 import { enqueueRejectedHumanReview, publicHumanReview } from "../human-review-service.js";
 import { registerHumanLoopRoutes } from "./human-loop-routes.js";
 import { registerAgentDagRunControlRoutes } from "./agent-dag-run-control-routes.js";
+import { registerAgentDagTaskSteeringRoutes } from "./agent-dag-task-steering-routes.js";
+import type { SubagentProvider } from "../subagent-provider.js";
 import { rejectGovernanceProtectedMutation, requestActor, getSingleParam, sendDomainError } from "../app-helpers/request-helpers.js";
 import type { Express, Request, Response } from "express";
 
@@ -79,6 +81,7 @@ export function listUnifiedAgentCapabilities(workspaceId: string) {
 export interface AgentRoutesDependencies {
   agentDagRunner: AgentDagRunner;
   synthesizeAgentDagOutcome: (workspaceId: string, dagId: string) => Promise<SessionMessageRecord | null>;
+  invalidateSessionWorkspace: (sessionId: string) => void;
   options: { executionAdapter?: ExecutionAdapter; dispatcher?: RuntimeDispatcher; agentDagExecutionBoundary?: AgentDagExecutionBoundary; provisioner?: NodeProvisioner | null; onRuntimeEngine?: (runtimeEngine: RuntimeEngine) => void; doctor?: Omit<DoctorServiceOptions, "runtimeStatus" | "executionAdapterKind">; security?: SecurityOptions; desktopBridgeToken?: string; productIntelligenceWatchdog?: boolean; conversation?: { fetchImpl?: typeof fetch; firstResponseTimeoutMs?: number; toolExecutor?: typeof executeConversationTool; }; artifactWorker?: { preflight?: typeof checkArtifactWorkerAvailability; run?: typeof runArtifactWorker; }; runtimeMemoryMonitor?: RuntimeMemoryMonitor; sessionWorkspaceProjectionTuning?: { activeCacheTtlMs?: number; quiescentCacheTtlMs?: number; streamBackstopIntervalMs?: number; streamPollIntervalMs?: number; streamBackstopJitterMs?: number; }; onSessionWorkspaceProjectionBuild?: (event: { sessionId: string; quiescent: boolean; }) => void; onWorkflowLifecycleAudit?: (report: WorkflowLifecycleAuditReport) => void; } | undefined;
 }
 
@@ -86,6 +89,7 @@ export function registerAgentRoutes(app: Express, dependencies: AgentRoutesDepen
   const {
     agentDagRunner,
     synthesizeAgentDagOutcome,
+    invalidateSessionWorkspace,
     options,
   } = dependencies;
 
@@ -425,6 +429,11 @@ export function registerAgentRoutes(app: Express, dependencies: AgentRoutesDepen
     assertTaskExecutionRouteAllowsOrchestration,
     saveSession,
     forkAgentDag,
+    startPartialDeliveryRepair,
+    runPartialDeliveryRepair: async (workspaceId, dagId) => {
+      await agentDagRunner.run({ workspaceId, dagId });
+      await synthesizeAgentDagOutcome(workspaceId, dagId);
+    },
     appendAuditEvent,
     resolveAuthorizedAgentDag,
     repairAgentDagTerminalEvent,
@@ -473,6 +482,16 @@ export function registerAgentRoutes(app: Express, dependencies: AgentRoutesDepen
     resumeAgentDag: (input) => agentDagRunner.resume(input),
     retryAgentDag: (input) => agentDagRunner.retry(input),
     synthesizeAgentDagOutcome,
+    sendDomainError,
+  });
+
+  registerAgentDagTaskSteeringRoutes(app, {
+    getActiveWorkspaceId,
+    getSingleParam,
+    getAgentDag,
+    getAgentTask,
+    getSubagentProvider: () => (app.locals.subagentProvider as SubagentProvider | undefined) || null,
+    invalidateSessionWorkspace,
     sendDomainError,
   });
 }

@@ -5,11 +5,11 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { generateProviderConversationReply } from "../../src/conversation-provider.js";
+import { generateProviderConversationReply, streamProviderConversationReply } from "../../src/conversation-provider.js";
 import { executeConversationTool } from "../../src/conversation-tools.js";
 import { finalizeConversationCodingTransaction } from "../../src/conversation-coding-workspace.js";
 import { applyRuntimeWorkspaceChangeSet } from "../../src/runtime/workspace-change-set.js";
-import { listSessionMessages } from "../../src/session-message-store.js";
+import { createSessionMessage, listSessionMessages } from "../../src/session-message-store.js";
 import { createSession } from "../../src/session-store.js";
 import { resolveSessionAgentBinding } from "../../src/agent-runtime-store.js";
 import type { AgentBindingSnapshot } from "../../src/types.js";
@@ -18,6 +18,8 @@ import { readSessionTraceAnchor, readSessionLifecycleTrace, type LifecycleSpanRe
 import { lifecycleTraceMetrics } from "../../src/lifecycle-trace-metrics.js";
 import { loadPricingCatalog, type PricingCatalog } from "../../src/evaluation/pricing/catalog.js";
 import { estimateUsageCost } from "../../src/evaluation/pricing/estimator.js";
+import { resolveForRead } from "../../src/workspace-path-guard.js";
+import { runWithSystemWorkspaceContext } from "../../src/request-security.js";
 import { expandTestCommand, prepareRepo, runArgv } from "./prepare.js";
 import type { BenchErrorClass, BenchTask, BenchTaskResult } from "./types.js";
 
@@ -25,6 +27,7 @@ export const CODING_TOOLS = [
   "workspace_list", "workspace_read_text", "workspace_search", "workspace_apply_operations",
   "workspace_run_command", "workspace_status", "workspace_diff", "tool_result_read",
   "workspace_repo_map", "workspace_code_intel",
+  "workspace_glob", "workspace_apply_patch",
 ];
 
 export interface RunContext {
@@ -36,6 +39,8 @@ export interface RunContext {
   agentTimeoutMs?: number;
   tempRoot?: string;
   pricingCatalog?: PricingCatalog;
+  memoryRecall?: boolean;
+  streamOutput?: boolean;
   /** Explicit benchmark fallback policy. Omitted keeps the selected route pinned. */
   modelRoutingPolicy?: AgentBindingSnapshot["model_routing_policy"];
 }
@@ -58,7 +63,8 @@ export function roundTotals(evidence: unknown): { input: number; output: number;
 function runTests(task: BenchTask, root: string, ids: string[], timeoutMs: number) {
   if (!ids.length) return { ok: true, timedOut: false, output: "" };
   const outcome = runArgv(expandTestCommand(task.test_command, ids), root, timeoutMs);
-  return { ok: outcome.exit_code === 0, timedOut: outcome.timed_out, output: outcome.output };
+  const marker = task.verification_success_marker;
+  return { ok: outcome.exit_code === 0 && (!marker || outcome.output.split(/\r?\n/u).includes(marker)), timedOut: outcome.timed_out, output: outcome.output };
 }
 
 export async function runTask(task: BenchTask, ctx: RunContext): Promise<BenchTaskResult> {
@@ -89,6 +95,9 @@ export async function runTask(task: BenchTask, ctx: RunContext): Promise<BenchTa
     }
     const session = createSession({ initial_message: buildPrompt(task), created_by: "bench", title: `bench ${task.instance_id}`,
       provider_connection_id: ctx.connectionId, model: ctx.model });
+    if (ctx.memoryRecall !== undefined) {
+      createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: task.problem_statement } });
+    }
     if (ctx.modelRoutingPolicy) {
       const binding = resolveSessionAgentBinding(session);
       session.metadata.agent_binding_snapshot = { ...binding, model_routing_policy: structuredClone(ctx.modelRoutingPolicy) };
@@ -101,11 +110,17 @@ export async function runTask(task: BenchTask, ctx: RunContext): Promise<BenchTa
     const agentStarted = Date.now();
     let unknownUsageRound = false;
     let unknownCacheRound = false;
+    const toolsSeen = new Map<string, string>();
+    let duplicateToolCallsAfterRouteSwitch = 0;
+    let executionRoute = ctx.connectionId;
     try {
-      const reply = await generateProviderConversationReply({
-        session, messages: listSessionMessages(session.session_id), allowedToolNames: CODING_TOOLS,
-        fetchImpl: ctx.fetchImpl, signal: controller.signal, maxToolRounds: ctx.maxToolRounds,
+      const turnInput: Parameters<typeof streamProviderConversationReply>[0] = {
+        session, messages: listSessionMessages(session.session_id),
+        allowedToolNames: ctx.memoryRecall === undefined ? CODING_TOOLS : CODING_TOOLS.filter(name => name !== "workspace_run_command"),
+        fetchImpl: ctx.fetchImpl, signal: controller.signal, maxToolRounds: ctx.maxToolRounds, memoryRecall: ctx.memoryRecall,
+        onDelta: delta => { if (delta.trim()) result.first_visible_output_ms ??= Date.now() - agentStarted; },
         onProviderRound: (round, route) => {
+          executionRoute = route.connectionId;
           // Anthropic reports uncached input separately; other protocols include cache input in the total.
           const inputTokens = route.protocol === "anthropic-messages"
             ? round.inputTokens !== null && typeof round.cacheReadTokens === "number" && typeof round.cacheWriteTokens === "number"
@@ -128,12 +143,26 @@ export async function runTask(task: BenchTask, ctx: RunContext): Promise<BenchTa
         toolExecutor: (toolInput) => {
           const name = toolInput.call.name;
           result.tool_calls_by_name[name] = (result.tool_calls_by_name[name] || 0) + 1;
+          const signature = JSON.stringify([name, toolInput.call.arguments], (_key, value) =>
+            value && typeof value === "object" && !Array.isArray(value)
+              ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value);
+          const previousRoute = toolsSeen.get(signature);
+          if (previousRoute && previousRoute !== executionRoute) duplicateToolCallsAfterRouteSwitch += 1;
+          toolsSeen.set(signature, executionRoute);
           return executeConversationTool(toolInput);
         },
-      });
+      };
+      const turn = () => ctx.streamOutput || ctx.memoryRecall !== undefined
+        ? streamProviderConversationReply(turnInput)
+        : generateProviderConversationReply(turnInput);
+      const reply = await (ctx.memoryRecall === undefined ? turn() : runWithSystemWorkspaceContext(session.workspace_id || "default", turn));
+      result.memory_recall_status = reply.evidence.memory_recall?.status;
       result.tool_rounds = reply.evidence.tool_rounds;
       result.execution_completed = true;
       result.completion_status = reply.evidence.completion_contract.status;
+      if (reply.evidence.fallback?.attempted_routes.some(attempt => attempt.outcome === "failed")) {
+        result.recovery_duplicate_tool_calls = duplicateToolCallsAfterRouteSwitch;
+      }
       unmeteredAttempts ||= Boolean(reply.evidence.provider_compatibility_retries ||
         reply.evidence.fallback?.attempted_routes.some(attempt => attempt.outcome === "failed"));
       if (result.completion_status !== "satisfied") fail("completion_incomplete", result.completion_status);
@@ -157,6 +186,18 @@ export async function runTask(task: BenchTask, ctx: RunContext): Promise<BenchTa
         if (applied.status !== "applied") fail("apply_failed", `change set status ${applied.status}: ${applied.blocked_reason || ""}`);
       } else fail("no_change", "agent produced no workspace changes");
     } catch (error) { fail("apply_failed", error); }
+    if (task.fixture_files) {
+      // The agent sees the repository, but delivery is graded by the original fixture tests.
+      for (const testPath of [...task.fail_to_pass, ...task.pass_to_pass]) {
+        const expected = task.fixture_files[testPath];
+        if (expected === undefined) continue;
+        try {
+          if (fs.readFileSync(resolveForRead(root, testPath), "utf8") === expected) continue;
+        } catch { /* A missing or replaced verification file fails the benchmark. */ }
+        fail("test_failed", `Benchmark verification file was changed: ${testPath}`);
+        return result;
+      }
+    }
     const f2p = runTests(task, root, task.fail_to_pass, timeoutMs);
     const p2p = runTests(task, root, task.pass_to_pass, timeoutMs);
     result.fail_to_pass_passed = f2p.ok;

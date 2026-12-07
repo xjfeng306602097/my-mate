@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { WORKER_EVIDENCE_DIR } from "../config.js";
 import { getJsonStorageBackend } from "../storage-backend.js";
@@ -14,12 +15,20 @@ function runEvidenceDir(runId: string): string {
   return path.join(WORKER_EVIDENCE_DIR, encodeURIComponent(runId));
 }
 
-function evidencePath(record: WorkerEvidence): string {
-  return path.join(runEvidenceDir(record.run_id), `${encodeURIComponent(record.evidence_id)}.json`);
+function evidencePath(record: WorkerEvidence, exists: (filePath: string) => boolean): string {
+  const directory = runEvidenceDir(record.run_id);
+  const digest = createHash("sha256").update(record.evidence_id).digest("hex");
+  // The marker distinguishes this filename format from previously percent-encoded IDs.
+  const current = path.join(directory, `@${digest}.json`);
+  if (exists(current)) return current;
+  // Keep existing records at their original path so a retry never creates a second receipt.
+  const legacy = path.join(directory, `${encodeURIComponent(record.evidence_id)}.json`);
+  return exists(legacy) ? legacy : current;
 }
 
 export function saveWorkerEvidence(record: WorkerEvidence): WorkerEvidence {
   const storage = getJsonStorageBackend();
+  const exists = (filePath: string) => storage.exists(filePath);
   const normalized = normalizeWorkerEvidence(record);
   if (!validateWorkerEvidence(normalized)) {
     const detail = validateWorkerEvidence.errors
@@ -30,13 +39,13 @@ export function saveWorkerEvidence(record: WorkerEvidence): WorkerEvidence {
   const primary = writePrimaryWorkerEvidence(normalized);
   if (primary !== undefined) {
     if (primary.evidence_id !== normalized.evidence_id || primary.job_id !== normalized.job_id) return normalizeWorkerEvidence(primary);
-    const filePath = evidencePath(primary);
+    const filePath = evidencePath(primary, exists);
     storage.ensureDir(runEvidenceDir(primary.run_id));
     storage.writeJson(filePath, primary);
     markObservabilityRunDirty(primary.run_id);
     return normalizeWorkerEvidence(primary);
   }
-  const filePath = evidencePath(normalized);
+  const filePath = evidencePath(normalized, exists);
   storage.ensureDir(runEvidenceDir(normalized.run_id));
   if (storage.exists(filePath)) {
     return normalizeWorkerEvidence(storage.readJson<WorkerEvidence>(filePath));

@@ -5,6 +5,7 @@ import { listConversationActions } from "./conversation-action-store.js";
 import { getTaskCheckpointSessionAggregate } from "./task-checkpoint-store.js";
 import type { AgentDagLoopConfig, AgentDagNode, AgentDagRecord, AgentRunRecord, AgentTaskRecord } from "./types.js";
 import { estimateUsageCost } from "./evaluation/pricing/estimator.js";
+import { recordProviderTokenUsage } from "./control-plane-metrics.js";
 import type { UsageSummary } from "@my-mate/shared-types/runtime-protocol";
 
 export interface ControlledLoopRuntimeState {
@@ -46,7 +47,7 @@ export function controlledLoopState(node: AgentDagNode): ControlledLoopRuntimeSt
   };
 }
 
-export function loopUsage(result: ConversationStreamTurnResult, content: string, summary: string, task: AgentTaskRecord): { tokens: number; estimatedCostUsd: number } {
+export function loopUsage(result: ConversationStreamTurnResult, content: string, summary: string, task: AgentTaskRecord): { tokens: number; estimatedCostUsd: number | null } {
   const evidence = result.providerEvidence;
   const reportedInput = evidence?.usage.input_tokens;
   const reportedOutput = evidence?.usage.output_tokens;
@@ -56,9 +57,9 @@ export function loopUsage(result: ConversationStreamTurnResult, content: string,
     availability: evidence ? "partial" : "unavailable",
     input_tokens: inputTokens,
     output_tokens: outputTokens,
-    cache_read_tokens: null,
-    cache_write_tokens: null,
-    reasoning_tokens: null,
+    cache_read_tokens: evidence?.usage.cache_read_tokens ?? null,
+    cache_write_tokens: evidence?.usage.cache_write_tokens ?? null,
+    reasoning_tokens: evidence?.usage.reasoning_tokens ?? null,
     total_tokens: inputTokens + outputTokens,
     duration_ms: null,
     turn_count: 1,
@@ -66,9 +67,14 @@ export function loopUsage(result: ConversationStreamTurnResult, content: string,
     estimated_cost: null,
   };
   const estimated = estimateUsageCost(usage, evidence?.provider || task.binding_snapshot.provider_id, evidence?.model || task.binding_snapshot.model);
+  recordProviderTokenUsage({
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: evidence?.usage.cache_read_tokens ?? null,
+  });
   return {
     tokens: inputTokens + outputTokens,
-    estimatedCostUsd: estimated?.currency.toUpperCase() === "USD" ? Math.max(0, Number(estimated.amount_decimal)) : 0,
+    estimatedCostUsd: estimated?.currency.toUpperCase() === "USD" ? Math.max(0, Number(estimated.amount_decimal)) : null,
   };
 }
 
@@ -80,6 +86,7 @@ export interface AgentRunUsageProjection {
   output_tokens: number;
   cache_read_tokens?: number | null;
   cache_write_tokens?: number | null;
+  cache_hit_ratio?: number | null;
   reasoning_tokens?: number | null;
   total_tokens: number;
   tool_rounds: number;
@@ -87,6 +94,11 @@ export interface AgentRunUsageProjection {
   output_token_accounting?: "reported" | "estimated" | "mixed" | "unavailable";
   estimated_cost_usd: number | null;
   cost_status: "complete" | "partial" | "unavailable";
+}
+
+export function computeCacheHitRatio(inputTokens: number, cacheReadTokens: number | null | undefined): number | null {
+  if (inputTokens <= 0 || typeof cacheReadTokens !== "number" || !Number.isFinite(cacheReadTokens)) return null;
+  return Number((Math.min(inputTokens, Math.max(0, cacheReadTokens)) / inputTokens).toFixed(4));
 }
 
 export function usageCostStatus(totalTokens: number, estimatedCostUsd: number | null): "complete" | "partial" | "unavailable" {
@@ -122,6 +134,7 @@ export function projectedAgentRunUsage(run: AgentRunRecord, parentSessionId: str
       output_tokens: aggregate.cumulative_output_tokens,
       cache_read_tokens: aggregate.cumulative_cache_read_tokens,
       cache_write_tokens: aggregate.cumulative_cache_write_tokens,
+      cache_hit_ratio: computeCacheHitRatio(aggregate.cumulative_input_tokens, aggregate.cumulative_cache_read_tokens),
       reasoning_tokens: aggregate.cumulative_reasoning_tokens,
       total_tokens: aggregate.cumulative_total_tokens,
       tool_rounds: aggregate.tool_rounds,
@@ -134,14 +147,17 @@ export function projectedAgentRunUsage(run: AgentRunRecord, parentSessionId: str
   const fallback = run.metadata.usage_summary;
   if (!fallback || typeof fallback !== "object" || Array.isArray(fallback)) return null;
   const value = fallback as Record<string, unknown>;
+  const fallbackInputTokens = Math.max(0, Number(value.input_tokens || 0));
+  const fallbackCacheRead = typeof value.cache_read_tokens === "number" ? value.cache_read_tokens : null;
   return {
     source: value.source === "dag_aggregation" ? "dag_aggregation" : "provider_evidence_fallback",
-    input_tokens: Math.max(0, Number(value.input_tokens || 0)),
+    input_tokens: fallbackInputTokens,
     reported_input_tokens: Math.max(0, Number(value.reported_input_tokens || 0)),
     estimated_input_tokens: Math.max(0, Number(value.estimated_input_tokens || 0)),
     output_tokens: Math.max(0, Number(value.output_tokens || 0)),
-    cache_read_tokens: typeof value.cache_read_tokens === "number" ? value.cache_read_tokens : null,
+    cache_read_tokens: fallbackCacheRead,
     cache_write_tokens: typeof value.cache_write_tokens === "number" ? value.cache_write_tokens : null,
+    cache_hit_ratio: computeCacheHitRatio(fallbackInputTokens, fallbackCacheRead),
     reasoning_tokens: typeof value.reasoning_tokens === "number" ? value.reasoning_tokens : null,
     total_tokens: Math.max(0, Number(value.total_tokens || 0)),
     tool_rounds: typeof value.tool_rounds === "number" && Number.isFinite(value.tool_rounds)
@@ -181,6 +197,10 @@ export function reconcileAgentDagUsage(dag: AgentDagRecord): void {
       (run.metadata.fork_snapshot === true && run.metadata.execution_boundary === "fork-snapshot") ||
       run.metadata.orchestration_phase === "reduce")));
   let tokens = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let hasCacheRead = false;
   let toolRounds = 0;
   let estimatedCostUsd = 0;
   let pricedRuns = 0;
@@ -201,6 +221,12 @@ export function reconcileAgentDagUsage(dag: AgentDagRecord): void {
       if (usage.source === "session_checkpoint_aggregate" && run.session_id) chargedCheckpointSessions.add(run.session_id);
       usageRuns += 1;
       tokens += usage.total_tokens;
+      inputTokens += usage.input_tokens;
+      outputTokens += usage.output_tokens;
+      if (typeof usage.cache_read_tokens === "number" && Number.isFinite(usage.cache_read_tokens)) {
+        cacheReadTokens += Math.max(0, usage.cache_read_tokens);
+        hasCacheRead = true;
+      }
       if (run.metadata.orchestration_phase === "coordinate") coordinationTokens += usage.total_tokens;
       else if (run.metadata.orchestration_phase === "reduce") aggregationTokens += usage.total_tokens;
       else nodeTokens += usage.total_tokens;
@@ -216,12 +242,19 @@ export function reconcileAgentDagUsage(dag: AgentDagRecord): void {
       saveAgentRun(run, { recovery: run.status !== "running" });
     }
   }
+  const memory = process.memoryUsage();
   dag.budget_usage.agent_runs = Math.max(dag.budget_usage.agent_runs, budgetedRuns.length);
   dag.budget_usage.tokens = tokens;
+  dag.budget_usage.input_tokens = inputTokens;
+  dag.budget_usage.output_tokens = outputTokens;
+  dag.budget_usage.cache_read_tokens = hasCacheRead ? cacheReadTokens : 0;
+  dag.budget_usage.cache_hit_ratio = hasCacheRead ? computeCacheHitRatio(inputTokens, cacheReadTokens) : null;
   dag.budget_usage.node_tokens = nodeTokens;
   dag.budget_usage.coordination_tokens = coordinationTokens;
   dag.budget_usage.aggregation_tokens = aggregationTokens;
   dag.budget_usage.tool_rounds = toolRounds;
+  dag.budget_usage.peak_heap_used_bytes = Math.max(Number(dag.budget_usage.peak_heap_used_bytes || 0), memory.heapUsed);
+  dag.budget_usage.peak_rss_bytes = Math.max(Number(dag.budget_usage.peak_rss_bytes || 0), memory.rss);
   dag.budget_usage.estimated_cost_usd = Number(estimatedCostUsd.toFixed(8));
   dag.budget_usage.cost_status = usageRuns > 0 && pricedRuns === usageRuns
     ? "complete"

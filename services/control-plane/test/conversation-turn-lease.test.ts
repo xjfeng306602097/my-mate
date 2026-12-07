@@ -8,6 +8,7 @@ import { createApp } from "../src/app.js";
 import { CONVERSATION_TURN_LEASES_DIR } from "../src/config.js";
 import {
   acquireConversationTurnLease,
+  currentConversationTurnLeaseInstanceEpoch,
   isConversationTurnLeaseActive,
   assertConversationTurnLeaseFence,
   DEFAULT_CONVERSATION_TURN_LEASE_TTL_MS,
@@ -32,7 +33,7 @@ test("Conversation Turn Lease defaults to the long-task budget and preserves sho
   assert.equal(resolveConversationTurnLeaseTtlMs("4500"), 4_500);
 });
 
-function seedActiveLease(input: { workspaceId: string; sessionId: string; ownerHost: string; ownerPid: number; token: number }) {
+function seedActiveLease(input: { workspaceId: string; sessionId: string; ownerHost: string; ownerPid: number; token: number; instanceEpoch?: string }) {
   const target = seededLeasePath(input.workspaceId, input.sessionId);
   fs.mkdirSync(path.dirname(target), { recursive: true });
   fs.writeFileSync(target, `${JSON.stringify({
@@ -44,7 +45,7 @@ function seedActiveLease(input: { workspaceId: string; sessionId: string; ownerH
     owner_id: `conversation-websocket:${input.ownerPid}:seed`,
     owner_host: input.ownerHost,
     owner_pid: input.ownerPid,
-    instance_epoch: "prior-runtime",
+    instance_epoch: input.instanceEpoch ?? "prior-runtime",
     request_id: "seed-request",
     acquired_at: new Date().toISOString(),
     heartbeat_at: new Date().toISOString(),
@@ -125,8 +126,29 @@ test("Conversation Turn Lease only reclaims a dead same-host owner and monotonic
   assert.equal(assertConversationTurnLeaseFence(reclaimed), true);
 
   const liveSessionId = "turn-lease-live-local";
-  seedActiveLease({ workspaceId, sessionId: liveSessionId, ownerHost: os.hostname(), ownerPid: process.pid, token: 6 });
+  seedActiveLease({
+    workspaceId,
+    sessionId: liveSessionId,
+    ownerHost: os.hostname(),
+    ownerPid: process.pid,
+    token: 6,
+    instanceEpoch: currentConversationTurnLeaseInstanceEpoch(),
+  });
   assert.equal(acquireConversationTurnLease({ workspaceId, sessionId: liveSessionId, ownerId: "other-owner" }), null);
+
+  const restartedSamePidSessionId = "turn-lease-same-pid-prior-epoch";
+  seedActiveLease({
+    workspaceId,
+    sessionId: restartedSamePidSessionId,
+    ownerHost: os.hostname(),
+    ownerPid: process.pid,
+    token: 12,
+    instanceEpoch: "prior-container-pid-1-epoch",
+  });
+  const reclaimedSamePid = acquireConversationTurnLease({ workspaceId, sessionId: restartedSamePidSessionId, ownerId: "restarted-pid-1" });
+  assert.ok(reclaimedSamePid, "a same-host same-PID lease from a prior runtime instance_epoch should be reclaimed immediately after restart");
+  assert.equal(reclaimedSamePid.fencing_token, 13);
+  releaseConversationTurnLease(reclaimedSamePid);
 
   const remoteSessionId = "turn-lease-remote-owner";
   seedActiveLease({ workspaceId, sessionId: remoteSessionId, ownerHost: "remote-control-plane", ownerPid: deadPid, token: 9 });

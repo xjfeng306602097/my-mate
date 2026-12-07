@@ -82,6 +82,7 @@ export function buildTaskProgressFloatModel({ detail, guidance, needsAction = fa
   if (!items.length && !action) return { visible: false };
   const done = items.filter((item) => item.state === "done" || item.state === "skipped").length;
   const allDone = items.length > 0 && done === items.length;
+  const partialDelivery = !plan && guidance?.statusKey === "partial_delivery";
   const current = items.find((item) => item.state === "waiting" || item.state === "failed") ||
     items.find((item) => item.state === "current") ||
     (plan ? null : items.find((item) => item.state === "pending")) || null;
@@ -93,7 +94,7 @@ export function buildTaskProgressFloatModel({ detail, guidance, needsAction = fa
     ? "Plan ready for your review"
     : needsAction
       ? current?.state === "waiting" ? current.title : guidance?.title || current?.title || "Needs your decision"
-      : allDone ? "All steps done" : current?.title || guidance?.title || "";
+      : partialDelivery ? guidance.statusLabel : allDone ? "All steps done" : current?.title || guidance?.title || "";
   // The count of the other steps stays visible when a long title is cut.
   const others = plan || allDone ? 0 : needsAction ? current?.state === "waiting" ? waiting - 1 : 0 : current?.title ? parallel - 1 : 0;
   const pillMore = others > 0 ? `+${others}` : "";
@@ -104,10 +105,11 @@ export function buildTaskProgressFloatModel({ detail, guidance, needsAction = fa
     done,
     total: items.length,
     allDone,
+    partialDelivery,
     current,
     running,
     action,
-    tone: needsAction ? guidance?.tone || "warn" : allDone ? "success" : "info",
+    tone: partialDelivery || needsAction ? guidance?.tone || "warn" : allDone ? "success" : "info",
     statusLabel: guidance?.statusLabel || "",
     pillLabel,
     pillMore,
@@ -137,13 +139,13 @@ function actionButton(action, escapeHtml) {
 
 export function renderTaskProgressFloat(model, escapeHtml) {
   if (!model?.visible) return "";
-  const count = model.plan ? `${model.total} step${model.total === 1 ? "" : "s"}` : model.total ? `${model.done}/${model.total}` : "";
+  const count = model.partialDelivery ? "" : model.plan ? `${model.total} step${model.total === 1 ? "" : "s"}` : model.total ? `${model.done}/${model.total}` : "";
   const toggleLabel = model.expanded ? "Collapse progress" : "Show all steps";
   const toggle = model.expandable
     ? `<button class="icon-button task-progress-float-toggle" type="button" data-action="toggle-task-progress-float" aria-expanded="${model.expanded}" title="${toggleLabel}" aria-label="${toggleLabel}"><i aria-hidden="true"></i></button>`
     : "";
   if (!model.expanded) {
-    const pillMarker = model.allDone ? "&#10003;" : model.action ? "!" : model.running ? '<i class="task-progress-float-spinner" aria-hidden="true"></i>' : "&#8226;";
+    const pillMarker = model.allDone && !model.partialDelivery ? "&#10003;" : model.action ? "!" : model.running ? '<i class="task-progress-float-spinner" aria-hidden="true"></i>' : "&#8226;";
     return `<section class="task-progress-float is-collapsed ${escapeHtml(model.tone)}" aria-label="Task progress" data-task-progress-float>
       <span class="task-progress-float-marker" aria-hidden="true">${pillMarker}</span>
       <span class="task-progress-float-pill-text" title="${escapeHtml(model.pillText)}">${escapeHtml(model.pillLabel ?? model.pillText)}</span>${model.pillMore ? `<span class="task-progress-float-more">${escapeHtml(model.pillMore)}</span>` : ""}
@@ -160,10 +162,10 @@ export function renderTaskProgressFloat(model, escapeHtml) {
       <span class="task-progress-float-copy"><strong>${escapeHtml(item.title)}</strong>${detail ? `<small>${escapeHtml(detail)}</small>` : ""}${detail === STATE_LABEL[item.state] ? "" : `<span class="visually-hidden">${escapeHtml(STATE_LABEL[item.state])}</span>`}${isCurrent && inlineAction ? actionButton(model.action, escapeHtml) : ""}</span>
     </li>`;
   }).join("");
-  const summary = model.plan ? `${model.total} step${model.total === 1 ? "" : "s"} · waiting for your review` : `${model.done} of ${model.total} done`;
+  const summary = model.partialDelivery ? model.statusLabel : model.plan ? `${model.total} step${model.total === 1 ? "" : "s"} · waiting for your review` : `${model.done} of ${model.total} done`;
   return `<section class="task-progress-float is-expanded ${escapeHtml(model.tone)}" aria-label="Task progress" data-task-progress-float>
     <header><span class="task-progress-float-heading"><strong>${model.plan ? "Plan" : "Progress"}</strong><small>${escapeHtml(summary)}</small></span>${toggle}</header>
-    <div class="task-progress-float-bar" role="progressbar" aria-label="Steps done" aria-valuemin="0" aria-valuemax="${model.total}" aria-valuenow="${model.done}"><span style="width:${model.total ? Math.round((model.done / model.total) * 100) : 0}%"></span></div>
+    ${model.partialDelivery ? "" : `<div class="task-progress-float-bar" role="progressbar" aria-label="Steps done" aria-valuemin="0" aria-valuemax="${model.total}" aria-valuenow="${model.done}"><span style="width:${model.total ? Math.round((model.done / model.total) * 100) : 0}%"></span></div>`}
     <ol class="task-progress-float-list">${list}</ol>
     <footer>${inlineAction ? "" : actionButton(model.action, escapeHtml)}<button class="secondary compact-button" type="button" data-action="open-task-next-step">Details</button></footer>
   </section>`;

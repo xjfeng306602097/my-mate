@@ -66,6 +66,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "POST", pattern: /^\/api\/skill-host\/packages\/[^/]+\/(?:enable|disable)$/ },
   { method: "GET", pattern: /^\/api\/skill-host\/invocations$/ },
   { method: "GET", pattern: /^\/api\/skill-host\/(?:profile|lockfile|sources|evaluations|observability)$/ },
+  { method: "GET", pattern: /^\/api\/skill-host\/sources\/[^/]+\/packages$/ },
   { method: "PUT", pattern: /^\/api\/skill-host\/profile$/ },
   { method: "POST", pattern: /^\/api\/skill-host\/lockfile\/sync$/ },
   { method: "GET", pattern: /^\/api\/skill-host\/packages\/[^/]+\/versions$/ },
@@ -107,8 +108,10 @@ const PROXY_RULES: RouteRule[] = [
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/state-edits$/ },
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/state-edits\/[^/]+\/(?:apply|reject)$/ },
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/tasks$/ },
+  { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/tasks\/[^/]+\/steering$/ },
+  { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/tasks\/[^/]+\/(?:steer|interrupt)$/ },
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/fork$/ },
-  { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/(?:run|cancel|pause|resume|retry|aggregate)$/ },
+  { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/(?:run|cancel|pause|resume|retry|aggregate|continue-partial)$/ },
   { method: "GET", pattern: /^\/api\/agent-dags\/[^/]+\/gates$/ },
   { method: "POST", pattern: /^\/api\/agent-dags\/[^/]+\/gates\/[^/]+\/resolve$/ },
   { method: "GET", pattern: /^\/api\/sessions$/ },
@@ -131,6 +134,15 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/workspace-binding$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/task-workspace$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/workspace-sandbox-file$/ },
+  { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/terminal\/history$/ },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/terminal\/(?:exec|close)$/ },
+  { method: "GET", pattern: /^\/api\/im\/channels$/ },
+  { method: "PUT", pattern: /^\/api\/im\/channels\/[^/]+$/ },
+  { method: "POST", pattern: /^\/api\/im\/channels\/[^/]+\/(?:pairing-code|test)$/ },
+  { method: "DELETE", pattern: /^\/api\/im\/channels\/[^/]+\/bindings\/[^/]+$/ },
+  { method: "GET", pattern: /^\/api\/computer-use\/status$/ },
+  { method: "PUT", pattern: /^\/api\/computer-use\/consent$/ },
+  { method: "POST", pattern: /^\/api\/computer-use\/release-lock$/ },
   { method: "PUT", pattern: /^\/api\/sessions\/[^/]+\/autopilot$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/autopilot\/(?:tick|pause|resume)$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/(?:archive|unarchive|hide|unhide)$/ },
@@ -153,6 +165,7 @@ const PROXY_RULES: RouteRule[] = [
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/human-interactions$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/human-interactions\/[^/]+\/respond$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/messages$/ },
+  { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/conversation\/interrupt$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/memory-snapshot$/ },
   { method: "GET", pattern: /^\/api\/sessions\/[^/]+\/memory-reviews$/ },
   { method: "POST", pattern: /^\/api\/sessions\/[^/]+\/memory-review$/ },
@@ -329,6 +342,7 @@ function copyHeaders(
       /^\/api\/runs\/[^/]+\/nodes\/[^/]+\/recovery-replays$/.test(getOriginalPath(req)) ||
       /^\/api\/sessions\/bulk-archive$/.test(getOriginalPath(req))
       || /^\/api\/schedules\/[^/]+\/run$/.test(getOriginalPath(req))
+      || /^\/api\/runtime\/workspace-change-sets\/[^/]+\/(?:apply|reject)$/.test(getOriginalPath(req))
     )
   ) {
     headers.set("idempotency-key", idempotencyKey);
@@ -385,6 +399,16 @@ async function proxyToControlPlane(
   try {
     const hasBody = !["GET", "HEAD"].includes(req.method.toUpperCase());
     const targetUrl = buildTargetUrl(req, config);
+    // Long-running non-streaming turns must stop upstream work when the client
+    // disconnects; otherwise the Control Plane keeps a Provider turn alive for
+    // a caller that is gone.
+    const cancelOnClientClose = req.method.toUpperCase() === "POST" &&
+      /^\/api\/sessions\/[^/]+\/messages$/.test(getOriginalPath(req));
+    if (cancelOnClientClose) {
+      res.on("close", () => {
+        if (!res.writableFinished) abortController.abort();
+      });
+    }
     const upstream = await fetch(targetUrl, {
       method: req.method,
       headers: copyHeaders(req, identity.context, config.internalAuthSecret),

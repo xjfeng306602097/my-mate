@@ -123,6 +123,7 @@ function getNodeConfig(envelope: DispatchEnvelope): Record<string, unknown> {
 }
 
 function inferAgentRuntime(envelope: DispatchEnvelope): RuntimeAgentRuntime {
+  if (envelope.agent_binding_snapshot?.runtime_policy?.executor === "deepseek-harness") return "deepseek-harness";
   const explicit = asNonEmptyString(envelope.agent_runtime);
   if (explicit) {
     return explicit;
@@ -256,6 +257,9 @@ function buildProvisionEnv(envelope: DispatchEnvelope): Record<string, string> {
   if (runtimeAgentRef) {
     env.MY_MATE_RUNTIME_AGENT_REF = runtimeAgentRef;
   }
+  // The DSH image owns its executable, profile and sandbox. Only the
+  // credential of the frozen connection is injected by the provisioner.
+  if (runtime === "deepseek-harness") return env;
   const connection = envelope.provider_connection;
   if (connection) {
     const model = connection.model || runtimeAgentRef;
@@ -323,7 +327,18 @@ export function buildRuntimeWorkerJob(
     ? targetOverride
     : executionPolicy.resolved_target_kind;
   const dispatchSequence = Math.max(1, Math.floor(options?.dispatchSequence ?? 1));
-  const image =
+  const dsh = inferAgentRuntime(envelope) === "deepseek-harness";
+  if (dsh && (envelope.agent_binding_snapshot?.runtime_policy.executor !== "deepseek-harness" ||
+      envelope.agent_binding_snapshot.provider_connection_id !== envelope.provider_connection?.connection_id ||
+      envelope.agent_binding_snapshot.model !== envelope.provider_connection?.model)) {
+    throw Object.assign(new Error("DeepSeek Harness requires the connection and model from its published Agent binding."), { code: "agent_model_route_changed" });
+  }
+  if (dsh && (envelope.allowed_tools.length || envelope.allowed_skills.length || !envelope.provider_connection?.model ||
+      envelope.provider_connection.protocol !== "openai-compatible" || targetKind === "local" ||
+      envelope.input_payload.project_local_repo || options?.workspaceContext?.files.length)) {
+    throw Object.assign(new Error("DeepSeek Harness requires an isolated text task and a pinned Chat Completions model."), { code: "deepseek_harness_text_workflow_required" });
+  }
+  const image = dsh ? process.env.MY_MATE_DEEPSEEK_WORKER_IMAGE || "my-mate-runtime-worker:deepseek-harness" :
     asNonEmptyString(nodeConfig.worker_image) ||
     asNonEmptyString(nodeConfig.docker_image) ||
     asNonEmptyString(nodeConfig.image);
@@ -342,7 +357,7 @@ export function buildRuntimeWorkerJob(
     envelope,
     harness: {
       agent_runtime: inferAgentRuntime(envelope),
-      runtime_agent_ref: asNonEmptyString(envelope.runtime_agent_ref),
+      runtime_agent_ref: dsh ? envelope.provider_connection!.model : asNonEmptyString(envelope.runtime_agent_ref),
       harness_profile: asNonEmptyString(envelope.harness_profile),
       provider_connection: envelope.provider_connection,
       allowed_skills: [...envelope.allowed_skills],

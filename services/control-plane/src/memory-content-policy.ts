@@ -115,6 +115,17 @@ export function memoryRelevanceScorer(query: string): (content: string) => numbe
   };
 }
 
+/** Match a distinctive shared word stem when the index already found the candidate. */
+export function memoryWordVariantMatcher(query: string): (content: string) => boolean {
+  const words = (text: string) => [...terms(text)].filter(term => /^[a-z]{5,}$/u.test(term));
+  const queryWords = words(query);
+  return content => words(content).some(word => queryWords.some(queryWord => {
+    if (word === queryWord) return false;
+    const prefixLength = Math.max(4, Math.ceil(Math.max(word.length, queryWord.length) / 2));
+    return word.length >= prefixLength && queryWord.length >= prefixLength && word.slice(0, prefixLength) === queryWord.slice(0, prefixLength);
+  }));
+}
+
 export function memoryRecallQuery(messages: SessionMessageRecord[], fallback: string, textOf: (message: SessionMessageRecord) => string): string {
   const turns: string[] = [];
   for (let index = messages.length - 1; index >= 0 && turns.length < 2; index -= 1) {
@@ -127,5 +138,9 @@ export function memoryRecallQuery(messages: SessionMessageRecord[], fallback: st
   if (!latest) return fallback.slice(0, 8_000);
   if (/^(?:谢谢(?:你|，辛苦了)?|辛苦了|好的|好|收到|thanks(?: you)?|thank you|ok(?:ay)?)[\s。.!！,，]*$/iu.test(latest)) return "";
   if (/^(?:继续|接着|继续处理|continue|carry on)[\s。.!！]*$/iu.test(latest)) return [turns.at(-2), latest, fallback].filter(Boolean).join("\n").slice(0, 8_000);
+  if (/^(?:那(?:么)?[，,\s]*)?(?:还是|也)?按(?:上次|之前|刚才|原来)(?:的)?(?:流程|规则|约定|方式|方案|做法)(?:来|做)?(?:吧|吗|呢)?[\s。.!！?？]*$/u.test(latest)
+    || /^(?:then\s+)?(?:use|follow|keep)\s+(?:the\s+)?(?:same|previous|earlier)\s+(?:process|rule|plan|approach|procedure|convention)[\s.!?]*$/iu.test(latest)) {
+    return (turns.at(-2) || fallback).slice(0, 8_000);
+  }
   return latest.slice(0, 8_000);
 }

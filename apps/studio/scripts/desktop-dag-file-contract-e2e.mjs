@@ -70,7 +70,9 @@ async function click(selector) {
   for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await client.send("Input.dispatchMouseEvent", { type, ...point, ...(type === "mouseMoved" ? {} : { button: "left", clickCount: 1 }) });
 }
 async function type(selector, value) {
+  await client.send("Page.bringToFront");
   await click(selector);
+  await evaluate(`document.querySelector(${JSON.stringify(selector)})?.focus()`);
   await client.send("Input.dispatchKeyEvent", { type: "rawKeyDown", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65 });
   await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", modifiers: 2, windowsVirtualKeyCode: 65 });
   await client.send("Input.insertText", { text: value });
@@ -93,8 +95,11 @@ async function createProvider() {
         const messages = payload.messages || [];
         const tools = (payload.tools || []).map((tool) => tool.function?.name);
         const probe = tools.includes("my_mate_connection_probe");
-        const user = String(messages.filter((message) => message.role === "user").at(-1)?.content || "");
-        const system = messages.filter((message) => message.role === "system").map((message) => message.content).join("\n");
+        const turnContext = /^(?:Server instructions for this turn only|Server-provided context for the current turn)/u;
+        const user = messages.filter((message) => message.role === "user").map((message) => String(message.content || ""))
+          .filter((content) => !turnContext.test(content) && !content.startsWith("Runtime budget:")).at(-1) || "";
+        const system = messages.filter((message) => ["system", "developer"].includes(message.role)
+          || message.role === "user" && turnContext.test(String(message.content))).map((message) => message.content).join("\n");
         const toolResults = messages.filter((message) => message.role === "tool");
         const results = toolResults.map((message) => String(message.content)).join("\n");
         const reducer = user.includes("Act as the Main Agent completing a multi-Agent task.");

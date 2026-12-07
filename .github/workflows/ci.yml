@@ -225,6 +225,15 @@ jobs:
             test/workspace-binding.test.ts test/workspace-path-guard.test.ts \
             test/tool-execution-policy.test.ts test/windows-guarded-write.test.ts \
             2>&1 | tee "$evidence/boundaries.log"
+      - name: Verify Windows coding transactions and Change Set delivery
+        if: runner.os == 'Windows'
+        working-directory: services/control-plane
+        shell: bash
+        run: |
+          set -o pipefail
+          node --experimental-sqlite --import tsx --test --test-force-exit --test-concurrency=1 \
+            test/conversation-coding-workspace.test.ts \
+            2>&1 | tee ../../output/native-workspace-boundaries/Windows/coding-delivery.log
       - name: Upload native boundary evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -248,12 +257,14 @@ jobs:
             packages/execution-runtime/package-lock.json
             packages/shared-types/package-lock.json
             services/control-plane/package-lock.json
+            services/api-gateway/package-lock.json
             apps/cli/package-lock.json
       - name: Install dependencies
         run: |
           npm ci --prefix packages/execution-runtime
           npm ci --prefix packages/shared-types
           npm ci --prefix services/control-plane
+          npm ci --prefix services/api-gateway
           npm ci --prefix apps/cli
       - name: Run headless smoke (builds protocol and CLI; no Docker, no provider keys)
         run: npm run smoke:headless

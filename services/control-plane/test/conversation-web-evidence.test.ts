@@ -7,7 +7,7 @@ import { fetchWeb, setWebRequestForTests } from "../src/web-capabilities.js";
 import { resetTestRoot } from "./helpers.js";
 import { upsertProviderConnection, recordProviderConnectionVerification } from "../src/provider-connection-store.js";
 import { createSession } from "../src/session-store.js";
-import { listSessionMessages } from "../src/session-message-store.js";
+import { createSessionMessage, listSessionMessages } from "../src/session-message-store.js";
 import { getCapabilityRegistry } from "../src/capability-registry.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { readClock, type ConversationToolResult } from "../src/conversation-tools.js";
@@ -16,6 +16,36 @@ const query = "今天广州天气怎么样？";
 const date = () => String(readClock().local_date);
 const receipt = (content: string): ConversationToolResult => ({ tool_call_id: "fetch", tool_name: "web_fetch", action_id: "forecast", is_error: false,
   content: { ok: true, url: "https://weather.example/guangzhou", title: "广州天气", content, fetched_at: new Date().toISOString() } });
+
+test("the direct provider receives the shared research output contract and a Web read tool", async () => {
+  resetTestRoot();
+  getCapabilityRegistry().clear();
+  getCapabilityPluginHost().resetForTests();
+  getCapabilityPluginHost().discover();
+  const model = "research-contract-model";
+  const connection = upsertProviderConnection({ connection_id: model, name: model, agent_runtime: "codex", provider: "openai", protocol: "openai-compatible",
+    base_url: "https://provider.example", models: [model], default_model: model,
+    credential_source: "managed", credential_env: "OPENAI_API_KEY", api_key: "fixture-key", status: "active", metadata: {} });
+  recordProviderConnectionVerification(connection.connection_id, { model, status: "verified", tested_at: new Date().toISOString(), detail: "fixture", duration_ms: 1 });
+  const request = "读取 https://publisher.example/report 核验指标。不从记忆填值。返回 research_findings JSON。";
+  const session = createSession({ provider_connection_id: connection.connection_id, model });
+  createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: request } });
+  const projection = projectConversationCapabilities({ message: request, mode: "direct", requiresDag: false });
+  let observed = false;
+  await generateProviderConversationReply({ session, messages: listSessionMessages(session.session_id),
+    capabilityProjection: projection, allowedToolNames: projection.allowed_tool_names!,
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const prompts = JSON.stringify(body.messages);
+      assert.match(prompts, /including value even when it contains only digits/u);
+      assert.match(prompts, /published observation period or requested document date/u);
+      assert.ok(body.tools.some((tool: { function: { name: string } }) => tool.function.name === "web_fetch"));
+      observed = true;
+      return Response.json({ model, choices: [{ message: { role: "assistant", content: '{"research_findings":[]}' }, finish_reason: "stop" }] });
+    },
+  });
+  assert.equal(observed, true);
+});
 
 test("compacting an incomplete job page retains the failure reason and source-switch instruction", () => {
   const source = { ok: false, code: "web_fetch_required_evidence_missing", url: "https://jobs.example/jobdetail/1",
@@ -51,6 +81,19 @@ test("relevant facts survive navigation-heavy pages with the original source loc
     assert.equal(projected.fetched_at, original.fetched_at);
     assert.ok(Buffer.byteLength(JSON.stringify(projected)) <= 5 * 1024);
   }
+});
+
+test("a single publication receipt keeps passages for distinct approved metrics", () => {
+  const gdp = "地区生产总值为 948.20 亿元。";
+  const population = "至年末，全市常住人口为 51.28 万人。";
+  const age = "年龄结构：0—14岁占17.8%，15—59岁占60.3%。";
+  const unrelated = "本节为其他统计指标，与全文导航无关。".repeat(300);
+  const source = { ...receipt(`${gdp}\n${unrelated}\n${population}\n${unrelated}\n${age}`).content,
+    source_index_candidates: ["https://weather.example/publication/annex"] };
+  const projected = compactToolResultContent(source, "web_fetch", { researchMetrics: ["地区生产总值（当年价）", "常住人口", "年龄结构", "常住人口"] });
+  for (const fact of [gdp, population, age]) assert.ok(String(projected.content_excerpt).includes(fact));
+  assert.deepEqual(projected.source_index_candidates, source.source_index_candidates);
+  assert.ok(Buffer.byteLength(JSON.stringify(projected), "utf8") <= 5 * 1024);
 });
 
 test("HTML projections use readable facts and links while preserving the original receipt", () => {

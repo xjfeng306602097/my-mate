@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import { AGENT_DAGS_DIR, AGENT_DAG_STATE_EDITS_DIR } from "./config.js";
 import { appendAgentDagEvent } from "./agent-dag-event-store.js";
-import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, invalidateDependencyResultBindingsForRevision, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentResult, saveAgentTask } from "./agent-orchestration-store.js";
+import { addAgentDagTask, createAgentDag, getAgentDag, getAgentTask, invalidateDependencyResultBindingsForRevision, listAgentDags, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentResult, saveAgentTask } from "./agent-orchestration-store.js";
 import { createAgentRun, saveAgentRun } from "./agent-runtime-store.js";
 import type {
   AgentDagRecord,
@@ -12,9 +13,15 @@ import type {
 } from "./types.js";
 import { getJsonStorageBackend, runJsonStorageTransaction } from "./storage-backend.js";
 import { acquireAgentDagLease, releaseAgentDagLease } from "./agent-dag-lease-store.js";
-import { nowIso } from "./utils.js";
+import { isPlainObject, nowIso } from "./utils.js";
 import { listPrimaryStateEdits, readPrimaryStateEdit, writePrimaryStateEdit } from "./relational/workflow/legacy-primary-store.js";
 import { dependencyResultDigest, validateDependencyResultBinding } from "./dependency-result-content.js";
+import { getSession, saveSession } from "./session-store.js";
+import { acquireConversationTurnLease, releaseConversationTurnLease } from "./conversation-turn-lease-store.js";
+import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
+import { optionalWorkspaceInputPaths, resolveForRead } from "./workspace-path-guard.js";
+import { isCheckpointReusableReadOnlyTool } from "./capability-registry.js";
+import { conversationWorkspaceRoot } from "./conversation-coding-workspace.js";
 
 const storage = () => getJsonStorageBackend();
 const scopedPath = (workspaceId: string, editId: string) => path.join(AGENT_DAG_STATE_EDITS_DIR, encodeURIComponent(workspaceId), `${encodeURIComponent(editId)}.json`);
@@ -293,6 +300,94 @@ function applyStateEdit(input: { workspaceId: string; editId: string; appliedBy:
   return edit;
 }
 
+export function planPartialDeliveryRepair(dag: AgentDagRecord): { paths: string[]; rerun_node_ids: string[] } | null {
+  if (dag.status !== "completed" || dag.parent_dag_id || dag.research_acceptance || dag.policy.require_reviewer ||
+    dag.nodes.some(node => node.status !== "completed" || node.kind !== "agent_task" || node.role === "reviewer" || node.condition ||
+      node.loop || node.rework || node.reviewer_node_id || node.state_output.length || Object.keys(node.state_input).length || node.join_policy !== "all" ||
+      node.metadata.context_inheritance !== undefined) ||
+    dag.edges.some(edge => edge.condition || edge.from_port !== "success") ||
+    listAgentDags(dag.workspace_id, dag.session_id).some(other => other.parent_dag_id === dag.dag_id)) return null;
+  const rerun = new Set<string>();
+  const paths = new Set<string>();
+  for (const node of dag.nodes) {
+    const result = listAgentResults(node.task_id).find(item => item.result_id === node.metadata.completed_result_id);
+    if (!result || result.verification.status !== "verified") return null;
+    if (result.status === "completed") continue;
+    const acceptance = result.verification.evidence.partial_acceptance;
+    if (result.status !== "partial" || !isPlainObject(acceptance) || acceptance.reason !== "approved_optional_workspace_inputs" ||
+      !Array.isArray(acceptance.missing_workspace_inputs)) return null;
+    const missing = optionalWorkspaceInputPaths(acceptance.missing_workspace_inputs.map(item => isPlainObject(item) ? item.path : null));
+    const approved = optionalWorkspaceInputPaths(node.metadata.optional_workspace_inputs);
+    if (!missing.length || missing.some(file => !approved.includes(file))) return null;
+    for (const file of missing) paths.add(file);
+    rerun.add(node.node_id);
+  }
+  if (!rerun.size) return null;
+  // Readiness is based on result dependencies. Every downstream reader must
+  // bind the new version, including readers several steps away.
+  for (let size = -1; size !== rerun.size;) {
+    size = rerun.size;
+    for (const node of dag.nodes) if (node.depends_on.some(id => rerun.has(id))) rerun.add(node.node_id);
+  }
+  for (const nodeId of rerun) {
+    const node = dag.nodes.find(item => item.node_id === nodeId)!;
+    const task = getAgentTask(dag.workspace_id, node.task_id);
+    if (!task || task.permission_ceiling.workspace_write || task.context.context_inheritance !== undefined || task.context.code_task_lane === true ||
+      task.permission_ceiling.allowed_tools.some(tool => tool !== "tool_result_read" && !isCheckpointReusableReadOnlyTool(tool, dag.workspace_id))) return null;
+  }
+  return { paths: [...paths], rerun_node_ids: [...rerun] };
+}
+
+export function startPartialDeliveryRepair(input: { workspaceId: string; dagId: string; createdBy: string }): AgentDagRecord {
+  const fail = (code: string, message: string): never => { throw Object.assign(new Error(message), { code }); };
+  const source = getAgentDag(input.workspaceId, input.dagId);
+  if (!source) return fail("agent_dag_not_found", "Workflow not found.");
+  const idempotencyKey = `fork:partial-delivery:${source.dag_id}`;
+  const current = getSession(source.session_id);
+  const currentDag = current && typeof current.metadata.latest_agent_dag_id === "string"
+    ? getAgentDag(input.workspaceId, current.metadata.latest_agent_dag_id) : null;
+  if (current && !current.archived && current.workspace_id === input.workspaceId && currentDag?.session_id === source.session_id &&
+    currentDag.idempotency_key === idempotencyKey) return currentDag;
+  const lease = acquireConversationTurnLease({ workspaceId: input.workspaceId, sessionId: source.session_id });
+  if (!lease) return fail("conversation_turn_in_progress", "Wait for the current conversation turn before continuing the workflow.");
+  try {
+    return runJsonStorageTransaction(() => {
+      const owner = getSession(source.session_id);
+      if (!owner || owner.archived || owner.workspace_id !== input.workspaceId) return fail("agent_dag_not_found", "Workflow not found.");
+      const prior = listAgentDags(input.workspaceId, source.session_id).find(dag => dag.idempotency_key === idempotencyKey);
+      if (prior && owner.metadata.latest_agent_dag_id === prior.dag_id) return prior;
+      const delivery = owner.metadata.agent_dag_delivery;
+      if (owner.status !== "completed" || owner.metadata.latest_agent_dag_id !== source.dag_id || !isPlainObject(delivery) ||
+        delivery.status !== "partial" || delivery.dag_id !== source.dag_id || delivery.state_revision !== source.state_revision) {
+        return fail("agent_dag_partial_repair_stale", "Continue only the latest delivered partial workflow.");
+      }
+      const repair = planPartialDeliveryRepair(source);
+      if (!repair) return fail("agent_dag_partial_repair_unsupported", "This partial delivery cannot safely rerun selected steps.");
+      const binding = getActiveSessionWorkspaceBinding(source.session_id);
+      if (!binding || binding.workspace_id !== input.workspaceId || (source.workspace_binding_id && binding.binding_id !== source.workspace_binding_id)) {
+        return fail("agent_dag_partial_repair_workspace_changed", "Reconnect the original workspace before continuing this workflow.");
+      }
+      const root = conversationWorkspaceRoot(source.session_id, binding);
+      const unavailable = repair.paths.filter(file => {
+        try { return !fs.statSync(resolveForRead(root, file)).isFile(); } catch { return true; }
+      });
+      if (unavailable.length) return fail("agent_dag_partial_repair_input_missing", `Add these files before continuing: ${unavailable.join(", ")}.`);
+      const fork = forkAgentDag({ ...input, idempotencyKey, repair: { ...repair, workspaceBindingId: binding.binding_id } });
+      owner.status = "draft";
+      saveSession(owner, { recovery: true });
+      owner.status = "running";
+      owner.metadata = { ...owner.metadata, latest_agent_dag_id: fork.dag_id, latest_agent_dag_status: fork.status,
+        active_agent_dag_ids: [fork.dag_id], agent_dag_delivery: null, latest_agent_dag_aggregation_status: "not_started",
+        latest_agent_dag_aggregation_error: null, pending_decision: null, latest_orchestrator_intent: "agent_dag_partial_repair_started" };
+      owner.updated_at = nowIso();
+      saveSession(owner);
+      return fork;
+    });
+  } finally {
+    releaseConversationTurnLease(lease);
+  }
+}
+
 export function forkAgentDag(input: {
   workspaceId: string;
   dagId: string;
@@ -300,6 +395,7 @@ export function forkAgentDag(input: {
   state?: Record<string, unknown>;
   idempotencyKey: string;
   createdBy: string;
+  repair?: { rerun_node_ids: string[]; workspaceBindingId: string };
 }): AgentDagRecord {
   const source = getAgentDag(input.workspaceId, input.dagId);
   if (!source) throw Object.assign(new Error("Agent DAG not found."), { code: "agent_dag_not_found" });
@@ -311,17 +407,19 @@ export function forkAgentDag(input: {
     sourceMessageId: source.source_message_id,
     idempotencyKey: input.idempotencyKey,
     teamId: source.team_id,
-    title: `${source.title} (Fork)`,
+    title: input.repair ? `${source.title.replace(/ \(Updated\)$/u, "")} (Updated)` : `${source.title} (Fork)`,
     objective: source.objective,
     executionContract: source.execution_contract,
     orchestratorBinding: source.orchestrator_binding,
-    parentDagId: source.dag_id,
+    parentDagId: input.repair ? null : source.dag_id,
+    workspaceBindingId: input.repair?.workspaceBindingId,
     delegationDepth: source.delegation_depth,
     policy: source.policy,
     stateSchema: source.state_schema,
     initialState: structuredClone(input.state || source.state),
     createdBy: input.createdBy,
   });
+  const rerun = new Set(input.repair?.rerun_node_ids || []);
   const nodeMap = new Map<string, string>();
   const taskMap = new Map<string, NonNullable<ReturnType<typeof getAgentTask>>>();
   const taskIdMap = new Map<string, string>();
@@ -372,7 +470,12 @@ export function forkAgentDag(input: {
       nodeMap.set(node.node_id, cloned.node.node_id);
       taskMap.set(node.node_id, cloned.task);
       taskIdMap.set(sourceTask.task_id, cloned.task.task_id);
-      cloned.node.metadata = { ...node.metadata, forked_from_node_id: node.node_id, next_execution_origin: "fork" };
+      const metadata = input.repair ? Object.fromEntries(Object.entries(node.metadata).filter(([key]) => [
+        "execution_purpose", "final_aggregate", "entry_policy", "required_workspace_inputs", "optional_workspace_inputs",
+        "evidence_mode", "requires_upstream_evidence", "partial_result_policy", "definition_node_id", "requires_live_verification",
+        "requires_verified_citations", "max_completion_attempts", "completion_no_progress_limit",
+      ].includes(key))) : node.metadata;
+      cloned.node.metadata = { ...cloned.node.metadata, ...metadata, forked_from_node_id: node.node_id, next_execution_origin: "fork" };
     }
   }
   for (const sourceNode of orderedNodes) {
@@ -393,6 +496,8 @@ export function forkAgentDag(input: {
       clonedTask.depth = sourceTask.depth;
     }
     const context = structuredClone(clonedTask.context);
+    if (input.repair) for (const key of ["execution_context_snapshot", "execution_context_inline", "completion_feedback", "workspace_recovery",
+      "controlled_loop_feedback", "controlled_loop_decision", "review_feedback", "review_result_bindings"]) delete context[key];
     if (typeof context.review_task_id === "string") {
       context.review_task_id = taskIdMap.get(context.review_task_id) || context.review_task_id;
     }
@@ -424,6 +529,7 @@ export function forkAgentDag(input: {
     };
   });
   fork.state = structuredClone(input.state || source.state);
+  if (input.repair && isPlainObject(fork.state.nodes)) delete fork.state.nodes;
   fork.state_revision = source.state_revision;
   const preservedResults = new Map<string, ReturnType<typeof saveAgentResult>>();
   for (const sourceNode of orderedNodes) {
@@ -431,7 +537,7 @@ export function forkAgentDag(input: {
     const clonedNode = fork.nodes.find((node) => node.metadata.forked_from_node_id === sourceNode.node_id);
     const clonedTask = taskMap.get(sourceNode.node_id);
     if (!sourceTask || !clonedNode || !clonedTask) continue;
-    if (sourceNode.status === "completed" || sourceNode.status === "skipped") {
+    if (!rerun.has(sourceNode.node_id) && (sourceNode.status === "completed" || sourceNode.status === "skipped")) {
       clonedNode.status = sourceNode.status;
       clonedNode.metadata = { ...clonedNode.metadata, execution_origin: "fork", fork_preserved_status: sourceNode.status };
       clonedTask.status = sourceNode.status;
@@ -518,6 +624,7 @@ export function forkAgentDag(input: {
         });
         preservedResults.set(clonedNode.node_id, clonedResult);
         clonedNode.metadata = { ...clonedNode.metadata, completed_result_id: clonedResult.result_id };
+        if (input.repair) assignAtPath(fork.state, `nodes.${clonedNode.node_id}`, { summary: clonedResult.summary, output: clonedResult.output, artifact_refs: clonedResult.artifact_refs });
       }
       saveAgentTask(clonedTask, { recovery: true, fork: true });
     }
@@ -554,7 +661,7 @@ export function forkAgentDag(input: {
   fork.status = "ready";
   fork.revision += 1;
   saveAgentDag(fork, { recovery: true, fork: true });
-  appendAgentDagEvent({ workspaceId: fork.workspace_id, dagId: fork.dag_id, nodeId: fork.dag_id, stateRevision: fork.state_revision, type: "dag.forked", payload: { source_dag_id: source.dag_id, checkpoint_id: input.checkpointId || null, preserved_nodes: source.nodes.filter((node) => node.status === "completed" || node.status === "skipped").map((node) => node.node_id), queued_nodes: fork.nodes.filter((node) => node.status === "queued").map((node) => node.node_id) }, idempotencyKey: `dag.forked:${input.idempotencyKey}` });
+  appendAgentDagEvent({ workspaceId: fork.workspace_id, dagId: fork.dag_id, nodeId: fork.dag_id, stateRevision: fork.state_revision, type: "dag.forked", payload: { source_dag_id: source.dag_id, checkpoint_id: input.checkpointId || null, preserved_nodes: source.nodes.filter((node) => !rerun.has(node.node_id) && (node.status === "completed" || node.status === "skipped")).map((node) => node.node_id), queued_nodes: fork.nodes.filter((node) => node.status === "queued").map((node) => node.node_id), ...(input.repair ? { reason: "partial_delivery_repair" } : {}) }, idempotencyKey: `dag.forked:${input.idempotencyKey}` });
   return fork;
 }
 

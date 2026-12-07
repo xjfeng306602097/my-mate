@@ -7,8 +7,32 @@ export { terminalWorkspaceInterruption } from "./conversation-workspace-interrup
 import { withLifecycleSpan } from "./lifecycle-tracing.js";
 import { traceConversationTool, traceLoopCompaction, traceProviderInvocation, traceProviderRouteSwitch } from "./conversation-provider-tracing.js";
 import { providerRoundAccounting } from "./conversation-provider-accounting.js";
+import {
+  MESSAGE_TOKEN_OVERHEAD,
+  boundedText,
+  compactProviderRequestHistory,
+  compactToolResultContent,
+  compactToolResultsForProviderHistory,
+  estimateTokens,
+  estimatedTokenUnits,
+  persistProviderRecoverySnapshot,
+  projectDependencyReadHistory,
+  providerHistoryTokenEstimate,
+  providerMessageText,
+  rememberedContextSnapshotLocator,
+  saveTurnSession,
+  sessionMessageText as messageText,
+  type ProviderConversationMessage,
+} from "./conversation-provider-history-compactor.js";
+export {
+  compactToolResultContent,
+  projectDependencyReadHistory,
+  type ProviderConversationMessage,
+} from "./conversation-provider-history-compactor.js";
 import { activeSteeringText, consumeConversationSteering } from "./conversation-steering.js";
 import { requiresTaskWebEvidence } from "./agent-task-web-contract.js";
+import { RESEARCH_FINDINGS_OUTPUT_GUIDANCE, researchArchiveLookup, researchFallbackIndexes, researchRequirements } from "./research-findings.js";
+import { requestsStructuredResearchFindings, requestsWorkspaceTestReceipt, structuredResearchDeliveryIssue, workspaceDeliveryIssue } from "./conversation-delivery-verification.js";
 import { getConversationTurnLease } from "./conversation-turn-lease-store.js";
 import {
   providerUrl,
@@ -49,7 +73,9 @@ export { rewordedTextSimilarity } from "./conversation-proposal-recovery.js";
 import { createHash, randomUUID } from "node:crypto";
 import { nativeWebSearchRouteAvailable, recordNativeWebSearchDowngrade, recordNativeWebSearchSuccess } from "./native-web-search-state.js";
 import { ConversationProgress } from "./conversation-progress.js";
-import { normalizeWebFailureCode } from "./web-network.js";
+import { BROWSER_DNS_FAILURE } from "./web-network.js";
+import { isWebInfrastructureFailure, isWebRecoveryBoundaryFailure, recordWebInfrastructureFailures, webResearchFinalizationPrompt } from "./conversation-web-recovery.js";
+export { isWebInfrastructureFailure, isWebRecoveryBoundaryFailure, recordWebInfrastructureFailures } from "./conversation-web-recovery.js";
 import { webHostScopeKeyForSession } from "./agent-dag-web-host-circuit.js";
 import { assessQuotedResearchSamples, reportedResearchGap, missingSalaryEvidence } from "./web-research-evidence.js";
 import { unavailableWebPage } from "./web-page-status.js";
@@ -66,6 +92,7 @@ import { canonicalizeForEvidence } from "./evaluation/canonical-json.js";
 
 import { getManagedProviderCredential } from "./provider-secret-store.js";
 import { providerFetchWithRetry } from "./provider-fetch.js";
+import { DESKTOP_CLAUDE_CONNECTION_ID, isDesktopAgentConnection, runDesktopClaudeRound, runDesktopCodexRound } from "./desktop-codex-conversation.js";
 import { resolveAgentRoute } from "./provider-model-resolution.js";
 import { listSessionAttachments } from "./session-attachment-store.js";
 import { estimateProviderImageTokens } from "./conversation-image-evidence.js";
@@ -89,11 +116,14 @@ import { buildAutomaticMemoryRecallContext } from "./memory-auto-recall.js";
 import { sessionAgentMemoryPolicy } from "./agent-memory-policy.js";
 import { contextEntryFromCore, freezeTurnMemoryContext, renderActivatedMemoryContext } from "./memory-activation-store.js";
 import {
+  BROWSER_DNS_RECOVERY_HINT,
+  browserNavigationPausedByDns,
   createConversationWebTurnState,
   restoreConversationWebTurnState,
   executeConversationTool,
   getConversationToolDefinitions,
   normalizedWebTarget,
+  blockedWebHostReason,
   readClock,
   type ConversationDesktopCapabilityRequest,
   type ConversationToolCall,
@@ -104,7 +134,7 @@ import {
 import { getSkillHost, renderSkillCatalog, skillControlToolNames } from "./skill-host.js";
 import { assertSkillRuntimeAllowed, selectedSkillPins } from "./skill-capabilities.js";
 import { getPublishedAgentVersion, resolveSessionAgentBinding } from "./agent-runtime-store.js";
-import { createAgentRun, saveAgentRun } from "./agent-runtime-store.js";
+import { createAgentRun, getAgentRun, saveAgentRun } from "./agent-runtime-store.js";
 import { parallelReadPredicate, parallelSegmentWidth, segmentToolCalls } from "./conversation-tool-parallelism.js";
 import { pinTurnContext, restoreTurnContext } from "./context-engine.js";
 import { getContextEngine, type ContextAssemblyResult, type ContextWorkingSetMessage } from "./context-engine.js";
@@ -119,7 +149,7 @@ import { isConversationWebCapabilityQuestion, isRequiredWebSource } from "./agen
 import { compactWeatherEvidence, WEB_SOURCE_INTERPRETATION_GUIDANCE } from "./web-weather-evidence.js";
 import { acquireProviderCircuit, recordProviderCircuitFailure, recordProviderCircuitSuccess } from "./provider-circuit-breaker.js";
 import { recordProviderFailure, recordProviderRetry } from "./control-plane-metrics.js";
-import { consumeAgentTaskInstructions } from "./agent-task-instruction-store.js";
+import { consumeAgentTaskInstructions, formatAgentTaskInstructionForModel } from "./agent-task-instruction-store.js";
 import { getAgentTask } from "./agent-orchestration-store.js";
 import { isPlainObject } from "./utils.js";
 import { listSessionMessages } from "./session-message-store.js";
@@ -421,6 +451,7 @@ export interface ConversationProviderExecutionBudget {
 }
 
 function resolveCredential(connection: ProviderConnectionRecord): string | null {
+  if (isDesktopAgentConnection(connection.connection_id)) return "desktop-local";
   if (connection.credential_source === "managed") {
     return getManagedProviderCredential(connection.connection_id);
   }
@@ -525,19 +556,19 @@ function providerRouteCandidates(
     const key = `${connection.connection_id}\u0000${model}`;
     const apiKey = resolveCredential(connection);
     if (
-      seen.has(key) || !apiKey || !connection.base_url || !connection.models.includes(model) ||
+      seen.has(key) || !apiKey || (!connection.base_url && !isDesktopAgentConnection(connection.connection_id)) || !connection.models.includes(model) ||
       providerModelVerification(connection, model)?.status !== "verified"
     ) return;
     seen.add(key);
     routes.push({ connection, apiKey, model });
   };
   add(primaryConnection, primaryModel);
-  if (policy?.routing_mode === "pinned") return routes;
+  if (isDesktopAgentConnection(primaryConnection.connection_id) || policy?.routing_mode === "pinned") return routes;
   // Cross-connection / cross-vendor fallback is only ever taken from an explicit
   // policy entry; the target must still pass the verified-model gate in add().
   for (const entry of policy?.fallback_routes || []) {
     const target = getProviderConnection(entry.connection_id);
-    if (target?.status === "active" && target.workspace_id === primaryConnection.workspace_id) add(target, entry.model);
+    if (target?.status === "active" && !isDesktopAgentConnection(target.connection_id) && target.workspace_id === primaryConnection.workspace_id) add(target, entry.model);
   }
   const compatible = listProviderConnections("active").filter((connection) =>
     hasVerifiedProviderModel(connection) &&
@@ -728,15 +759,6 @@ async function executeProviderRoundWithFallback(input: {
   });
 }
 
-function messageText(message: SessionMessageRecord): string {
-  const content = message.content || {};
-  for (const key of ["text", "narrative_reply", "turn_summary", "summary"]) {
-    const value = content[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return "";
-}
-
 function isInternalConversationRecoveryMessage(message: SessionMessageRecord): boolean {
   return message.role === "orchestrator" &&
     message.kind === "text" &&
@@ -808,7 +830,7 @@ function conversationLatencyClass(
   if (projection?.profile === "orchestration") return "long_task";
   return "standard_direct";
 }
-const MESSAGE_TOKEN_OVERHEAD = 8;
+
 export function estimateConversationToolSchemaTokens(input: {
   enabled: boolean;
   workspaceId: string;
@@ -818,18 +840,6 @@ export function estimateConversationToolSchemaTokens(input: {
   if (!input.enabled) return 0;
   const definitions = getConversationToolDefinitions(input.workspaceId, input.allowedToolNames, input.session);
   return definitions.length ? Math.ceil(JSON.stringify(definitions).length / 4) + 64 : 0;
-}
-
-function estimatedTokenUnits(value: string): number {
-  let units = 0;
-  for (const character of value) {
-    units += character.codePointAt(0)! <= 0x7f ? 1 : 4;
-  }
-  return units;
-}
-
-function estimateTokens(value: string): number {
-  return Math.ceil(estimatedTokenUnits(value) / 4);
 }
 
 function takeTextWithinTokenBudget(value: string, maxTokens: number): string {
@@ -850,8 +860,9 @@ function conversationHistory(
   session: SessionRecord,
   messages: SessionMessageRecord[],
   maxTokens: number,
+  mode: "provider" | "visible-text" = "provider",
 ): ContextWorkingSetMessage[] {
-  const summaryThroughMessageId = sessionMetadataString(
+  const summaryThroughMessageId = mode === "provider" && sessionMetadataString(
     session,
     "conversation_context_summary_through_message_id",
   );
@@ -868,14 +879,20 @@ function conversationHistory(
     // chain). Keep only canonical user messages and persisted Provider text.
     .filter((message) => !isInternalConversationRecoveryMessage(message))
     .filter((message) => !isUnfinishedProviderTurn(message))
+    .filter((message) => mode === "provider" || (
+      message.kind === "text" && message.content.publish_to_conversation !== false &&
+      typeof message.content.subagent_followup_key !== "string"
+    ))
     .filter((message) => message.role === "user" || (message.role === "orchestrator" && message.kind === "text"))
     .map((message) => (message.role === "user"
       ? { role: "user" as const, content: messageText(message) }
       : {
           role: "assistant" as const,
           content: messageText(message),
-          reasoningContent: messageReasoningContent(message) || undefined,
-          ...(messageReasoningBlocks(message).length ? { reasoningBlocks: messageReasoningBlocks(message) } : {}),
+          ...(mode === "provider" ? {
+            reasoningContent: messageReasoningContent(message) || undefined,
+            ...(messageReasoningBlocks(message).length ? { reasoningBlocks: messageReasoningBlocks(message) } : {}),
+          } : {}),
         }))
     .filter((message) => !!message.content);
   const selected: typeof candidates = [];
@@ -888,6 +905,59 @@ function conversationHistory(
     remaining -= estimateTokens(content) + MESSAGE_TOKEN_OVERHEAD;
   }
   return selected.reverse();
+}
+
+/** A newly launched native session receives bounded visible conversation text only. */
+export function deepSeekConversationIntent(input: {
+  session: SessionRecord;
+  connectionId: string;
+  model: string;
+  sourceMessageId?: string;
+  content: string;
+  systemPrompt: string;
+  targetArtifactId?: string;
+}): string {
+  const messages = listSessionMessages(input.session.session_id)
+    .filter((message) => message.session_id === input.session.session_id);
+  const sourceIndex = messages.findIndex((message) => message.message_id === input.sourceMessageId);
+  const source = messages[sourceIndex];
+  if (!source || source.role !== "user" || source.kind !== "text" ||
+      source.content.publish_to_conversation === false || typeof source.content.subagent_followup_key === "string" ||
+      !messageText(source)) {
+    throw Object.assign(new Error("The DeepSeek Harness conversation has no source user text for this turn."), {
+      code: "deepseek_harness_source_message_missing",
+    });
+  }
+  if (input.targetArtifactId || listSessionAttachments(input.session.session_id).some((attachment) =>
+    attachment.created_at <= source.created_at && attachment.metadata?.source !== "conversation_generated_output")) {
+    throw Object.assign(new Error("DeepSeek Harness conversations require text-only input. Remove the file attachment or select a file-capable Agent."), {
+      code: "deepseek_harness_attachments_unsupported",
+    });
+  }
+  const connection = getProviderConnection(input.connectionId);
+  if (!connection) {
+    throw Object.assign(new Error("The pinned DeepSeek Harness model connection is no longer available."), {
+      code: "agent_provider_unavailable",
+    });
+  }
+  const contextHeader = "Prior messages from this conversation, provided as context:";
+  const requestHeader = "Current user request:";
+  const maxInputTokens = resolveProviderModelLimits(connection, input.model).context_window;
+  const historyBudget = maxInputTokens - estimateTokens(
+    `${input.systemPrompt}\n${contextHeader}\n${requestHeader}\n${input.content}`,
+  ) - 64;
+  const history = conversationHistory(input.session, messages.slice(0, sourceIndex), historyBudget, "visible-text");
+  const serializedHistory: string[] = [];
+  let remaining = historyBudget - 1;
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const entry = JSON.stringify(history[index]);
+    remaining -= estimateTokens(entry) + 1;
+    if (remaining < 0) break;
+    serializedHistory.push(entry);
+  }
+  return serializedHistory.length
+    ? `${contextHeader}\n[${serializedHistory.reverse().join(",")}]\n\n${requestHeader}\n${input.content}`
+    : input.content;
 }
 
 function conversationAttachments(session: SessionRecord, attachmentIds?: string[]) {
@@ -949,15 +1019,19 @@ function attachmentContextPrompt(
     : null;
 }
 
-function contextSummaryPrompt(session: SessionRecord): string | null {
+function contextSnapshotLocatorPrompt(session: SessionRecord): string | null {
+  const locator = rememberedContextSnapshotLocator(session);
+  return locator ? `Durable context: action=${locator.action_id} digest=${locator.digest} read_tool=${locator.read_tool}. Retrieve saved requirements and earlier result locators when needed.` : null;
+}
+
+function contextSummaryPrompt(session: SessionRecord, includeLocator = true): string | null {
   const rollingSummary = sessionMetadataString(session, "conversation_context_summary");
   const loopSnapshot = session.metadata?.conversation_loop_context_snapshot;
   const loopSummary = loopSnapshot && typeof loopSnapshot === "object" && !Array.isArray(loopSnapshot) &&
     typeof (loopSnapshot as Record<string, unknown>).summary === "string"
     ? String((loopSnapshot as Record<string, unknown>).summary).trim()
     : "";
-  const locator = rememberedContextSnapshotLocator(session);
-  const recovery = locator ? `Durable context: action=${locator.action_id} digest=${locator.digest} read_tool=${locator.read_tool}. Read the saved user requirements and earlier result locators when details are missing.` : null;
+  const recovery = includeLocator ? contextSnapshotLocatorPrompt(session) : null;
   const summary = [recovery, rollingSummary, loopSummary && loopSummary !== rollingSummary ? loopSummary : null]
     .filter(Boolean)
     .join("\n\n");
@@ -998,16 +1072,18 @@ function conversationPrompt(
     attachments,
     Math.min(Math.max(1_024, attachmentTokenEstimate(attachments)), Math.floor(maxInputTokens * 0.45)),
   );
+  const recoveryLocator = executionProfile ? null : contextSnapshotLocatorPrompt(session);
   return getContextEngine().assemble({
     session,
     messages,
     segments: [
       { id: "base_system", content: baseSystem, priority: 100, required: true, max_token_share: 0.28 },
+      { id: "context_recovery_locator", content: recoveryLocator, priority: 100, required: true, atomic: true },
       ...additionalSegments,
       { id: "attachments", content: executionProfile && attachmentIds === undefined ? null : attachmentContext, priority: 55, max_token_share: 0.4, placement: "turn" },
       { id: "response_contract", content: normalizedResponseContract, priority: 99, required: true, max_token_share: 0.12, placement: "turn" },
       { id: "world_state", content: worldState, priority: 80, required: true, max_token_share: 0.12, placement: "turn" },
-      { id: "rolling_summary", content: executionProfile ? null : contextSummaryPrompt(session), priority: 79, required: true, max_token_share: 0.2 },
+      { id: "rolling_summary", content: executionProfile ? null : contextSummaryPrompt(session, false), priority: 79, required: !recoveryLocator, max_token_share: 0.2 },
     ],
     maxInputTokens,
     reservedTokens: Math.min(estimateConversationToolSchemaTokens({
@@ -1412,7 +1488,7 @@ async function conversationRequestContext(input: {
   }
   const apiKey = resolveCredential(connection);
   if (!apiKey) throw new Error(`Credential for Provider Connection ${connection.connection_id} is unavailable.`);
-  if (!connection.base_url) throw new Error(`Provider Connection ${connection.connection_id} has no HTTP endpoint.`);
+  if (!connection.base_url && !isDesktopAgentConnection(connection.connection_id)) throw new Error(`Provider Connection ${connection.connection_id} has no HTTP endpoint.`);
   const model = resolveModel(input.session, connection);
   if (!model) {
     const selectedModel = sessionMetadataString(input.session, "conversation_model");
@@ -1600,6 +1676,8 @@ async function conversationRequestContext(input: {
         ? conversationWebRuntimeContext(connection, input.toolsEnabled !== false) : null, priority: 99, required: true, max_token_share: 0.06, placement: "turn" },
       { id: "web_source_interpretation", content: input.capabilityProjection?.profile === "web_lookup" || input.completionContext?.requires_web_evidence === true
         ? WEB_SOURCE_INTERPRETATION_GUIDANCE : null, priority: 99, required: true, max_token_share: 0.06, placement: "turn" },
+      { id: "research_findings_output", content: requestsStructuredResearchFindings(input.completionContext?.source_user_request || (latestUserText ? messageText(latestUserText) : ""))
+        ? RESEARCH_FINDINGS_OUTPUT_GUIDANCE : null, priority: 99, required: true, max_token_share: 0.06, placement: "turn" },
       { id: "current_lookup_contract", content: input.capabilityProjection?.profile === "web_lookup" || input.completionContext?.requires_web_evidence === true
         ? `Current-turn evidence contract: ${input.completionContext?.source_user_request || (latestUserText ? messageText(latestUserText) : "")}\nTrusted host clock: ${JSON.stringify(readClock())}. Resolve today/now using this local date and timezone unless the user specifies another timezone. Distinguish the requested date from source publication and observation times; do not label yesterday's values as today's.\nUse the exposed Web tools to obtain evidence for this request before answering current facts. Prefer reading a relevant source over repeating searches in different wording or languages. Once a source supplies the requested facts, answer from it; seek additional sources only for missing facts, conflicts, or an explicit cross-check request. When a page excerpt lacks a needed fact, use web_fetch with find on a distinctive phrase to retrieve a focused passage beyond the preview. Read full persisted results when exact originals or broader context are needed. Earlier assistant answers, goals, summaries, and references to past searches are historical context, not verified Web evidence for this turn. Do not repeat their numbers as today's verified values. Cite the source URL. If evidence cannot be obtained, state that limitation explicitly without claiming the lookup succeeded.`
         : null, priority: 99, required: true, max_token_share: 0.12, placement: "turn" },
@@ -1647,17 +1725,6 @@ async function conversationRequestContext(input: {
   };
 }
 
-// A turn holds the Session it loaded at the start. Delegation tools that ran
-// during the turn stored their DAG links on the persisted Session; saving the
-// turn's copy must not erase them (docs/146 U-27, medxv4).
-function saveTurnSession(session: SessionRecord): void {
-  carryDelegatedAgentDagLinks(session, getSession(session.session_id));
-  const durableSession = session.metadata.orchestration_reduce === true && session.metadata.subagent !== true
-    ? { ...session, metadata: { ...session.metadata, orchestration_reduce: false } }
-    : session;
-  saveSession(durableSession);
-}
-
 function finalizeContextEngineTurn(
   session: SessionRecord,
   assembly: ContextAssemblyResult,
@@ -1700,332 +1767,6 @@ export function resolvesTruncatedToolCall(sessionId: string, previous: Conversat
   return artifact?.kind === "generated_output" && artifact.name === call.arguments.output_name &&
     artifact.metadata?.artifact_action_id === action.action_id && artifact.metadata.generated_text_content === call.arguments.content &&
     action.result.sha256 === createHash("sha256").update(call.arguments.content, "utf8").digest("hex");
-}
-
-export type ProviderConversationMessage =
-  | { role: "user"; content: string; origin?: "user" | "control_plane" | "context_snapshot"; contextSnapshot?: true; turnContext?: true }
-  | { role: "assistant"; content: string; reasoningContent?: string; reasoningBlocks?: ReasoningBlock[] }
-  | { role: "assistant"; content: string; toolCalls: ConversationToolCall[]; reasoningContent?: string; reasoningBlocks?: ReasoningBlock[]; syntheticCheckpointReplay?: true }
-  | { role: "tool_results"; results: ConversationToolResult[] };
-
-interface LoopContextSnapshot {
-  snapshotId: string;
-  history: ProviderConversationMessage[];
-  estimatedTokensBefore: number;
-  estimatedTokensAfter: number;
-  prunedToolResults: number;
-  summary: string;
-}
-
-function providerMessageText(message: ProviderConversationMessage): string {
-  if (message.role === "tool_results") return JSON.stringify(message.results);
-  if (message.role === "assistant" && "toolCalls" in message) {
-    return `${message.content}\n${message.reasoningContent || ""}\n${JSON.stringify(message.toolCalls)}`;
-  }
-  if (message.role === "assistant") return `${message.content}\n${message.reasoningContent || ""}`;
-  return message.content;
-}
-
-function providerHistoryTokenEstimate(
-  system: string,
-  history: ProviderConversationMessage[],
-  maxInputTokens: number,
-  toolsEnabled: boolean,
-  workspaceId: string,
-  allowedToolNames?: Iterable<string>,
-  session?: SessionRecord,
-): number {
-  const toolReserve = toolsEnabled
-    ? Math.min(estimateConversationToolSchemaTokens({
-        enabled: true,
-        workspaceId,
-        allowedToolNames,
-        session,
-      }), Math.max(256, Math.floor(maxInputTokens * 0.2)))
-    : 0;
-  return estimateTokens(system) + toolReserve + (session ? estimateProviderImageTokens(session.session_id, history) : 0) + history.reduce(
-    (total, message) => total + estimateTokens(providerMessageText(message)) + MESSAGE_TOKEN_OVERHEAD,
-    0,
-  );
-}
-
-function compactAgentListContent(content: Record<string, unknown>): Record<string, unknown> | null {
-  if (!Array.isArray(content.agents)) return null;
-  return {
-    ok: content.ok,
-    compacted: true,
-    original_agent_count: content.agents.length,
-    agents: content.agents.flatMap((value) => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-      const agent = value as Record<string, unknown>;
-      return [{
-        agent_id: agent.agent_id,
-        version: agent.version,
-        role: agent.role,
-        provider_connection_id: agent.provider_connection_id,
-        model: agent.model,
-        readiness: agent.readiness,
-        allowed_tools: agent.allowed_tools,
-      }];
-    }),
-  };
-}
-
-// Reserve room for the provider's action/call envelope around this content.
-const MAX_COMPACTED_TOOL_RESULT_BYTES = 5 * 1024;
-const MAX_COMPACTED_STRING_BYTES = 1_200;
-
-interface ToolResultLocator {
-  actionId?: string;
-  sessionId?: string;
-  query?: string;
-}
-
-interface ContextSnapshotLocator {
-  action_id: string;
-  digest: string;
-  read_tool: "tool_result_read";
-}
-
-const CONTEXT_SNAPSHOT_USER_TOKEN_BUDGET = 4_000;
-const CONTEXT_SNAPSHOT_LOCATOR_TOKEN_BUDGET = 2_500;
-
-function boundedUtf8(value: string, maxBytes: number): string {
-  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
-  let result = "";
-  let used = 0;
-  for (const character of value) {
-    const bytes = Buffer.byteLength(character, "utf8");
-    if (used + bytes > maxBytes - 16) break;
-    result += character;
-    used += bytes;
-  }
-  return `${result}...[truncated]`;
-}
-
-function toolResultLocator(content: Record<string, unknown>, locator?: ToolResultLocator): Record<string, unknown> | undefined {
-  const actionId = locator?.actionId?.trim();
-  const action = actionId && locator?.sessionId ? getConversationAction(locator.sessionId, actionId) : null;
-  if (!action?.result) return undefined;
-  return { action_id: actionId, digest: dependencyResultFieldDigest(action.result), read_tool: "tool_result_read" };
-}
-
-function enforceCompactedToolResultLimit(
-  compacted: Record<string, unknown>,
-  content: Record<string, unknown>,
-  serialized: string,
-  locator?: ToolResultLocator,
-): Record<string, unknown> {
-  if (Buffer.byteLength(JSON.stringify(compacted), "utf8") <= MAX_COMPACTED_TOOL_RESULT_BYTES) return compacted;
-  const resultLocator = toolResultLocator(content, locator);
-  return {
-    compacted: true,
-    original_size_bytes: Buffer.byteLength(serialized, "utf8"),
-    ...(resultLocator ? { result_locator: resultLocator } : {}),
-    ...(typeof content.source_label === "string" ? { source_label: boundedUtf8(content.source_label, 32) } : {}),
-  };
-}
-
-function compactAgentListWithinLimit(
-  content: Record<string, unknown>,
-  serialized: string,
-  locator?: ToolResultLocator,
-): Record<string, unknown> {
-  const compacted = compactAgentListContent(content) || content;
-  const resultLocator = toolResultLocator(content, locator);
-  const withLocator = resultLocator ? { ...compacted, result_locator: resultLocator } : compacted;
-  if (Buffer.byteLength(JSON.stringify(withLocator), "utf8") <= MAX_COMPACTED_TOOL_RESULT_BYTES) return withLocator;
-  const agents = Array.isArray(compacted.agents) ? compacted.agents : [];
-  const sample = [agents[0], agents[Math.floor(agents.length / 2)], agents.at(-1)]
-    .filter((agent, index, values) => agent && values.indexOf(agent) === index);
-  return enforceCompactedToolResultLimit({
-    compacted: true,
-    original_size_bytes: Buffer.byteLength(serialized, "utf8"),
-    original_agent_count: Array.isArray(content.agents) ? content.agents.length : 0,
-    agents: sample,
-    agent_sampled: true,
-    ...(toolResultLocator(content, locator) ? { result_locator: toolResultLocator(content, locator) } : {}),
-  }, content, serialized, locator);
-}
-
-function verifiedBoundedTaskPage(content: Record<string, unknown>, toolName: string | undefined, locator?: ToolResultLocator): boolean {
-  if (toolName !== "agent_dependency_result_read" && toolName !== "agent_task_context_read") return false;
-  if (!locator?.sessionId || !locator.actionId) return false;
-  const session = getSession(locator.sessionId);
-  const action = getConversationAction(locator.sessionId, locator.actionId);
-  if (!session || !action || action.session_id !== session.session_id || action.workspace_id !== (session.workspace_id || "default") ||
-    action.tool_name !== toolName || action.executor !== "control-plane" || action.status !== "succeeded" || action.error_code) return false;
-  const receipt = Object.fromEntries(Object.entries(content).filter(([key]) =>
-    !(key === "checkpoint_evidence" && content.checkpoint_evidence === true) &&
-    !(["checkpoint_cached_replay", "original_action_id"].includes(key) &&
-      content.checkpoint_cached_replay === true && content.original_action_id === action.action_id)));
-  if (!isDeepStrictEqual(action.result, receipt)) return false;
-  try {
-    const args = action.arguments;
-    const expected = toolName === "agent_dependency_result_read"
-      ? readAgentDependencyResult(session, args)
-      : { ok: true, ...readAgentTaskContext(session, args as { context_ref: string; offset?: number; max_chars?: number }) };
-    return isDeepStrictEqual(expected, receipt);
-  } catch {
-    return false;
-  }
-}
-
-export function compactToolResultContent(
-  content: Record<string, unknown>,
-  toolName?: string,
-  locator?: ToolResultLocator,
-): Record<string, unknown> {
-  const serialized = JSON.stringify(content);
-  if (toolName === "tool_result_read") return content;
-  if (verifiedBoundedTaskPage(content, toolName, locator)) return content;
-  if (toolName === "subagent_list" && Array.isArray(content.tasks)) {
-    const tasks = content.tasks.map(value => {
-      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-      const task = value as Record<string, unknown>;
-      const reply = typeof task.final_reply === "string" ? task.final_reply : null;
-      return { ...task, final_reply: reply === null ? null : boundedUtf8(reply, 50 * 1024),
-        final_reply_truncated: reply !== null && Buffer.byteLength(reply, "utf8") > 50 * 1024,
-        ...(reply !== null ? { final_reply_original_bytes: Buffer.byteLength(reply, "utf8") } : {}) };
-    });
-    if (!content.context || Buffer.byteLength(JSON.stringify(content.context), "utf8") <= 50 * 1024) return { ...content, tasks };
-    const resultLocator = toolResultLocator(content, locator);
-    return { ok: content.ok, dag_id: content.dag_id, tasks, context_truncated: true,
-      context_excerpt: boundedUtf8(JSON.stringify(content.context), 50 * 1024),
-      ...(resultLocator ? { result_locator: resultLocator } : {}) };
-  }
-  if (toolName === "dag_propose" && content.proposal && typeof content.proposal === "object") {
-    const proposal = content.proposal as Record<string, unknown>;
-    return { ok: content.ok, created: content.created, converged: content.converged,
-      revision_applied: content.revision_applied, reason: content.reason,
-      reviewable: proposal.reviewable ?? content.reviewable,
-      intent_conformance: proposal.intent_conformance ?? content.intent_conformance,
-      proposal: Object.fromEntries(["proposal_id", "status", "reviewable", "assignments", "compiled_agent_dag_id", "supersedes_proposal_id",
-        "confirmation_required", "provider_setup_required", "provider_setup_error", "capability_gap_required", "capability_gaps", "capability_gap_error", "next_action"]
-        .filter((key) => key in proposal).map((key) => [key, proposal[key]])),
-      ...(toolResultLocator(content, locator) ? { result_locator: toolResultLocator(content, locator) } : {}) };
-  }
-  if (toolName === "web_search" && Array.isArray(content.results)) {
-    const resultLocator = toolResultLocator(content, locator);
-    const compacted = {
-      ok: content.ok,
-      compacted: true,
-      query: typeof content.query === "string" ? boundedUtf8(content.query, 500) : content.query,
-      provider: content.provider,
-      ...(content.native_search === true ? { native_search: true, native_search_completed: content.native_search_completed,
-        native_search_call_count: content.native_search_call_count, citations: content.citations,
-        cited_answer: boundedText(content.cited_answer, 2_000) } : {}),
-      search_status: content.search_status,
-      code: content.code,
-      message: typeof content.message === "string" ? boundedUtf8(content.message, MAX_COMPACTED_STRING_BYTES) : content.message,
-      result_count: content.result_count ?? content.results.length,
-      untrusted_content: true,
-      results: content.results.flatMap((value) => {
-        if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-        const candidate = value as Record<string, unknown>;
-        if (typeof candidate.url !== "string" || !candidate.url) return [];
-        return [{
-          url: candidate.url,
-          title: typeof candidate.title === "string" ? boundedUtf8(candidate.title, 256) : "",
-          description: typeof candidate.description === "string" ? boundedUtf8(candidate.description, 480) : "",
-          position: candidate.position,
-          ...(typeof candidate.source_label === "string" ? { source_label: boundedUtf8(candidate.source_label, 32) } : {}),
-          ...(typeof candidate.source_id === "string" ? { source_id: boundedUtf8(candidate.source_id, 128) } : {}),
-        }];
-      }),
-      results_omitted: 0,
-      ...(resultLocator ? { result_locator: resultLocator } : {}),
-    };
-    while (compacted.results.length && Buffer.byteLength(JSON.stringify(compacted), "utf8") > MAX_COMPACTED_TOOL_RESULT_BYTES) {
-      compacted.results.pop();
-    }
-    compacted.results_omitted = content.results.length - compacted.results.length;
-    return enforceCompactedToolResultLimit(compacted, content, serialized, locator);
-  }
-  if (estimateTokens(serialized) <= 1_024 && Buffer.byteLength(serialized, "utf8") <= MAX_COMPACTED_TOOL_RESULT_BYTES) return content;
-  if (toolName === "workspace_run_command") {
-    const resultLocator = toolResultLocator(content, locator);
-    const compacted: Record<string, unknown> = { compacted: true, original_size_bytes: Buffer.byteLength(serialized, "utf8"),
-      ...(resultLocator ? { result_locator: resultLocator } : {}) };
-    for (const key of ["ok", "exit_code", "duration_ms", "command", "network", "error_code", "error", "transaction_id", "idempotent_replay"]) {
-      const value = content[key];
-      if (typeof value === "string") compacted[key] = boundedUtf8(value, MAX_COMPACTED_STRING_BYTES);
-      else if (value === null || typeof value === "number" || typeof value === "boolean") compacted[key] = value;
-    }
-    for (const key of ["stdout", "stderr"]) {
-      const value = content[key];
-      if (typeof value !== "string") continue;
-      const truncated = Buffer.byteLength(value, "utf8") > 2_000;
-      compacted[key] = truncated ? `${boundedUtf8(value, 800)}\n...[compacted]...\n${value.slice(-300)}` : value;
-      compacted[`${key}_truncated`] = truncated;
-      compacted[`${key}_original_bytes`] = Buffer.byteLength(value, "utf8");
-    }
-    return enforceCompactedToolResultLimit(compacted, content, serialized, locator);
-  }
-  if (toolName === "agent_list") {
-    return compactAgentListWithinLimit(content, serialized, locator);
-  }
-  if (toolName === "provider_model_search" && Array.isArray(content.candidates)) {
-    const resultLocator = toolResultLocator(content, locator);
-    const compacted = {
-      ok: content.ok, compacted: true, total: content.total, offset: content.offset, limit: content.limit,
-      next_offset: content.next_offset, original_candidate_count: content.candidates.length,
-      candidates: content.candidates.slice(0, 3).map((value) => {
-        if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-        const candidate = value as Record<string, unknown>;
-        return Object.fromEntries(["provider_connection_id", "model", "match", "eligible", "reasons", "capabilities", "verification", "limits"]
-          .filter((key) => candidate[key] !== undefined).map((key) => [key, candidate[key]]));
-      }).filter(Boolean),
-      candidates_sampled: content.candidates.length > 3,
-      ...(resultLocator ? { result_locator: resultLocator } : {}),
-    };
-    while (compacted.candidates.length > 1 && Buffer.byteLength(JSON.stringify(compacted), "utf8") > MAX_COMPACTED_TOOL_RESULT_BYTES) {
-      compacted.candidates.pop();
-      compacted.candidates_sampled = true;
-    }
-    return enforceCompactedToolResultLimit(compacted, content, serialized, locator);
-  }
-  const resultLocator = toolResultLocator(content, locator);
-  const weather = toolName === "web_fetch" ? compactWeatherEvidence(content) : null;
-  if (weather) return enforceCompactedToolResultLimit({ compacted: true, ok: true, url: content.url,
-    source_label: content.source_label, source_id: content.source_id, fetched_at: content.fetched_at,
-    weather_evidence: weather, ...(resultLocator ? { result_locator: resultLocator } : {}) }, content, serialized, locator);
-  const page = toolName === "web_fetch" ? compactWebPageEvidence(content, locator?.query, resultLocator) : null;
-  if (page) return enforceCompactedToolResultLimit(page, content, serialized, locator);
-  const compacted: Record<string, unknown> = {
-    compacted: true,
-    original_size_bytes: Buffer.byteLength(serialized, "utf8"),
-    keys: Object.keys(content).slice(0, 40).map((key) => boundedUtf8(key, 128)),
-    ...(resultLocator ? { result_locator: resultLocator } : {}),
-  };
-  for (const key of ["ok", "code", "message", "path", "url", "title", "source_label", "source_id", "status", "fetched_at", "evidence_kind", "document_format", "truncated", "transaction_id", "change_set_id", "idempotent_replay"]) {
-    const value = content[key];
-    if (typeof value === "string") compacted[key] = boundedUtf8(value, MAX_COMPACTED_STRING_BYTES);
-    else if (["number", "boolean"].includes(typeof value)) compacted[key] = value;
-  }
-  for (const key of ["entries", "matches", "operations", "changes", "items", "results"]) {
-    const value = content[key];
-    if (Array.isArray(value)) compacted[`${key}_count`] = value.length;
-  }
-  if (Array.isArray(content.image_evidence)) compacted.image_evidence = content.image_evidence.slice(-4).map(value => {
-    const image = isPlainObject(value) ? value : {};
-    return { attachment_id: image.attachment_id, mime_type: image.mime_type, model_image_input: image.model_image_input };
-  });
-  const text = [content.content, content.text, content.stdout, content.stderr]
-    .find((value) => typeof value === "string" && value.trim()) as string | undefined;
-  if (text) {
-    compacted.content_excerpt = text.length <= 2_000
-      ? text
-      : `${text.slice(0, 1_400)}\n...[compacted]...\n${text.slice(-400)}`;
-  }
-  return enforceCompactedToolResultLimit(compacted, content, serialized, locator);
-}
-
-function boundedText(value: unknown, limit: number): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const normalized = value.replace(/\s+/gu, " ").trim();
-  if (!normalized) return undefined;
-  return normalized.length <= limit ? normalized : `${normalized.slice(0, limit - 15)}...[truncated]`;
 }
 
 export function reduceWebToolResultsForFinalization(
@@ -2222,364 +1963,6 @@ export function webEvidenceIsSufficient(
   );
 }
 
-function compactToolResultsForProviderHistory(session: SessionRecord, results: ConversationToolResult[], query?: string): ConversationToolResult[] {
-  // The active tool round is the first chance to bound provider context. Do
-  // not wait for a later pressure-triggered compaction after a batch of large
-  // workspace reads has already been appended and is about to be resent.
-  return results.map((result) => ({
-    ...result,
-    content: compactToolResultContent(result.content, result.tool_name, { actionId: result.action_id, sessionId: session.session_id, query }),
-  }));
-}
-
-export function projectDependencyReadHistory(session: SessionRecord, history: ProviderConversationMessage[]): ProviderConversationMessage[] {
-  const sources = new Map<string, { action_id: string; result_index: number | null; json_path: string[] }>();
-  return history.map((message) => {
-    if (message.role !== "tool_results") return message;
-    return { ...message, results: message.results.map((result) => {
-      if (result.tool_name !== "agent_dependency_result_read" || result.is_error ||
-        !verifiedBoundedTaskPage(result.content, result.tool_name, { actionId: result.action_id, sessionId: session.session_id })) return result;
-      const project = (receipt: Record<string, unknown>, resultIndex: number | null): Record<string, unknown> => {
-        if (receipt.complete !== true || typeof receipt.content !== "string" || typeof receipt.result_id !== "string") return receipt;
-        const content = receipt.content;
-        const sourceKey = (text: string) => `${receipt.result_id}:${Buffer.byteLength(text, "utf8")}:${createHash("sha256").update(text, "utf8").digest("hex")}`;
-        const key = sourceKey(content);
-        const existing = sources.get(key);
-        if (existing && content.length >= 512) {
-          const { content: omitted, ...metadata } = receipt;
-          return { ...metadata, content_alias: existing, content_sha256: createHash("sha256").update(content, "utf8").digest("hex"),
-            instruction: "Exact content is already present in this request at content_alias (JSON paths address the decoded content). Reuse it; the persisted source remains readable and unchanged." };
-        }
-        const source = { action_id: result.action_id, result_index: resultIndex, json_path: [] as string[] };
-        sources.set(key, source);
-        if (receipt.encoding === "canonical-json" || receipt.field === "summary" && !receipt.path) {
-          try {
-            const parsed = JSON.parse(content);
-            const visit = (value: unknown, path: string[]): void => {
-              if (path.length > 16) return;
-              if (typeof value === "string" && value.length >= 512) {
-                const nestedKey = sourceKey(value);
-                if (!sources.has(nestedKey)) sources.set(nestedKey, { ...source, json_path: path });
-              } else if (value && typeof value === "object") {
-                for (const property of Object.keys(value)) visit((value as Record<string, unknown>)[property], [...path, property]);
-              }
-            };
-            visit(parsed, []);
-          } catch {}
-        }
-        return receipt;
-      };
-      return { ...result, content: result.content.mode === "batch" && Array.isArray(result.content.results)
-        ? { ...result.content, results: result.content.results.map((receipt, index) => project(receipt as Record<string, unknown>, index)) }
-        : project(result.content, null) };
-    }) };
-  });
-}
-
-function compactProviderToolResults(session: SessionRecord, history: ProviderConversationMessage[]): {
-  history: ProviderConversationMessage[];
-  prunedToolResults: number;
-} {
-  const seen = new Map<string, string>();
-  let prunedToolResults = 0;
-  return {
-    history: history.map((message) => {
-      if (message.role !== "tool_results") return message;
-      return {
-        role: "tool_results" as const,
-        results: message.results.map((result) => {
-          const signature = `${result.tool_name}:${JSON.stringify(result.content)}`;
-          const duplicateOf = seen.get(signature);
-          seen.set(signature, duplicateOf || result.action_id);
-          if (duplicateOf) {
-            prunedToolResults += 1;
-            return {
-              ...result,
-              content: {
-                compacted: true,
-                duplicate_of_action_id: duplicateOf,
-                ok: !result.is_error,
-                code: result.content.code,
-                message: result.content.message,
-              },
-            };
-          }
-          const content = compactToolResultContent(result.content, result.tool_name, { actionId: result.action_id, sessionId: session.session_id });
-          if (content !== result.content) prunedToolResults += 1;
-          return { ...result, content };
-        }),
-      };
-    }),
-    prunedToolResults,
-  };
-}
-
-function trustedContextSnapshotLocator(session: SessionRecord, actionId: unknown): ContextSnapshotLocator | null {
-  if (typeof actionId !== "string" || !actionId.trim()) return null;
-  const action = getConversationAction(session.session_id, actionId.trim());
-  if (!action || action.workspace_id !== (session.workspace_id || "default") || !action.result ||
-    !["succeeded", "failed"].includes(action.status)) return null;
-  return {
-    action_id: action.action_id,
-    digest: dependencyResultFieldDigest(action.result),
-    read_tool: "tool_result_read",
-  };
-}
-
-function rememberedContextSnapshotLocator(session: SessionRecord): ContextSnapshotLocator | null {
-  const snapshot = session.metadata?.conversation_loop_context_snapshot;
-  if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) return null;
-  return trustedContextSnapshotLocator(session, (snapshot as Record<string, unknown>).action_id);
-}
-
-function persistLoopContextSnapshot(
-  session: SessionRecord,
-  messages: ProviderConversationMessage[],
-  snapshotId: string,
-  sourceMessages: SessionMessageRecord[],
-): ContextSnapshotLocator {
-  const locators = new Map<string, ContextSnapshotLocator>();
-  const addLocator = (locator: ContextSnapshotLocator | null) => {
-    if (locator) locators.set(locator.action_id, locator);
-  };
-  const previous = rememberedContextSnapshotLocator(session);
-  addLocator(previous);
-  const previousResult = previous ? getConversationAction(session.session_id, previous.action_id)?.result : null;
-  const source = sourceMessages.filter((message) => message.session_id === session.session_id && message.role === "user");
-  const through = previousResult?.source_through_message_id;
-  const throughIndex = typeof through === "string" ? source.findIndex((message) => message.message_id === through) : -1;
-  // The initial context assembly may already have clipped long user text.
-  // Persist canonical input once, then retain a chain instead of copying it at every compaction.
-  const completeUserText = source.slice(throughIndex + 1).map(messageText);
-
-  for (const message of messages) {
-    if (message.role !== "tool_results") continue;
-    for (const result of message.results) addLocator(trustedContextSnapshotLocator(session, result.action_id));
-  }
-  const action = createConversationAction({
-    workspaceId: session.workspace_id || "default",
-    sessionId: session.session_id,
-    toolCallId: snapshotId,
-    toolName: "context_compaction",
-    arguments: { snapshot_id: snapshotId },
-    riskLevel: "T0",
-  });
-  const completed = completeConversationAction({
-    action,
-    result: {
-      schema_version: 1,
-      kind: "conversation_loop_context_snapshot",
-      snapshot_id: snapshotId,
-      current_goal: session.current_goal || null,
-      source_through_message_id: source.at(-1)?.message_id || through || null,
-      // Only durable user-authored Session messages belong in this field.
-      // Provider instructions and Control Plane continuations also travel as
-      // role=user for transport compatibility, but must not be attributed to
-      // the user in future compressed context.
-      user_messages: [...new Set(completeUserText)],
-      result_locators: [...locators.values()],
-    },
-  });
-  return {
-    action_id: completed.action_id,
-    digest: dependencyResultFieldDigest(completed.result),
-    read_tool: "tool_result_read",
-  };
-}
-
-function completeLinesWithinTokenBudget(lines: string[], maxTokens: number): { lines: string[]; omitted: number } {
-  const selected: string[] = [];
-  let remaining = Math.max(0, maxTokens);
-  for (const line of lines) {
-    const cost = estimateTokens(line) + 1;
-    if (cost > remaining) continue;
-    selected.push(line);
-    remaining -= cost;
-  }
-  return { lines: selected, omitted: lines.length - selected.length };
-}
-
-function contextSnapshotSummary(
-  session: SessionRecord,
-  messages: ProviderConversationMessage[],
-  snapshotLocator: ContextSnapshotLocator,
-): string {
-  const goal = typeof session.current_goal === "string" ? session.current_goal.trim() : "";
-  const boundedGoal = goal && estimateTokens(goal) <= 256 ? `Goal: ${goal}` : null;
-  const lines = [
-    "LONG_TASK_CONTEXT_SNAPSHOT: Earlier context was compacted. Continue from the remaining recent history.",
-    boundedGoal,
-    `Durable context snapshot: action=${snapshotLocator.action_id} digest=${snapshotLocator.digest} read_tool=${snapshotLocator.read_tool}. Read its digest-verified pages before proceeding when needed details are outside this prompt.`,
-  ].filter((value): value is string => Boolean(value));
-  if (goal && !boundedGoal) lines.push("The complete current goal exceeds this prompt budget; retrieve it from the durable context snapshot locator above.");
-  const actions = new Map<string, string>();
-  const userMessages: string[] = [];
-  for (const message of messages) {
-    if (message.role === "tool_results") {
-      for (const result of message.results) {
-        const locator = trustedContextSnapshotLocator(session, result.action_id);
-        const code = typeof result.content.code === "string" ? ` code=${boundedText(result.content.code, 128)}` : "";
-        const path = typeof result.content.path === "string" ? ` path=${boundedText(result.content.path, 256)}` : "";
-        actions.set(result.action_id, (
-          `- ${boundedText(result.tool_name, 128) || "tool"} action=${result.action_id} status=${result.is_error ? "failed" : "succeeded"}${code}${path}` +
-          (locator ? ` digest=${locator.digest} read_tool=${locator.read_tool}` : "")
-        ));
-      }
-      continue;
-    }
-    if (message.role === "user" && message.origin !== "control_plane" && message.origin !== "context_snapshot" && message.content.trim()) {
-      userMessages.push(`- user: ${message.content.trim()}`);
-    }
-  }
-  const retainedUsers = completeLinesWithinTokenBudget(userMessages, CONTEXT_SNAPSHOT_USER_TOKEN_BUDGET);
-  if (retainedUsers.lines.length) lines.push("Retained user requirements and unfinished work (verbatim):", ...retainedUsers.lines);
-  if (retainedUsers.omitted) lines.push(
-    `${retainedUsers.omitted} complete user message(s) exceed this prompt budget; retrieve them from the durable context snapshot locator above.`,
-  );
-  const retainedActions = completeLinesWithinTokenBudget([...actions.values()], CONTEXT_SNAPSHOT_LOCATOR_TOKEN_BUDGET);
-  if (retainedActions.lines.length) lines.push("Completed operation ledger and digest-verified result locators:", ...retainedActions.lines);
-  if (retainedActions.omitted) lines.push(
-    `${retainedActions.omitted} result locator(s) exceed this prompt budget; retrieve the complete locator list from the durable context snapshot locator above.`,
-  );
-  return lines.join("\n");
-}
-
-function persistProviderRecoverySnapshot(
-  session: SessionRecord,
-  history: ProviderConversationMessage[],
-  reason: string,
-  sourceMessages: SessionMessageRecord[],
-): string {
-  const snapshotId = `ctxsnap_${Date.now()}_recovery`;
-  const locator = persistLoopContextSnapshot(session, history, snapshotId, sourceMessages);
-  const summary = contextSnapshotSummary(session, history, locator);
-  session.metadata = {
-    ...(session.metadata || {}),
-    conversation_loop_context_snapshot: {
-      schema_version: 1,
-      snapshot_id: snapshotId,
-      created_at: new Date().toISOString(),
-      reason,
-      action_id: locator.action_id,
-      digest: locator.digest,
-      summary,
-    },
-  };
-  saveTurnSession(session);
-  return snapshotId;
-}
-
-// Pin turn context out of compaction; count it with system.
-function compactProviderRequestHistory(input: Parameters<typeof compactUnpinnedRequestHistory>[0]): LoopContextSnapshot | null {
-  const { history, pinned } = pinTurnContext(input.history);
-  const snapshot = compactUnpinnedRequestHistory({ ...input, history, system: pinned ? `${input.system}\n\n${providerMessageText(pinned)}` : input.system });
-  return snapshot && { ...snapshot, history: restoreTurnContext(snapshot.history, pinned) };
-}
-
-function compactUnpinnedRequestHistory(input: {
-  session: SessionRecord;
-  sourceMessages: SessionMessageRecord[];
-  history: ProviderConversationMessage[];
-  system: string;
-  connection: ProviderConnectionRecord;
-  maxInputTokens: number;
-  toolsEnabled: boolean;
-  allowedToolNames?: Iterable<string>;
-  reportedInputTokens: number | null;
-  compactionCount: number;
-}): LoopContextSnapshot | null {
-  if (!input.connection.context_compression_enabled) return null;
-  const estimatedBefore = providerHistoryTokenEstimate(
-    input.system,
-    projectDependencyReadHistory(input.session, input.history),
-    input.maxInputTokens,
-    input.toolsEnabled,
-    input.session.workspace_id || "default",
-    input.allowedToolNames,
-    input.session,
-  );
-  const pressure = Math.max(estimatedBefore, input.reportedInputTokens || 0);
-  const threshold = Math.floor(
-    input.maxInputTokens * input.connection.context_compression_threshold_percent / 100,
-  );
-  const hasToolResults = input.history.some((message) => message.role === "tool_results");
-  if (pressure < threshold || (!hasToolResults && input.history.length < 3)) return null;
-
-  const compactedTools = compactProviderToolResults(input.session, input.history);
-  let history = compactedTools.history;
-  let estimatedAfter = providerHistoryTokenEstimate(
-    input.system,
-    projectDependencyReadHistory(input.session, history),
-    input.maxInputTokens,
-    input.toolsEnabled,
-    input.session.workspace_id || "default",
-    input.allowedToolNames,
-    input.session,
-  );
-  let summaryHistory = compactedTools.history;
-  if (estimatedAfter >= threshold && history.length > 4) {
-    const tailBudget = Math.max(1_024, Math.floor(input.maxInputTokens * 0.25));
-    let keepStart = history.length;
-    let keptTokens = 0;
-    for (let index = history.length - 1; index >= 0; index -= 1) {
-      const cost = estimateTokens(providerMessageText(history[index]!)) + MESSAGE_TOKEN_OVERHEAD;
-      if (history.length - index >= 4 && keptTokens + cost > tailBudget) break;
-      keepStart = index;
-      keptTokens += cost;
-    }
-    if (history[keepStart]?.role === "tool_results" && keepStart > 0) keepStart -= 1;
-    const prefix = history.slice(0, keepStart);
-    if (prefix.length) {
-      summaryHistory = prefix;
-      history = history.slice(keepStart);
-    }
-  }
-  const snapshotId = `ctxsnap_${Date.now()}_${input.compactionCount + 1}`;
-  const locator = persistLoopContextSnapshot(input.session, summaryHistory, snapshotId, input.sourceMessages);
-  const summary = contextSnapshotSummary(input.session, summaryHistory, locator);
-  if (summaryHistory !== compactedTools.history) {
-    history = [{ role: "user", content: summary, origin: "context_snapshot", contextSnapshot: true }, ...history];
-    estimatedAfter = providerHistoryTokenEstimate(
-      input.system,
-      projectDependencyReadHistory(input.session, history),
-      input.maxInputTokens,
-      input.toolsEnabled,
-      input.session.workspace_id || "default",
-      input.allowedToolNames,
-      input.session,
-    );
-  }
-  if (estimatedAfter >= estimatedBefore && compactedTools.prunedToolResults === 0) return null;
-  const savingsRatio = estimatedBefore > 0 ? (estimatedBefore - estimatedAfter) / estimatedBefore : 0;
-  if (savingsRatio < 0.1 && pressure < input.maxInputTokens * 0.95) return null;
-  input.session.metadata = {
-    ...(input.session.metadata || {}),
-    conversation_context_compaction_count: input.compactionCount + 1,
-    conversation_loop_context_snapshot: {
-      schema_version: 1,
-      snapshot_id: snapshotId,
-      created_at: new Date().toISOString(),
-      reason: "provider_loop_context_pressure",
-      estimated_tokens_before: estimatedBefore,
-      estimated_tokens_after: estimatedAfter,
-      reported_input_tokens: input.reportedInputTokens,
-      pruned_tool_result_count: compactedTools.prunedToolResults,
-      action_id: locator.action_id,
-      digest: locator.digest,
-      summary,
-    },
-  };
-  saveTurnSession(input.session);
-  return {
-    snapshotId,
-    history,
-    estimatedTokensBefore: estimatedBefore,
-    estimatedTokensAfter: estimatedAfter,
-    prunedToolResults: compactedTools.prunedToolResults,
-    summary,
-  };
-}
-
 function continuationPrompt(): string {
   return "Continue exactly from where the previous response was truncated. Do not repeat completed text, restart the answer, or add a preface. Finish the pending response.";
 }
@@ -2699,6 +2082,7 @@ export function isNonBlockingObservationFailure(
   details?: { status?: unknown; http_status?: unknown; message?: unknown },
 ): boolean {
   if (toolName === "workspace_list" && errorCode === "workspace_path_not_found") return true;
+  if (toolName === "browser_navigate" && [BROWSER_DNS_FAILURE, "web_research_budget_reached"].includes(String(errorCode))) return true;
   if (MANDATORY_OBSERVATION_TOOLS.has(toolName) || toolName === "task_checklist_update") return false;
   if (!NON_BLOCKING_OBSERVATION_TOOLS.has(toolName)) return false;
   const code = String(errorCode || "").toLocaleLowerCase();
@@ -2767,7 +2151,7 @@ export function completionContractForReply(input: {
   const observationWarnings: string[] = [];
   const hasObservationEvidence = (toolName: string): boolean => {
     if (input.requiredToolName === toolName) return false;
-    if (["web_fetch", "web_search", "browser_snapshot"].includes(toolName)) {
+    if (["web_fetch", "web_search", "browser_snapshot", "browser_navigate"].includes(toolName)) {
       return (samples ? samples.satisfied : webEvidenceIsSufficient(input.toolResults, input.userRequest || "")) ||
         (toolName === "browser_snapshot" && successfulResults.some((result) => result.tool_name === toolName));
     }
@@ -2781,6 +2165,16 @@ export function completionContractForReply(input: {
   ])];
   const unresolvedFailures = failed.filter((result) => {
     const code = String(result.content.code || "");
+    if (["population_denominator_invalid", "research_report_invalid"].includes(code) && input.session) {
+      const sessionId = input.session.session_id;
+      const draft = getConversationAction(sessionId, result.action_id);
+      if (draft && typeof draft.arguments.output_name === "string" && successfulResults.some(candidate => {
+        if (candidate.tool_name !== result.tool_name) return false;
+        const replacement = getConversationAction(sessionId, candidate.action_id);
+        return replacement?.status === "succeeded" && replacement.arguments.output_name === draft.arguments.output_name
+          && replacement.created_at >= (draft.completed_at || draft.created_at) && replacement.action_id > draft.action_id;
+      })) return false;
+    }
     if (result.tool_name === "tool_result_read" && code === "tool_result_page_out_of_range") {
       observationWarnings.push("tool_result_read: tool_result_page_out_of_range. The requested page does not exist; the boundary receipt is retained, not treated as retrieved content.");
       return false;
@@ -2825,7 +2219,7 @@ export function completionContractForReply(input: {
       observationWarnings.push(`${result.tool_name}: ${code || "tool_error"}. The failed receipt is retained; it does not verify the requested facts.`);
       return false;
     }
-    if (result.tool_name === "web_fetch" && input.session && result.action_id) {
+    if (["web_fetch", "browser_navigate"].includes(result.tool_name) && input.session && result.action_id) {
       const sourceUrl = getConversationAction(input.session.session_id, result.action_id)?.arguments.url;
       if (typeof sourceUrl === "string" && isRequiredWebSource(input.userRequest || "", sourceUrl)) return true;
     }
@@ -2882,6 +2276,22 @@ export function completionContractForReply(input: {
       failed_action_ids: failedActionIds,
       ...(blockingFailure.tool_name === "desktop_cleanup_execute" || DESKTOP_AUTHORIZATION_FAILURE_CODES.has(String(blockingFailure.content.code))
         ? { auto_resume_eligible: false } : {}),
+    };
+  }
+  const delegationRejectedByProjection = input.session?.metadata?.subagent !== true &&
+    input.session?.metadata?.orchestration_reduce !== true && failed.some(result =>
+      !result.action_id && ["delegate_task", "delegate_batch"].includes(result.tool_name) && result.content.code === "tool_not_allowed");
+  const delegationRecovered = delegationRejectedByProjection && successfulResults.some(result => Boolean(result.action_id) && (
+    ["delegate_task", "delegate_batch", "dag_run"].includes(result.tool_name) && typeof result.content.dag_id === "string" && result.content.dag_id.trim() ||
+    result.tool_name === "dag_propose" && result.content.reviewable === true && typeof plainRecord(result.content.proposal)?.proposal_id === "string"
+  ));
+  if (delegationRejectedByProjection && !delegationRecovered) {
+    return {
+      status: "blocked",
+      reason: "This turn could not dispatch Sub Agents. Switch Execution to Workflow and review the plan, or retry with an Agent that has delegation tools.",
+      successful_action_ids: successfulActionIds,
+      failed_action_ids: failedActionIds,
+      auto_resume_eligible: false,
     };
   }
   if (input.budgetLimitReason || !input.orchestrationBoundaryReached && (input.toolRoundLimitReached || input.repeatedToolCallLimitReached)) {
@@ -3035,6 +2445,21 @@ export function completionContractForReply(input: {
       reason: "The response claimed an orchestration state transition without a successful server-backed DAG action.",
       successful_action_ids: successfulActionIds,
       failed_action_ids: failedActionIds,
+    };
+  }
+  const deliveryRequest = input.userRequest || "";
+  if (input.session && !clarificationReply && !dagSynthesisTurn && !input.durableOrchestrationContext &&
+    (requestsStructuredResearchFindings(deliveryRequest) || requestsWorkspaceTestReceipt(deliveryRequest) &&
+      input.toolResults.some(result => ["workspace_apply_patch", "workspace_apply_operations"].includes(result.tool_name)))) {
+    const sessionId = input.session.session_id;
+    const actions = [...new Set(input.toolResults.map(result => result.action_id).filter(Boolean))].flatMap(actionId => {
+      const action = getConversationAction(sessionId, actionId);
+      return action ? [action] : [];
+    });
+    const deliveryGap = structuredResearchDeliveryIssue(deliveryRequest, input.text, actions) || workspaceDeliveryIssue(deliveryRequest, actions);
+    if (deliveryGap) return {
+      status: "incomplete", reason: deliveryGap, successful_action_ids: successfulActionIds, failed_action_ids: failedActionIds,
+      auto_resume_eligible: false,
     };
   }
   return {
@@ -3346,82 +2771,6 @@ function toolBudgetFinalizationPrompt(): string {
   return "Execution is paused because the explicit tool budget or no-progress safety boundary was reached. Tools are closed. Report only verified progress, the unfinished requirements and evidence gaps, and the next useful action. A checkpoint preserves completed work. Do not claim completion or ask to restart successful side effects; continuing requires a strategy or budget review.";
 }
 
-function webResearchFinalizationPrompt(): string {
-  return "Web research is closed for this turn because its evidence budget was reached or the web infrastructure repeatedly failed. Do not request more web or browser calls. Use the evidence already collected, state any material evidence limitation, continue only with necessary non-web tools, and report unfinished work explicitly rather than claiming completion. If the user requested an original or official source table/document that was not retrieved as complete table or document evidence, explicitly say that it was not obtained; do not present estimates, interpolations, summaries, or navigation links as that source. When complete table or document evidence is available, cite its source URL, reproduce only its supplied values, and do not combine values from different tables as though they were one official table.";
-}
-
-const TERMINAL_WEB_INFRASTRUCTURE_ERRORS = new Set([
-  "web_tls_certificate_untrusted",
-  "web_url_private_blocked",
-  "web_url_scheme_blocked",
-  "web_url_credentials_blocked",
-]);
-
-const TRANSIENT_WEB_INFRASTRUCTURE_ERRORS = new Set([
-  "web_fake_ip_resolution_failed",
-  "web_dns_failed",
-  "web_dns_empty",
-  "web_dns_timeout",
-  "web_request_failed",
-  "web_request_timeout",
-  "web_response_read_failed",
-  "web_response_timeout",
-  "capability_tool_timeout",
-  "capability_circuit_open",
-  "web_search_unavailable",
-  "web_host_circuit_open",
-]);
-
-export function isWebInfrastructureFailure(result: Pick<ConversationToolResult, "tool_name" | "is_error" | "content">): boolean {
-  return result.is_error && ["web_search", "web_fetch"].includes(result.tool_name) &&
-    TRANSIENT_WEB_INFRASTRUCTURE_ERRORS.has(String(result.content?.code || ""));
-}
-
-export function isWebRecoveryBoundaryFailure(result: Pick<ConversationToolResult, "tool_name" | "is_error" | "content">): boolean {
-  if (!result.is_error || !["web_search", "web_fetch"].includes(result.tool_name)) return false;
-  const code = String(result.content?.code || "");
-  return isWebInfrastructureFailure(result) || TERMINAL_WEB_INFRASTRUCTURE_ERRORS.has(code) ||
-    ["web_research_budget_reached", "web_fetch_access_denied", "web_fetch_challenge", "web_fetch_rate_limited", "web_fetch_server_error", "web_fetch_empty_content", "web_document_unreadable", "web_fetch_required_evidence_missing", "web_salary_source_exhausted"].includes(code);
-}
-
-export function recordWebInfrastructureFailures(
-  state: ConversationWebTurnState,
-  results: ConversationToolResult[],
-): void {
-  for (const result of results) {
-    if (result.tool_name === "web_search" && !result.is_error && result.content.ok === true && result.content.search_status === "results" &&
-      Array.isArray(result.content.results) && result.content.results.length > 0) {
-      state.infrastructure_failures.delete("web_search_refinement");
-    }
-    if (!result.is_error || !["web_search", "web_fetch"].includes(result.tool_name)) continue;
-    const code = normalizeWebFailureCode(result.content?.code, result.content?.message);
-    // Fetch circuits describe one origin. Keep alternative sources available;
-    // the existing request/tool budgets still bound repeated source failures.
-    if (result.tool_name === "web_fetch" && ["capability_circuit_open", "web_host_circuit_open"].includes(code)) continue;
-    if (!TERMINAL_WEB_INFRASTRUCTURE_ERRORS.has(code) && !TRANSIENT_WEB_INFRASTRUCTURE_ERRORS.has(code)) continue;
-    const failures = (state.infrastructure_failures.get(code) || 0) + 1;
-    state.infrastructure_failures.set(code, failures);
-    if (result.tool_name === "web_search" && TRANSIENT_WEB_INFRASTRUCTURE_ERRORS.has(code)) {
-      const refinableQuery = code === "web_search_unavailable" && result.content.query_refinement_available === true;
-      // One off-topic query can justify one refinement. Further refinements
-      // need a result or a different evidence strategy before search continues.
-      if (refinableQuery) {
-        const refinements = (state.infrastructure_failures.get("web_search_refinement") || 0) + 1;
-        state.infrastructure_failures.set("web_search_refinement", refinements);
-        continue;
-      }
-      const searchFailures = code === "web_search_unavailable" && !refinableQuery ? 2 : (state.infrastructure_failures.get("web_search") || 0) + 1;
-      state.infrastructure_failures.set("web_search", code === "capability_circuit_open" ? Math.max(2, searchFailures) : searchFailures);
-      continue;
-    }
-    // Origin failures are bounded by per-host circuits and the fetch budget.
-    // Two unrelated source timeouts must not disable every alternative source.
-    if (result.tool_name === "web_fetch" && (TRANSIENT_WEB_INFRASTRUCTURE_ERRORS.has(code)
-      || ["web_fetch_required_evidence_missing", "web_salary_source_exhausted"].includes(code))) continue;
-    if (TERMINAL_WEB_INFRASTRUCTURE_ERRORS.has(code) || failures >= 2) state.budget_exhausted = true;
-  }
-}
-
 export function toolsAllowedForRound(
   workspaceId: string,
   current: Set<string> | null,
@@ -3714,6 +3063,13 @@ function rejectUnsupportedApprovalClaim(text: string, session: SessionRecord, to
 
 const MAX_CONVERSATION_TOOL_CALLS_PER_ROUND = 16;
 
+function activeResearchTask(session: SessionRecord) {
+  const taskId = session.metadata?.agent_task_id;
+  const task = typeof taskId === "string" ? getAgentTask(session.workspace_id || "default", taskId) : null;
+  return task && task.assigned_agent_run_id === session.metadata?.parent_agent_run_id &&
+    researchRequirements(task.expected_output).length ? task : null;
+}
+
 export async function runConversationToolCalls(input: {
   humanDiscussion?: boolean;
   humanIssueId?: string;
@@ -3732,6 +3088,20 @@ export async function runConversationToolCalls(input: {
 }): Promise<ConversationToolResult[]> {
   const results: ConversationToolResult[] = [];
   const allowed = input.allowedToolNames ? new Set(input.allowedToolNames) : null;
+  const sourceRecovery = (search: Record<string, unknown>, archiveTarget?: unknown) => {
+    if (allowed && !allowed.has("web_fetch")) return {};
+    const task = activeResearchTask(input.session);
+    if (!task) return {};
+    const actions = listConversationActions(input.session.session_id);
+    const indexes = researchFallbackIndexes(task.expected_output, actions, search,
+      (hostname, url) => Boolean(blockedWebHostReason(input.webTurnState, { hostname, url })));
+    const archive = researchArchiveLookup(archiveTarget, actions);
+    return indexes.length || archive ? {
+      ...(indexes.length ? { source_index_candidates: indexes } : {}),
+      ...(archive ? { source_archive_lookup_candidate: archive } : {}),
+      recovery_hint: "Read promising source links with web_fetch. If the task permits archived copies, an archive lookup only discovers a snapshot URL. Open the corresponding public HTTPS snapshot to verify the original document's contents and cite it as an archive. Search snippets and lookup responses do not verify figures.",
+    } : {};
+  };
   const executableLimit = typeof input.maxExecutableCalls === "number"
     ? Math.max(0, Math.min(MAX_CONVERSATION_TOOL_CALLS_PER_ROUND, Math.floor(input.maxExecutableCalls)))
     : MAX_CONVERSATION_TOOL_CALLS_PER_ROUND;
@@ -3779,7 +3149,7 @@ export async function runConversationToolCalls(input: {
     }
     if (call.name === "web_search" && (input.webTurnState.infrastructure_failures.get("web_search") || 0) >= 2) {
       results.push({ tool_call_id: call.id, tool_name: call.name, action_id: "", is_error: true,
-        content: { ok: false, code: "web_search_unavailable", message: "Search is unavailable for this turn. Read an authorized source URL or report the evidence gap." } });
+        content: { ok: false, code: "web_search_unavailable", message: "Search is unavailable for this turn. Read an authorized source URL or report the evidence gap.", ...sourceRecovery(call.arguments) } });
       continue;
     }
     if (allowed && !allowed.has(call.name)) {
@@ -3795,26 +3165,34 @@ export async function runConversationToolCalls(input: {
           ok: false,
           code: softWebStop ? "web_research_budget_reached" : "tool_not_allowed",
           message: softWebStop
-            ? "This Web tool reached its bounded research budget. Use saved evidence to report findings and gaps; authorization has not changed."
+            ? call.name === "browser_navigate" && browserNavigationPausedByDns(input.webTurnState)
+              ? BROWSER_DNS_RECOVERY_HINT
+              : "This Web tool reached its bounded research budget. Use saved evidence to report findings and gaps; authorization has not changed."
             : "This tool is not available in the current capability projection.",
         },
       });
       continue;
     }
-    const result = await traceConversationTool(call, () => executeToolWithHooks(input.session, call, { requestApproval: hookApprovalViaDesktop(input.session, call, input.onDesktopCapability, input.turnRequestId) }, input.signal, (hookedCall) => (input.toolExecutor || executeConversationTool)({
-      humanDiscussion: input.humanDiscussion,
-      humanIssueId: input.humanIssueId,
-      session: input.session,
-      call: hookedCall,
-      turnRequestId: input.turnRequestId,
-      reusableActionIds: input.reusableActionIds,
-      toolSearchAllowedNames: input.discoverableToolNames,
-      allowedToolNames: input.discoverableToolNames ?? input.allowedToolNames,
-      signal: input.signal,
-      onProgress: input.onProgress,
-      onDesktopCapability: input.onDesktopCapability,
-      webTurnState: input.webTurnState,
-    })));
+    const result = await traceConversationTool(call, () => executeToolWithHooks(input.session, call, { requestApproval: hookApprovalViaDesktop(input.session, call, input.onDesktopCapability, input.turnRequestId) }, input.signal, async hookedCall => {
+      const executed = await (input.toolExecutor || executeConversationTool)({
+        humanDiscussion: input.humanDiscussion,
+        humanIssueId: input.humanIssueId,
+        session: input.session,
+        call: hookedCall,
+        turnRequestId: input.turnRequestId,
+        reusableActionIds: input.reusableActionIds,
+        toolSearchAllowedNames: input.discoverableToolNames,
+        allowedToolNames: input.discoverableToolNames ?? input.allowedToolNames,
+        signal: input.signal,
+        onProgress: input.onProgress,
+        onDesktopCapability: input.onDesktopCapability,
+        webTurnState: input.webTurnState,
+      });
+      const archiveTarget = hookedCall.name === "web_fetch" && executed.is_error && isWebInfrastructureFailure(executed) ? hookedCall.arguments.url : undefined;
+      return (hookedCall.name === "web_search" ||
+        hookedCall.name === "web_fetch" && (!executed.is_error || isWebRecoveryBoundaryFailure(executed)))
+        ? { ...executed, content: { ...executed.content, ...sourceRecovery(hookedCall.arguments, archiveTarget) } } : executed;
+    }));
     results.push(result);
     recordWebInfrastructureFailures(input.webTurnState, [result]);
     // Infrastructure loss is a Turn boundary. Do not execute later calls from
@@ -3882,6 +3260,24 @@ async function runProviderConversation(
   requestRound: typeof streamProviderRound,
 ): Promise<ConversationProviderReply> {
   input.signal?.throwIfAborted();
+  const desktopConnectionId = String(input.session.metadata?.conversation_provider_connection_id || "");
+  if (isDesktopAgentConnection(desktopConnectionId)) {
+    const metadata = input.session.metadata;
+    const workflowRunId = metadata.subagent === true && typeof metadata.parent_agent_run_id === "string" ? metadata.parent_agent_run_id : null;
+    const workflowRun = workflowRunId ? getAgentRun(workflowRunId) : null;
+    const desktopWorkflowTurn = workflowRun?.session_id === input.session.session_id &&
+      workflowRun.workspace_id === input.session.workspace_id &&
+      Boolean(workflowRun.workflow_run_id) && workflowRun.workflow_run_id === metadata.agent_dag_id &&
+      workflowRun.binding_snapshot.provider_connection_id === desktopConnectionId &&
+      !workflowRun.binding_snapshot.tool_policy.allowed_tools.length &&
+      !workflowRun.binding_snapshot.workspace_policy.read && !workflowRun.binding_snapshot.workspace_policy.write;
+    if ((metadata.subagent === true && !desktopWorkflowTurn) || metadata.orchestration_reduce === true ||
+        metadata.schedule_id || input.attachmentIds?.length || input.requiredToolName) {
+      const claude = desktopConnectionId === DESKTOP_CLAUDE_CONNECTION_ID;
+      throw Object.assign(new Error("Local agents only accept read-only text conversations."), { code: claude ? "desktop_claude_text_only" : "desktop_codex_text_only" });
+    }
+    input = { ...input, toolsEnabled: false, skillActivation: false };
+  }
   input = { ...input, allowedToolNames: input.allowedToolNames && new Set(input.allowedToolNames),
     discoverableToolNames: input.discoverableToolNames && new Set(input.discoverableToolNames) };
   if (input.onDesktopCapability) {
@@ -3985,6 +3381,9 @@ async function runProviderConversation(
   let executedToolCalls = 0;
   let toolRoundLimitReached = false;
   let toolFinalizationRequested = false;
+  const researchTask = activeResearchTask(input.session);
+  const researchMetrics = researchTask ? researchRequirements(researchTask.expected_output).map(row => row.metric) : [];
+  const collectsResearchEvidence = researchMetrics.length > 0;
   let orchestrationBoundaryReached = false;
   let nativeSearchDisabled = false;
   const nativeSearchOwner = randomUUID();
@@ -3994,7 +3393,7 @@ async function runProviderConversation(
     ...history,
     ...durableSubagentInstructionHistory(input.session, history),
     ...(input.resumeToolHistory || []).map((message) => message.role === "tool_results"
-      ? { ...message, results: compactToolResultsForProviderHistory(input.session, message.results) }
+      ? { ...message, results: compactToolResultsForProviderHistory(input.session, message.results, undefined, researchMetrics) }
       : message),
   ];
   if (humanResume?.discussion) requestHistory.push({ role: "user", content: "Discuss the user's feedback without executing changes or dispatching work. Read only if necessary. If a decision remains open, use request_human_input to present the updated suggestion and ask what is needed. This is a business discussion, not tool authorization." });
@@ -4021,6 +3420,30 @@ ${promptHooks.additional_context}` });
     contextSnapshotId = persistProviderRecoverySnapshot(input.session, requestHistory, "conversation_steering_applied", sourceMessages);
     return true;
   };
+  const applySubagentInstructions = () => {
+    const instructions = consumeAgentTaskInstructions(input.session);
+    if (!instructions.length) return false;
+    const additional = instructions.map((item) => [
+      item.instruction,
+      item.context?.focus_override || "",
+      ...(item.context?.notes || []),
+      ...(item.context?.reference_urls || []),
+    ].filter(Boolean).join("\n")).join("\n");
+    if (additional) {
+      completionContext.userRequest += `\nAdditional subagent steering instructions:\n${additional}`;
+      completionContext.requiresWebEvidence ||= requiresTaskWebEvidence({ objective: additional });
+    }
+    const messages: ProviderConversationMessage[] = instructions.map((item) => ({
+      role: "user",
+      origin: "user",
+      content: formatAgentTaskInstructionForModel(item, { includeMetadata: true }),
+    }));
+    instructionHistory.push(...messages);
+    requestHistory.push(...messages);
+    sourceMessages = [...new Map([...sourceMessages, ...listSessionMessages(input.session.session_id)].map((message) => [message.message_id, message])).values()];
+    contextSnapshotId = persistProviderRecoverySnapshot(input.session, requestHistory, "agent_task_instruction_consumed", sourceMessages);
+    return true;
+  };
   let lastReportedInputTokens: number | null = null;
   let effectiveCompactionCount = compactionCount;
   let inLoopCompactionCount = 0;
@@ -4036,6 +3459,8 @@ ${promptHooks.additional_context}` });
   let lastToolBudgetWarning = "";
   let runtimeFinalization = false;
   let lastCountdownRound = -1;
+  let lastProactiveDehydrationRound = -99;
+  const emittedControlDirectives = new Set<string>();
   let runtimeFinalizingReported = false;
   const reportRuntimeFinalizing = async (trigger: "between_rounds" | "in_flight_reasoning") => {
     if (runtimeFinalizingReported) return;
@@ -4105,18 +3530,7 @@ ${promptHooks.additional_context}` });
     const preparationStarted = performance.now();
     input.signal?.throwIfAborted();
     applySteering();
-    const instructions = consumeAgentTaskInstructions(input.session);
-    if (instructions.length) {
-      const messages: ProviderConversationMessage[] = instructions.map((item) => ({
-        role: "user",
-        origin: "user",
-        content: `Subagent instruction (${item.idempotency_key}, ${item.received_at}): ${item.instruction}\nPreserve the frozen permissions, model route, tools, evidence requirements, and accepted task contract. If this instruction requires broader scope, report the blocked scope change rather than treating it as authorization.`,
-      }));
-      instructionHistory.push(...messages);
-      requestHistory.push(...messages);
-      sourceMessages = [...new Map([...sourceMessages, ...listSessionMessages(input.session.session_id)].map((message) => [message.message_id, message])).values()];
-      contextSnapshotId = persistProviderRecoverySnapshot(input.session, requestHistory, "agent_task_instruction_consumed", sourceMessages);
-    }
+    applySubagentInstructions();
     if (input.executionBudget && process.hrtime.bigint() >= input.executionBudget.monotonicDeadlineNs) {
       budgetLimitReason = "wall_time";
       const notice = "The task reached its wall-time budget before another Provider round could start.";
@@ -4149,12 +3563,30 @@ ${promptHooks.additional_context}` });
         lastToolBudgetWarning = warning;
       }
     }
+    // Append mid-turn control directives once as trailing history messages
+    // instead of mutating `system`, keeping the provider KV cache prefix stable.
+    const pushControlDirective = (key: string, directive: string) => {
+      if (emittedControlDirectives.has(key)) return;
+      emittedControlDirectives.add(key);
+      requestHistory.push({ role: "user", origin: "control_plane", content: directive });
+    };
+    if (collectsResearchEvidence && (toolFinalizationRequested || webTurnState.budget_exhausted || remainingToolBudget <= 1)) {
+      pushControlDirective(
+        "research_findings_finalize",
+        "Preserve the approved evidence checklist now. In the terminal reply, emit the research_findings JSON object, with one row per assigned ID. Copy the literal value and a contiguous quote from the readable source receipt. In observed_at, copy the source's measurement period verbatim, never the tool access date or timestamp. Copy the receipt's evidence_action_id into action_id. For gaps, submit the outcome and reason. Do not replace this JSON with a progress update or another tool request.",
+      );
+    }
+    if (webTurnState.budget_exhausted && !orchestrationBoundaryReached) {
+      pushControlDirective("web_research_finalization", webResearchFinalizationPrompt());
+    } else if (!webTurnState.budget_exhausted && (webTurnState.infrastructure_failures.get("web_search") || 0) >= 2) {
+      pushControlDirective(
+        "web_search_unavailable",
+        "Web search is unavailable for this turn. Do not retry searches or change query wording. Read known authoritative source URLs with web_fetch if available; otherwise report the evidence gap without inventing facts.",
+      );
+    }
     const systemAdditions = [
       ...(toolFinalizationRequested ? [orchestrationBoundaryReached ? delegationHandoffPrompt() : toolBudgetFinalizationPrompt()] : []),
       ...(runtimeFinalization ? [runtimeBudgetFinalizationPrompt()] : []),
-      ...(webTurnState.budget_exhausted && !orchestrationBoundaryReached ? [webResearchFinalizationPrompt()] : []),
-      ...(!webTurnState.budget_exhausted && (webTurnState.infrastructure_failures.get("web_search") || 0) >= 2
-        ? ["Web search is unavailable for this turn. Do not retry searches or change query wording. Read known authoritative source URLs with web_fetch if available; otherwise report the evidence gap without inventing facts."] : []),
     ];
     const roundSystem = systemAdditions.length ? `${system}\n\n${systemAdditions.join("\n\n")}` : system;
     const grantedRoundToolNames = toolsAllowedForRound(
@@ -4185,13 +3617,20 @@ ${promptHooks.additional_context}` });
     const requireNativeWebEvidence = (completionContext.requiresWebEvidence || completionContext.capabilityProjection?.profile === "web_lookup") &&
       !webEvidenceIsSufficient(toolResults, completionContext.userRequest);
     let nativeAttemptRoute: typeof activeRoute | null = null;
+    const roundToolSchemaTokens = toolsEnabled
+      ? estimateConversationToolSchemaTokens({
+          enabled: true,
+          workspaceId: input.session.workspace_id || "default",
+          allowedToolNames: roundAllowedToolNames || undefined,
+          session: input.session,
+        })
+      : 0;
     let estimatedPressure = providerHistoryTokenEstimate(
       roundSystem,
       projectDependencyReadHistory(input.session, requestHistory),
       modelLimits.context_window,
       toolsEnabled,
-      input.session.workspace_id || "default",
-      roundAllowedToolNames || undefined,
+      roundToolSchemaTokens,
       input.session,
     );
     contextPressurePeakTokens = Math.max(contextPressurePeakTokens, estimatedPressure, lastReportedInputTokens || 0);
@@ -4203,15 +3642,18 @@ ${promptHooks.additional_context}` });
       connection: activeRoute.connection,
       maxInputTokens: modelLimits.context_window,
       toolsEnabled,
-      allowedToolNames: roundAllowedToolNames || undefined,
+      toolSchemaTokens: roundToolSchemaTokens,
       reportedInputTokens: lastReportedInputTokens,
       compactionCount: effectiveCompactionCount,
+      toolRounds,
+      lastProactiveDehydrationRound,
     });
     if (loopSnapshot) {
       traceLoopCompaction(loopSnapshot);
       requestHistory = loopSnapshot.history;
       effectiveCompactionCount += 1;
       inLoopCompactionCount += 1;
+      if (loopSnapshot.proactiveDehydration) lastProactiveDehydrationRound = toolRounds;
       contextSnapshotId = loopSnapshot.snapshotId;
       prunedToolResultCount += loopSnapshot.prunedToolResults;
       lastReportedInputTokens = null;
@@ -4231,8 +3673,7 @@ ${promptHooks.additional_context}` });
       providerHistory,
       modelLimits.context_window,
       toolsEnabled,
-      input.session.workspace_id || "default",
-      roundAllowedToolNames || undefined,
+      roundToolSchemaTokens,
       input.session,
     );
     estimatedPressure = activeContextTokens;
@@ -4274,7 +3715,8 @@ ${promptHooks.additional_context}` });
     const roundSignal = input.signal ? AbortSignal.any([input.signal, roundController.signal]) : roundController.signal;
     let roundCommitted = false;
     let softDeadlineAbort = false;
-    const softTimer = input.runtimeBudget && !runtimeFinalization
+    // Desktop CLIs are ephemeral. Reissuing the request would start a second native turn.
+    const softTimer = input.runtimeBudget && !runtimeFinalization && !isDesktopAgentConnection(activeRoute.connection.connection_id)
       ? setTimeout(() => {
         if (roundCommitted) return;
         softDeadlineAbort = true;
@@ -4299,7 +3741,7 @@ ${promptHooks.additional_context}` });
           const nativeCalls = maxNativeWebSearchCalls > 0 && nativeWebSearchEnabled(route.connection) &&
             nativeWebSearchRouteAvailable(route, nativeSearchOwner) ? maxNativeWebSearchCalls : 0;
           nativeAttemptRoute = nativeCalls > 0 ? route : null;
-          return requestRound({
+          const roundInput: Parameters<typeof streamProviderRound>[0] = {
           connection: route.connection,
           apiKey: route.apiKey,
           sessionId: input.session.session_id,
@@ -4349,7 +3791,10 @@ ${promptHooks.additional_context}` });
             roundFirstOutputMs ??= Math.max(0, Date.now() - roundStartedMs);
             await input.onReasoningDelta?.(delta);
           },
-          });
+          };
+          if (!isDesktopAgentConnection(route.connection.connection_id)) return requestRound(roundInput);
+          const runLocal = route.connection.connection_id === DESKTOP_CLAUDE_CONNECTION_ID ? runDesktopClaudeRound : runDesktopCodexRound;
+          return runLocal(roundInput);
         },
       });
     } catch (error) {
@@ -4570,7 +4015,7 @@ ${promptHooks.additional_context}` });
       );
       if (orchestrationBoundaryReached) allowedToolNames = new Set();
       recordLoadedSkills(activeSkillEvidence, results);
-      requestHistory.push({ role: "tool_results", results: compactToolResultsForProviderHistory(input.session, observation.historyResults, completionContext.userRequest) });
+      requestHistory.push({ role: "tool_results", results: compactToolResultsForProviderHistory(input.session, observation.historyResults, completionContext.userRequest, researchMetrics) });
       if (observation.warning) requestHistory.push({ role: "user", origin: "control_plane", content: observation.warning });
       humanInputActionIds = results.filter(result => result.content.waiting_for_human === true).map(result => result.action_id);
       if (humanInputActionIds.length) {
@@ -4674,7 +4119,7 @@ ${promptHooks.additional_context}` });
     if (continuation.kind === "done") {
       if (!activeDirectSingleRound && continuationRounds < activeRoute.connection.max_continuation_rounds) {
         requestHistory.push({ role: "assistant", content: round.text || text });
-        if (applySteering()) { text = ""; continuationRounds += 1; continue; }
+        if (applySteering() || applySubagentInstructions()) { text = ""; continuationRounds += 1; continue; }
         requestHistory.pop();
         const hookCtx = hookContextForSession(input.session, {}, input.signal);
         const stopHook = subagentExecutionProfile({ session: input.session, capabilityProjection: input.capabilityProjection })
@@ -4708,7 +4153,7 @@ Continue the task to address it.` });
     { code: "conversation_continuation_limit" },
   );
   if (!normalizedText) throw new Error("Conversation Provider returned an empty response.");
-  assertSelectedModelUsed(activeRoute.model, responseModel);
+  if (!isDesktopAgentConnection(activeRoute.connection.connection_id)) assertSelectedModelUsed(activeRoute.model, responseModel);
   rejectUnsupportedApprovalClaim(normalizedText, input.session, toolResults);
   const priorDelegationFailures = unresolvedCarriedDelegationFailureActionIds(input.session, input.messages, toolResults);
   const completionContract: ConversationProviderEvidence["completion_contract"] = humanInputActionIds.length

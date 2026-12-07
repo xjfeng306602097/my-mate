@@ -69,6 +69,13 @@ export function installLink({ paired, lost }) {
           context.drawImage(video, 0, 0, canvas.width, canvas.height);
           const image = context.getImageData(0, 0, canvas.width, canvas.height);
           const code = read(image.data, image.width, image.height, { inversionAttempts: "dontInvert" });
+          if (code?.data.startsWith("https://") && /#mymate-pair-[A-Za-z0-9_-]{43}$/u.test(code.data)) {
+            stopScan();
+            if (typeof android.openHttpsPairing !== "function") status("请更新 Android 版 My Mate 后再扫码。");
+            else if (!android.openHttpsPairing(code.data)) status("公网配对地址无效，请在电脑上重新生成二维码。");
+            else status("已扫码，正在连接电脑…");
+            return;
+          }
           if (code?.data.startsWith("mymate-phone:")) {
             stopScan(); status("已扫码，正在连接电脑…");
             try { await transport.pair(code.data); await rejoin(); }

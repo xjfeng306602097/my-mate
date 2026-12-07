@@ -1,10 +1,10 @@
 // Dependency readiness and node execution helpers for scheduling.
-import { getAgentTask } from "./agent-orchestration-store.js";
+import { getAgentTask, listAgentResults } from "./agent-orchestration-store.js";
 import { appendAgentDagEvent } from "./agent-dag-event-store.js";
 import { captureAgentDagEvidence } from "./agent-dag-evidence-store.js";
 import type { AgentDagEventRecord, AgentDagEventType, AgentDagNode, AgentDagRecord, AgentDependencyResultBundle, AgentTaskRecord } from "./types.js";
 import { isPlainObject } from "./utils.js";
-import { dependencyResultContentDigest } from "./dependency-result-content.js";
+import { dependencyResultContentDigest, dependencyResultFieldDigest, dependencySummaryDuplicatePath } from "./dependency-result-content.js";
 import { runtimeNodeStatePath } from "./dag-definition-runtime-adapter.js";
 import { type AgentTurnDispatcher } from "./agent-turn-dispatcher.js";
 import { activeLeaseFence } from "./agent-dag-runtime-shared.js";
@@ -106,17 +106,49 @@ export function unsupportedDependencyReaderNodeIds(dag: AgentDagRecord, dispatch
  * A compacted field instead points at the Control Plane page reader, which is
  * intentionally unavailable across this execution boundary.
  */
-export function workerDependencyBundleValidationError(bundle: AgentDependencyResultBundle): string | null {
+export function workerDependencyBundleValidationError(
+  bundle: AgentDependencyResultBundle,
+  dag?: AgentDagRecord,
+  consumerNode?: AgentDagNode,
+): string | null {
   if (bundle.schema_version !== 1 || !bundle.dag_id || !Number.isInteger(bundle.state_revision) || !Array.isArray(bundle.dependencies)) {
     return "invalid_bundle";
   }
+  const permitsPartialBranches = consumerNode?.join_policy === "quorum" || consumerNode?.join_policy === "any";
   for (const dependency of bundle.dependencies) {
     if (dependency.result === null || dependency.result === undefined) {
       if (dependency.node_status === "skipped" && dependency.result_binding == null) continue;
+      if (
+        permitsPartialBranches &&
+        dependency.result_binding == null &&
+        (dependency.node_status === "failed" || dependency.node_status === "cancelled" || dependency.node_status === "blocked" || dependency.node_status === "queued" || dependency.node_status === "running")
+      ) {
+        continue;
+      }
       return "malformed_dependency";
     }
     if (typeof dependency.node_id !== "string" || !dependency.node_id) return "malformed_dependency";
-    const result = dependency.result;
+    let result = dependency.result;
+    const producer = dag?.dag_id === bundle.dag_id ? dag.nodes.find(node => node.node_id === dependency.node_id) : undefined;
+    // Control nodes hand off DAG-owned values. Compare the exact frozen
+    // payload before accepting an entry without an Agent result binding.
+    if (producer && !requiresAgentExecution(producer) && !dependency.result_binding && producer.status === dependency.node_status) {
+      const expected = producer.kind === "human_gate" && producer.metadata.gate_status
+        ? { status: producer.status, typed_output: { gate_id: producer.metadata.gate_id, gate_status: producer.metadata.gate_status, response: producer.metadata.gate_response || {} }, artifact_refs: [], evidence_refs: [`agent-dag-gate:${producer.metadata.gate_id}`] }
+        : producer.metadata.control_output ? { status: producer.status, typed_output: producer.metadata.control_output, artifact_refs: [], evidence_refs: [] } : null;
+      if (expected && dependencyResultFieldDigest(result) === dependencyResultFieldDigest(expected)) continue;
+    }
+    // Validate a duplicate marker against the original result, keeping the
+    // bounded representation sent to the model unchanged.
+    if (producer && dependency.result_binding && isPlainObject(result.summary) && isPlainObject(result.summary.duplicate_of)) {
+      const marker = result.summary;
+      const original = listAgentResults(producer.task_id).find(item => item.result_id === dependency.result_binding!.result_id);
+      const duplicatePath = original && dependencySummaryDuplicatePath(original.summary, result.typed_output);
+      if (original && duplicatePath && marker.content_digest === dependencyResultFieldDigest(original.summary) &&
+          dependencyResultFieldDigest(marker.duplicate_of) === dependencyResultFieldDigest({ field: "typed_output", path: duplicatePath })) {
+        result = { ...result, summary: original.summary };
+      }
+    }
     if (typeof result === "object" && !Array.isArray(result) && [result.summary, result.typed_output].some((field) =>
       Boolean(field && typeof field === "object" && !Array.isArray(field) &&
         ((field as Record<string, unknown>).truncated === true || typeof (field as Record<string, unknown>).content_ref === "string")))) {
@@ -143,7 +175,7 @@ export function workerDependencyBundleValidationError(bundle: AgentDependencyRes
       resultRecord.content_digest !== dependencyResultContentDigest(result.summary, result.typed_output)) {
       return "binding_mismatch";
     }
-    if (result.evidence_refs_truncated === true || resultRecord.artifact_refs_manifest !== undefined ||
+    if (result.evidence_refs_truncated === true || resultRecord.artifact_refs_manifest !== undefined || resultRecord.sources_manifest !== undefined ||
       !Array.isArray(result.artifact_refs) || !Array.isArray(result.evidence_refs) ||
       result.artifact_refs.some((artifact) => isPlainObject(artifact) && isPlainObject(artifact.metadata) && artifact.metadata.truncated === true)) {
       return "unresolved_compacted_reference";

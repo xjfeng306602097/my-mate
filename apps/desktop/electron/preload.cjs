@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 const desktopApi = Object.freeze({
   getHostInfo: () => ipcRenderer.invoke("my-mate:host:info"),
+  discoverLocalAgents: () => ipcRenderer.invoke("my-mate:local-agents:discover"),
   getServiceStatus: () => ipcRenderer.invoke("my-mate:services:status"),
   restartServices: () => ipcRenderer.invoke("my-mate:services:restart"),
   remote: Object.freeze({ control: (request) => ipcRenderer.invoke("my-mate:remote:control", request) }),
@@ -42,6 +43,9 @@ const desktopApi = Object.freeze({
     configure: (request) => ipcRenderer.invoke("my-mate:mcp:configure", request),
     control: (request) => ipcRenderer.invoke("my-mate:mcp:control", request),
   }),
+  plugins: Object.freeze({
+    manage: (request) => ipcRenderer.invoke("my-mate:plugins:manage", request),
+  }),
   workspace: Object.freeze({
     get: () => ipcRenderer.invoke("my-mate:workspace:get"),
     projects: (request) => ipcRenderer.invoke("my-mate:workspace:projects", request),
@@ -56,6 +60,7 @@ const desktopApi = Object.freeze({
     authorize: (request) => ipcRenderer.invoke("my-mate:workspace:authorize", request),
     revoke: (request) => ipcRenderer.invoke("my-mate:workspace:revoke", request),
     applyChangeSet: (request) => ipcRenderer.invoke("my-mate:workspace:apply-change-set", request),
+    publishPullRequest: (request) => ipcRenderer.invoke("my-mate:workspace:publish-pull-request", request),
     openExternal: (request) => ipcRenderer.invoke("my-mate:workspace:open-external", request),
     preview: (request) => ipcRenderer.invoke("my-mate:workspace:preview", request),
   }),

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { createServer } from "node:http";
 import { buildAgentHarnessResult } from "../src/harness/agent-result.js";
 import { runRuntimeWorkerJob } from "../src/worker-runtime.js";
 import { setClaudeAgentSdkQueryForTest } from "../src/harness/claude-agent-sdk.js";
@@ -151,6 +152,15 @@ test("Claude MCP publishes real bridge schemas, delivers results and enforces bu
           assert.equal((listed.tools as Array<{ inputSchema: { properties: Record<string, unknown> } }>).length, manifest.capabilities.length);
           assert.ok((listed.tools as Array<{ inputSchema: { properties: Record<string, unknown> } }>)[0]!.inputSchema.properties.url);
           assert.equal((await request(20, "tools/call", { name: "browser_snapshot", arguments: {} })).isError, true);
+          if (budget) {
+            const nativeHook = params.options?.hooks?.PreToolUse?.[0]?.hooks[0];
+            assert.ok(nativeHook);
+            assert.deepEqual(await nativeHook({
+              hook_event_name: "PreToolUse", tool_name: "mcp__conversation__browser_navigate",
+              tool_input: { url: "https://example.com" }, tool_use_id: "sdk-browser",
+              session_id: "fixture", transcript_path: "", cwd: root,
+            }, "sdk-browser", { signal: new AbortController().signal }), {});
+          }
           const first = await request(3, "tools/call", { name: "browser_navigate", arguments: { url: "https://example.com" } });
           assert.equal(first.isError, disconnected);
           if (disconnected) assert.equal(params.options?.abortController?.signal.aborted, true);
@@ -477,6 +487,8 @@ test("native harnesses enforce exhausted budgets without rejecting remaining bud
 
     const remaining = buildJob();
     remaining.harness.agent_runtime = "claude-sdk";
+    remaining.provision.env.ANTHROPIC_BASE_URL = "https://fixture.invalid/anthropic";
+    remaining.provision.env.MY_MATE_CLAUDE_CODE_EXECUTABLE = "";
     (remaining.envelope.input_payload as Record<string, unknown>).max_tool_rounds = 2;
     (remaining.envelope.input_payload as Record<string, unknown>).accumulated_tool_rounds = 1;
     const result = await runRuntimeWorkerJob(remaining);
@@ -485,39 +497,121 @@ test("native harnesses enforce exhausted budgets without rejecting remaining bud
     assert.ok(terminal && "report" in terminal);
     assert.equal(terminal.report.terminal_outcome, "incomplete");
     assert.equal(queryInvoked, true);
+
+    queryInvoked = false;
+    remaining.provision.env.MY_MATE_CLAUDE_CODE_EXECUTABLE = "C:/configured/claude.exe";
+    await assert.rejects(runRuntimeWorkerJob(remaining), { code: "runtime_worker_tool_budget_requires_direct_boundary" });
+    remaining.provision.env.MY_MATE_CLAUDE_CODE_EXECUTABLE = "";
+    remaining.provision.env.ANTHROPIC_BASE_URL = "https://api.anthropic.com/";
+    await assert.rejects(runRuntimeWorkerJob(remaining), { code: "runtime_worker_tool_budget_requires_direct_boundary" });
+    remaining.provision.env.MY_MATE_CLAUDE_HARNESS = "command";
+    await assert.rejects(runRuntimeWorkerJob(remaining), { code: "runtime_worker_tool_budget_requires_direct_boundary" });
+    assert.equal(queryInvoked, false);
   } finally {
     setClaudeAgentSdkQueryForTest(null);
   }
 });
 
-test("Claude native budget admission denies the second tool before execution", async () => {
-  let canUseTool: ((name: string, input: Record<string, unknown>, options: { toolUseID: string; signal: AbortSignal }) => Promise<{ behavior: string; interrupt?: boolean }>) | null = null;
-  setClaudeAgentSdkQueryForTest(((params) => {
-    canUseTool = (params.options as { canUseTool?: typeof canUseTool }).canUseTool || null;
-    return (async function* () {
-      yield { type: "assistant", message: { content: [{ type: "text", text: "bounded result" }] } };
-      yield { type: "result", subtype: "success", result: "bounded result" };
-    })();
-  }) as Parameters<typeof setClaudeAgentSdkQueryForTest>[0]);
-  const previousKey = process.env.ANTHROPIC_API_KEY;
-  process.env.ANTHROPIC_API_KEY = "fixture-claude-key";
+for (const runtime of ["claude-sdk", "glm"] as const) test(`bundled Claude Code enforces the ${runtime} tool budget for allowed native tools`, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-claude-budget-"));
+  const first = path.join(root, "first.txt");
+  const second = path.join(root, "second.txt");
+  fs.writeFileSync(first, "first-tool-ran");
+  fs.writeFileSync(second, "second-tool-ran");
+  const intent = "Fixture tool budget acceptance.";
+  const requests: Array<{ messages: unknown[]; tools: Array<{ name: string }> }> = [];
+  const server = createServer(async (request, response) => {
+    if (!request.url?.startsWith("/v1/messages")) {
+      response.writeHead(404).end();
+      return;
+    }
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const payload = JSON.parse(body);
+    if (!payload.stream) {
+      response.writeHead(200, { "Content-Type": "application/json" });
+      response.end(JSON.stringify({ id: "msg_auxiliary", type: "message", role: "assistant", model: payload.model, content: [{ type: "text", text: "Fixture" }], stop_reason: "end_turn", stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }));
+      return;
+    }
+    const isMainTurn = JSON.stringify(payload.messages[0]).includes(intent);
+    if (isMainTurn) requests.push(payload);
+    const turn = isMainTurn ? requests.length : 3;
+    const content = turn < 3
+      ? { type: "tool_use", id: `toolu_fixture_${turn}`, name: "Read", input: {} }
+      : { type: "text", text: "" };
+    const events = [
+      { type: "message_start", message: { id: `msg_fixture_${turn}`, type: "message", role: "assistant", model: "claude-sonnet-4-5-20250929", content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 } } },
+      ...(turn === 1 ? [
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Partial fixture output." } },
+        { type: "content_block_stop", index: 0 },
+      ] : []),
+      { type: "content_block_start", index: turn === 1 ? 1 : 0, content_block: content },
+      { type: "content_block_delta", index: turn === 1 ? 1 : 0, delta: turn < 3
+        ? { type: "input_json_delta", partial_json: JSON.stringify({ file_path: turn === 1 ? first : second }) }
+        : { type: "text_delta", text: "Fixture complete." } },
+      { type: "content_block_stop", index: turn === 1 ? 1 : 0 },
+      { type: "message_delta", delta: { stop_reason: turn < 3 ? "tool_use" : "end_turn", stop_sequence: null }, usage: { output_tokens: 10 } },
+      { type: "message_stop" },
+    ];
+    response.writeHead(200, { "Content-Type": "text/event-stream" });
+    response.end(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
     const job = buildJob();
-    job.harness.agent_runtime = "claude-sdk";
+    job.envelope.intent = intent;
+    job.harness.agent_runtime = runtime;
+    job.harness.runtime_agent_ref = runtime === "glm" ? "glm-5.2" : "claude-sonnet-4-5-20250929";
+    job.harness.allowed_tools = ["Read"];
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    job.provision.env = {
+      MY_MATE_WORKSPACE: root,
+      MY_MATE_CLAUDE_HARNESS: "agent-sdk",
+      MY_MATE_GLM_HARNESS: "agent-sdk",
+      MY_MATE_CLAUDE_CODE_EXECUTABLE: "",
+      MY_MATE_AGENT_MAX_TURNS: "4",
+      MY_MATE_AGENT_SDK_TIMEOUT_MS: "15000",
+      CLAUDE_CONFIG_DIR: root,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      CLAUDE_CODE_USE_BEDROCK: "0",
+      CLAUDE_CODE_USE_VERTEX: "0",
+      CLAUDE_CODE_USE_FOUNDRY: "0",
+      CLAUDE_CODE_OAUTH_TOKEN: "",
+      ANTHROPIC_AUTH_TOKEN: "",
+      NO_PROXY: "127.0.0.1",
+      ...(runtime === "glm"
+        ? { GLM_API_KEY: "fixture-key", MY_MATE_GLM_ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` }
+        : { ANTHROPIC_API_KEY: "fixture-key", ANTHROPIC_BASE_URL: `http://127.0.0.1:${address.port}` }),
+    };
     (job.envelope.input_payload as Record<string, unknown>).max_tool_rounds = 1;
-    (job.envelope.input_payload as Record<string, unknown>).accumulated_tool_rounds = 0;
-    await runRuntimeWorkerJob(job);
-    if (typeof canUseTool !== "function") throw new Error("Claude SDK did not expose pre-tool admission callback.");
-    const admission = canUseTool as unknown as (name: string, input: Record<string, unknown>, options: { toolUseID: string; signal: AbortSignal }) => Promise<{ behavior: string; interrupt?: boolean }>;
-    const first = await admission("Bash", { command: "first" }, { toolUseID: "tool-1", signal: new AbortController().signal });
-    const second = await admission("Bash", { command: "second" }, { toolUseID: "tool-2", signal: new AbortController().signal });
-    assert.equal(first.behavior, "allow");
-    assert.equal(second.behavior, "deny");
-    assert.equal(second.interrupt, true);
+    await assert.rejects(runRuntimeWorkerJob(job), { code: "runtime_worker_tool_budget_exhausted" });
+    assert.equal(requests.length, 3);
+    assert.ok(requests[0]?.tools.some(tool => tool.name === "Read"));
+    const conversation = JSON.stringify(requests.map(request => request.messages));
+    assert.match(conversation, /first-tool-ran/);
+    assert.match(conversation, /Runtime Worker tool-round budget exhausted before this tool could execute/);
+    assert.doesNotMatch(conversation, /second-tool-ran/);
+    if (runtime === "claude-sdk") {
+      requests.length = 0;
+      job.provision.env.MY_MATE_AGENT_MAX_TURNS = "1";
+      const result = await runRuntimeWorkerJob(job);
+      const terminal = result.events.at(-1);
+      assert.equal(terminal?.kind, "worker.failed");
+      assert.ok(terminal && "report" in terminal);
+      assert.equal(terminal.report.terminal_outcome, "incomplete");
+      assert.ok(terminal.report.artifacts.some(artifact => artifact.type === "agent_output"));
+      assert.ok(result.evidence.some(event => event.kind === "model_text" && event.summary === "Partial fixture output."));
+      assert.ok(result.evidence.some(event => event.kind === "model_turn" &&
+        (event.inline_payload as { subtype?: string }).subtype === "error_max_turns"));
+      assert.equal(result.events.some(event => event.kind === "worker.handoff"), false);
+    }
   } finally {
-    setClaudeAgentSdkQueryForTest(null);
-    if (previousKey === undefined) delete process.env.ANTHROPIC_API_KEY;
-    else process.env.ANTHROPIC_API_KEY = previousKey;
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    assert.ok(path.resolve(root).startsWith(path.resolve(os.tmpdir()) + path.sep));
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 

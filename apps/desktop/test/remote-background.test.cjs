@@ -27,9 +27,11 @@ test("phone management IPC requires the trusted Studio sender and never accepts 
   vm.runInNewContext(ipc, { ipcMain: { handle: (_name, callback) => { handler = callback; } },
     assertTrustedSender: event => { if (!event.trusted) throw new Error("Untrusted sender"); },
     remoteAccessHost: { status: () => ({ enabled: false }), configure: async input => calls.push(input), issuePairing: () => ({ code: "test-only" }), revoke: id => calls.push(id) },
-    desktopPhoneLink: null, syncRemoteBackground: () => calls.push("sync"), app: { isPackaged: false } });
+    desktopPhoneLink: null, phoneAccessStatus: () => ({ enabled: false }), syncRemoteBackground: () => calls.push("sync"), app: { isPackaged: false } });
   await assert.rejects(handler({}, { action: "pair" }), /Untrusted/); assert.deepEqual(calls, []);
   await assert.rejects(handler({}, { action: "qr" }), /Untrusted/);
+  await assert.rejects(handler({}, { action: "qr-lan", address: "192.168.0.1" }), /Untrusted/);
+  await assert.rejects(handler({}, { action: "qr-https" }), /Untrusted/);
   await assert.rejects(handler({ trusted: true }, { action: "unknown" }), /Unknown/);
   await handler({ trusted: true }, { action: "configure", enabled: true, publicOrigin: "https://pc.example.ts.net", apiKey: "ignored" });
   assert.equal(JSON.stringify(calls[0]), JSON.stringify({ enabled: true, publicOrigin: "https://pc.example.ts.net" })); assert.equal(calls[1], "sync");

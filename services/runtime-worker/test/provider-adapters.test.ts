@@ -117,6 +117,32 @@ test("provider adapters expose one normalized terminal outcome vocabulary", () =
   assert.equal(normalizeTerminalOutcome("provider-unknown"), null);
 });
 
+test("Claude and Kimi preserve partial output and fail closed on unknown terminal statuses", () => {
+  for (const [runtime, record, expected] of [
+    ["claude-sdk", { type: "result", subtype: "error_max_turns", is_error: false }, "incomplete"],
+    ["claude-sdk", { type: "result", subtype: "error_max_budget_usd", is_error: false }, "incomplete"],
+    ["claude-sdk", { type: "result", subtype: "error_during_execution", is_error: false, errors: ["Provider error details"] }, "failed"],
+    ["claude-sdk", { type: "result", subtype: "error_max_structured_output_retries", is_error: false }, "failed"],
+    ["claude-sdk", { type: "result", subtype: "provider_unknown", is_error: false }, "incomplete"],
+    ["claude-sdk", { type: "result" }, "completed"],
+    ["kimi", { type: "TurnEnd" }, "completed"],
+    ["kimi", { type: "done", outcome: "interrupted" }, "cancelled"],
+    ["kimi", { type: "turn_complete", status: "provider_unknown" }, "incomplete"],
+  ] as const) {
+    const adapter = createProviderAdapterSession(runtime)!;
+    const prefix = runtime === "claude-sdk"
+      ? { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "partial answer" } } }
+      : { type: "text", text: "partial answer" };
+    adapter.ingest(prefix);
+    const events = adapter.ingest({ ...record, usage: { input_tokens: 8, output_tokens: 1 } });
+    assert.equal(adapter.getTerminalOutcome(), expected, JSON.stringify(record));
+    assert.equal(adapter.getOutputText(), "partial answer");
+    assert.ok(events.some(event => event.kind === "usage"));
+    assert.equal(events.some(event => event.kind === "error"), expected === "failed");
+    if ("errors" in record) assert.equal(events.find(event => event.kind === "error")?.summary, record.errors[0]);
+  }
+});
+
 test("Kimi ACP accepts known terminal aliases once and ignores nonterminal tool updates", () => {
   const adapter = createProviderAdapterSession("kimi");
   assert.ok(adapter);

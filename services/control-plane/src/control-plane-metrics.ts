@@ -83,6 +83,30 @@ export class ControlPlaneMetrics {
     this.increment("my_mate_provider_retries_total", "Provider fallback retries attempted by the Control Plane.", { reason });
   }
 
+  recordWebSearchOutcome(provider: string, status: string): void {
+    this.increment("my_mate_web_search_outcomes_total", "Web search provider attempt outcomes.", { provider, status });
+  }
+
+  recordWebRelayThrottled(bucket: string): void {
+    this.increment("my_mate_web_relay_throttled_total", "Web fetches paced by the shared relay host token bucket.", { host: bucket });
+  }
+
+  recordWebFakeIpDetection(): void {
+    this.increment("my_mate_web_fake_ip_detections_total", "Public web lookups intercepted by a proxy Fake-IP (198.18.0.0/15).");
+  }
+
+  recordProviderTokenUsage(input: { input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null }): void {
+    if (typeof input.input_tokens === "number" && input.input_tokens > 0) {
+      this.increment("my_mate_provider_input_tokens_total", "Cumulative Provider input tokens observed by the Control Plane.", {}, input.input_tokens);
+    }
+    if (typeof input.output_tokens === "number" && input.output_tokens > 0) {
+      this.increment("my_mate_provider_output_tokens_total", "Cumulative Provider output tokens observed by the Control Plane.", {}, input.output_tokens);
+    }
+    if (typeof input.cache_read_tokens === "number" && input.cache_read_tokens > 0) {
+      this.increment("my_mate_provider_cache_read_tokens_total", "Cumulative Provider prompt cache read tokens observed by the Control Plane.", {}, input.cache_read_tokens);
+    }
+  }
+
   observeHttpRequest(input: { method: string; route: string; status: number; durationSeconds: number }): void {
     const labels = {
       method: input.method.toUpperCase(),
@@ -179,6 +203,10 @@ export function recordDagLeaseConflict(): void { activeMetrics.recordDagLeaseCon
 export function recordDagRetry(reason: "provider_timeout" | "provider_network" | "provider_server" | "other"): void { activeMetrics.recordDagRetry(reason); }
 export function recordProviderFailure(reason: "provider_timeout" | "provider_network" | "provider_server" | "other"): void { activeMetrics.recordProviderFailure(reason); }
 export function recordProviderRetry(reason: "provider_timeout" | "provider_network" | "provider_server" | "other"): void { activeMetrics.recordProviderRetry(reason); }
+export function recordWebSearchOutcome(provider: string, status: string): void { activeMetrics.recordWebSearchOutcome(provider, status); }
+export function recordWebRelayThrottled(bucket: string): void { activeMetrics.recordWebRelayThrottled(bucket); }
+export function recordWebFakeIpDetection(): void { activeMetrics.recordWebFakeIpDetection(); }
+export function recordProviderTokenUsage(input: { input_tokens?: number | null; output_tokens?: number | null; cache_read_tokens?: number | null }): void { activeMetrics.recordProviderTokenUsage(input); }
 export function getControlPlaneMetrics(): ControlPlaneMetrics { return activeMetrics; }
 
 export function registerControlPlaneMetrics(app: Express, metrics = defaultMetrics): ControlPlaneMetrics {

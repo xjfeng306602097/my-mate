@@ -7,13 +7,15 @@ import { listSessionDagProposals } from "../dag-proposal-store.js";
 import { listHumanInputs } from "../human-input-store.js";
 import { listSessionMessages, saveSessionMessage } from "../session-message-store.js";
 import { listConversationActions } from "../conversation-action-store.js";
-import { runJsonStorageTransaction } from "../storage-backend.js";
+import { getSessionListRevision, runJsonStorageTransaction } from "../storage-backend.js";
+import { getActiveWorkspaceId } from "../request-security.js";
 import { looksLikeClarificationRequest } from "../conversation-provider.js";
 import { getLatestTaskCheckpoint, transitionTaskCheckpoint } from "../task-checkpoint-store.js";
 import { getSession, listSessions, saveSession } from "../session-store.js";
 import { getRun } from "../run-store.js";
 import { getRunRouteOrLegacy } from "../run-route-store.js";
 import { projectSessionAgentDagStatus } from "../agent-dag-session-status.js";
+import { planPartialDeliveryRepair } from "../agent-dag-state-edit-store.js";
 import { getAgentDag, listAgentDagGates, listAgentDags } from "../agent-orchestration-store.js";
 import type { MissionListItem, MissionRouteSummary, MissionView, SessionRecord, SessionStatus } from "../types.js";
 import { isPlainObject, nowIso } from "../utils.js";
@@ -228,8 +230,8 @@ export function buildSessionSummary(sessionId: string) {
     active_run_ids: activeRunIds,
   };
   const metadata = getSessionMetadataObject(summarySession);
-  const workspaceState = buildSessionWorkspaceState(sessionId, summarySession);
   const threadMessages = buildSessionThreadMessages(sessionId);
+  const workspaceState = buildSessionWorkspaceState(sessionId, summarySession, threadMessages);
   const missionProjection = buildMaterializedMissionProjection({
     session: summarySession,
     messages: threadMessages,
@@ -291,7 +293,8 @@ export function buildMissionListItem(
   if (!session) {
     return null;
   }
-  const acceptancePending = hasCurrentAgentDagAcceptancePending(getSession(sessionId) || session);
+  const persisted = getSession(sessionId) || session;
+  const acceptancePending = hasCurrentAgentDagAcceptancePending(persisted);
   const displayStatus = acceptancePending || session.status === "completed" && session.mission_spec_contract?.status === "waiting_human"
     ? "waiting_human"
     : session.status;
@@ -314,6 +317,9 @@ export function buildMissionListItem(
     active_run_ids: session.active_run_ids,
     message_count: session.message_count,
     agent_dag_acceptance_pending: acceptancePending,
+    agent_dag_partial_delivery: hasCurrentPartialAgentDagDelivery(persisted),
+    agent_dag_missing_input_count: currentPartialDeliveryMissingInputCount(persisted),
+    agent_dag_research_coverage: currentPartialDeliveryResearchCoverage(persisted),
     workspace_change_review_pending: session.status === "waiting_human"
       && getSessionMetadataObject(session).latest_orchestrator_intent === "workspace_change_review",
     mission_projection: {
@@ -514,12 +520,33 @@ export function sessionMatchesFilters(
   return true;
 }
 
-export function listSessionSummaries(filters: SessionListFilters): SessionSummaryProjection[] {
-  return listSessions()
-    .filter((session) => sessionMatchesVisibility(session, filters))
-    .map((session) => buildSessionSummary(session.session_id))
-    .filter((session): session is SessionSummaryProjection => !!session)
-    .filter((session) => sessionMatchesFilters(session, filters));
+// Parsing every Session record costs ~1 s on a long-lived profile; reuse it until
+// a Session is written. The age cap covers writers in other processes.
+let recordCache: { revision: number; at: number; workspace: string; records: SessionRecord[] } | null = null;
+function recordsForSummaries(): SessionRecord[] {
+  const revision = getSessionListRevision();
+  const workspace = getActiveWorkspaceId() || "";
+  if (recordCache && recordCache.revision === revision && recordCache.workspace === workspace && Date.now() - recordCache.at < 5_000) return recordCache.records;
+  const records = listSessions();
+  recordCache = { revision: getSessionListRevision(), at: Date.now(), workspace, records };
+  return records;
+}
+
+/**
+ * Records are ordered newest first, so a bounded caller stops building the
+ * (expensive) per-Session summary as soon as it has enough matches instead of
+ * materializing the whole inventory and slicing afterwards.
+ */
+export function listSessionSummaries(filters: SessionListFilters, options: { limit?: number } = {}): SessionSummaryProjection[] {
+  const limit = Number.isInteger(options.limit) && Number(options.limit) > 0 ? Number(options.limit) : Infinity;
+  const result: SessionSummaryProjection[] = [];
+  for (const record of recordsForSummaries()) {
+    if (result.length >= limit) break;
+    if (!sessionMatchesVisibility(record, filters)) continue;
+    const summary = buildSessionSummary(record.session_id);
+    if (summary && sessionMatchesFilters(summary, filters)) result.push(summary);
+  }
+  return result;
 }
 
 export function hasCurrentAgentDagAcceptancePending(session: SessionRecord): boolean {
@@ -535,6 +562,29 @@ export function hasCurrentAgentDagAcceptancePending(session: SessionRecord): boo
   ) return false;
   const dag = getAgentDag(session.workspace_id || "default", currentDagId);
   return dag?.session_id === session.session_id && dag.status === "completed";
+}
+
+export function hasCurrentPartialAgentDagDelivery(session: SessionRecord): boolean {
+  const metadata = getSessionMetadataObject(session);
+  const delivery = metadata.agent_dag_delivery;
+  return session.status === "completed" && isPlainObject(delivery) &&
+    typeof metadata.latest_agent_dag_id === "string" && delivery.dag_id === metadata.latest_agent_dag_id &&
+    delivery.status === "partial" && delivery.partial_accepted === true;
+}
+
+export function currentPartialDeliveryMissingInputCount(session: SessionRecord): number {
+  if (!hasCurrentPartialAgentDagDelivery(session)) return 0;
+  const dag = getAgentDag(session.workspace_id || "default", String(session.metadata.latest_agent_dag_id));
+  return dag?.session_id === session.session_id ? planPartialDeliveryRepair(dag)?.paths.length || 0 : 0;
+}
+
+export function currentPartialDeliveryResearchCoverage(session: SessionRecord): { verified: number; total: number } | undefined {
+  if (!hasCurrentPartialAgentDagDelivery(session)) return;
+  const delivery = session.metadata.agent_dag_delivery;
+  const coverage = isPlainObject(delivery) ? delivery.research_coverage : null;
+  if (isPlainObject(coverage) && typeof coverage.verified === "number" && typeof coverage.total === "number") {
+    return { verified: coverage.verified, total: coverage.total };
+  }
 }
 
 export function compactPresentationSession(session: SessionRecord): { session: SessionSummaryProjection | SessionRecord; acceptancePending: boolean } {

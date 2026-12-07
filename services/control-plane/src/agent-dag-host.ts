@@ -11,6 +11,7 @@ export type AgentDagRunnerOptions = {
   turnHandler: TurnHandler;
   /** Optional execution boundary adapter; defaults to the in-process Control Plane adapter. */
   turnDispatcher?: AgentTurnDispatcher;
+  workerTurnDispatcher?: AgentTurnDispatcher;
   /**
    * Production callers set this to prevent a missing Worker adapter from
    * silently selecting the in-process compatibility dispatcher.
@@ -38,6 +39,8 @@ export type AgentDagRunnerOptions = {
    * rewritten to the Workspace-owning Session before invocation.
    */
   desktopCapabilityHandler?: (request: ConversationDesktopCapabilityRequest, signal?: AbortSignal) => void | Promise<void>;
+  /** Optional preflight check for the sandboxed Artifact Worker before dispatching artifact-producing DAGs. */
+  checkArtifactWorkerAvailability?: () => Promise<void>;
   /** Receives errors from asynchronous resume requests that callers cannot await. */
   onError?: (error: unknown, input: { workspaceId: string; dagId: string }) => void;
   ownerId?: string;
@@ -59,6 +62,7 @@ export interface AgentDagRunnerHost {
   readonly leaseTtlMs: number;
   readonly turnDispatcher: AgentTurnDispatcher;
   readonly running: Set<string>;
+  readonly activeDags: Map<string, AgentDagRecord>;
   readonly wakeups: Map<string, () => void>;
   readonly pendingWakeups: Set<string>;
   readonly controllers: Map<string, AbortController>;

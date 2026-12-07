@@ -11,7 +11,7 @@ const port = Number(option("--port", "9236"));
 const output = path.resolve("output/task-activity-ui", new Date().toISOString().replaceAll(":", "-"));
 await mkdir(output, { recursive: true });
 const evidence = { scope: "Production Web UI, existing session, read-only browser interactions; no model execution", session, output, errors: [], blockedWrites: [], historyRequests: [] };
-const browser = spawn(option("--browser", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"), ["--headless=new", "--disable-gpu", "--remote-debugging-port=" + port, "--window-size=1540,1000", "--user-data-dir=" + path.join(output, "edge"), "about:blank"], { stdio: "ignore", windowsHide: true });
+const browser = spawn(option("--browser", "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe"), ["--headless=new", "--disable-gpu", "--lang=en-US", "--accept-lang=en-US", "--remote-debugging-port=" + port, "--window-size=1540,1000", "--user-data-dir=" + path.join(output, "edge"), "about:blank"], { stdio: "ignore", windowsHide: true });
 const pending = new Map();
 let socket;
 let nextId = 0;

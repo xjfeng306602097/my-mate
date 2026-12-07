@@ -18,6 +18,9 @@ import { registerSessionSandboxRoutes } from "./session-sandbox-routes.js";
 import { paginateDescendingRecords } from "../storage-list-pagination.js";
 import { listRuntimeWorkspaceChangeSets, getRuntimeWorkspaceChangeSet, applyRuntimeWorkspaceChangeSet, rejectRuntimeWorkspaceChangeSet } from "../runtime/workspace-change-set.js";
 import { conversationChangeSetUpdating, reconcileConversationWorkspaceOperation } from "../conversation-coding-workspace.js";
+import { publishTaskPullRequest, taskPullRequestPreview, taskReviewedChangesDigest } from "../task-pull-request.js";
+import { acquireConversationTurnLease, getConversationTurnLease, isConversationTurnLeaseActive, releaseConversationTurnLease } from "../conversation-turn-lease-store.js";
+import { sessionHasUnfinishedAgentDag } from "../agent-dag-session-status.js";
 import { getRun, saveRun } from "../run-store.js";
 import { isPlainObject, nowIso } from "../utils.js";
 import { resolveConversationArtifactChangeSet } from "../conversation-artifact-review.js";
@@ -63,6 +66,130 @@ export function registerApprovalChangeSetRoutes(app: Express, dependencies: Appr
     notifyRuntimeNodeAction,
   } = dependencies;
 
+  type ResolvedChangeSet = NonNullable<ReturnType<typeof getRuntimeWorkspaceChangeSet>>;
+  /**
+   * Every Change Set resolution (Desktop apply, server apply, reject) settles
+   * the linked Task the same way. A Task that still owns an unfinished Agent
+   * DAG keeps its DAG-managed status, and a Task with an active turn keeps the
+   * status that turn will write; only metadata is refreshed in those cases.
+   */
+  const settleLinkedSessionsAfterChangeSet = (input: {
+    changeSet: ResolvedChangeSet;
+    outcome: "applied" | "rejected";
+    resolvedAt: string;
+    comment?: string;
+  }) => {
+    const { changeSet, outcome } = input;
+    const run = getRun(changeSet.run_id);
+    const linkedSessionIds = changeSet.session_id
+      ? [changeSet.session_id]
+      : run
+        ? getSessionIdsLinkedToRun(run.run_id)
+        : [];
+    for (const sessionId of linkedSessionIds) {
+      const linkedSession = getSession(sessionId);
+      if (!linkedSession) continue;
+      if (changeSet.session_id !== sessionId && linkedSession.metadata?.latest_workspace_change_set_id !== changeSet.change_set_id) continue;
+      const metadata = getSessionMetadataObject(linkedSession);
+      const existingRouteState = isPlainObject(metadata.mission_route_state)
+        ? metadata.mission_route_state
+        : {};
+      const existingTemplateId =
+        typeof existingRouteState.selected_template_id === "string" &&
+        existingRouteState.selected_template_id.trim() &&
+        existingRouteState.selected_template_id !== "conversation-direct"
+          ? existingRouteState.selected_template_id
+          : null;
+      const pendingArtifactReviews = listSessionAttachments(sessionId).filter((attachment) =>
+        attachment.kind === "generated_output" &&
+        attachment.metadata?.publication_status === "pending_review");
+      const missingArtifactNames = metadataStringList(linkedSession, "missing_artifact_names");
+      const liveAgentDag = sessionHasUnfinishedAgentDag(linkedSession);
+      const turnActive = isConversationTurnLeaseActive(getConversationTurnLease(linkedSession.workspace_id || "default", sessionId));
+      const ownsStatus = !liveAgentDag && !turnActive;
+      if (ownsStatus && !["failed", "cancelled"].includes(linkedSession.status)) {
+        linkedSession.status = pendingArtifactReviews.length || missingArtifactNames.length
+          ? "waiting_human"
+          : "completed";
+      }
+      const artifactChangeSet = changeSet.origin === "artifact";
+      const applied = outcome === "applied";
+      const fileCount = changeSet.changes.length;
+      linkedSession.metadata = {
+        ...metadata,
+        pending_decision: pendingArtifactReviews.length
+          ? `Review and save the remaining generated files: ${pendingArtifactReviews.map((item) => item.name).join(", ")}.`
+          : missingArtifactNames.length
+            ? `Complete the remaining requested files: ${missingArtifactNames.join(", ")}.`
+            : ownsStatus ? null : metadata.pending_decision ?? null,
+        pending_artifact_review_names: pendingArtifactReviews.map((item) => item.name),
+        latest_orchestrator_intent: artifactChangeSet
+          ? applied ? "generated_artifacts_saved" : "generated_artifacts_not_saved"
+          : applied ? "workspace_changes_applied" : "workspace_changes_rejected",
+        mission_route_state: {
+          ...existingRouteState,
+          selected_template_id: existingTemplateId,
+          selected_template_name:
+            existingTemplateId &&
+            typeof existingRouteState.selected_template_name === "string" && existingRouteState.selected_template_name.trim()
+              ? existingRouteState.selected_template_name
+              : null,
+          stale: false,
+          stale_reason: null,
+        },
+        latest_workspace_change_set_id: changeSet.change_set_id,
+        latest_workspace_change_set_status: outcome,
+        latest_workspace_change_set_resolved_at: input.resolvedAt,
+        latest_workspace_change_set_file_count: fileCount,
+        latest_completion_summary: applied
+          ? artifactChangeSet
+            ? `${fileCount} generated file${fileCount === 1 ? " was" : "s were"} saved to the Task Workspace.`
+            : `${fileCount} reviewed workspace file${fileCount === 1 ? " was" : "s were"} applied successfully.`
+          : `${fileCount} proposed workspace file${fileCount === 1 ? " was" : "s were"} not applied.`,
+      };
+      linkedSession.updated_at = nowIso();
+      syncSessionWorkingState(sessionId, linkedSession);
+      if (ownsStatus) {
+        const taskCheckpoint = getLatestTaskCheckpoint(sessionId, linkedSession.workspace_id);
+        if (taskCheckpoint && !["completed", "failed", "superseded"].includes(taskCheckpoint.status)) {
+          const completed = linkedSession.status === "completed";
+          transitionTaskCheckpoint(taskCheckpoint, {
+            status: completed ? "completed" : "waiting_human",
+            reason: completed ? "turn_completed" : "waiting_approval",
+            detail: completed
+              ? applied
+                ? "The reviewed Workspace Change Set was applied to the source workspace."
+                : "The Workspace Change Set review was resolved without applying the rejected changes."
+              : "The Workspace Change Set was resolved, but other required reviews or files remain.",
+            contextSummary: taskCheckpointContextSummary(linkedSession),
+            nextAction: completed ? null : linkedSession.metadata.pending_decision as string | null,
+          });
+        }
+      }
+      saveSession(linkedSession);
+      invalidateSessionWorkspace(sessionId);
+      if (applied) {
+        void runBackgroundMemoryReviewFailOpen(sessionId, {
+          trigger: "user_approval",
+          triggerId: changeSet.change_set_id,
+          sourceText: `User approved Workspace Change Set ${changeSet.change_set_id}. ${input.comment || ""}`.trim(),
+        });
+      }
+      const controller = getAutopilotController(sessionId);
+      if (applied && controller?.pending_gate === "change_review") {
+        saveAutopilotController({
+          ...controller,
+          status: "ready",
+          phase: "quality",
+          pending_gate: null,
+          handoff_reason: null,
+          next_tick_at: nowIso(),
+          updated_at: nowIso(),
+        });
+      }
+    }
+  };
+
   app.get("/api/approvals", (_req: Request, res: Response) => {
     return res.json({
       items: [...listApprovals("pending"), ...pendingConversationApprovals(undefined, getActiveWorkspaceId() || "default"), ...pendingReconciliationApprovals(getActiveWorkspaceId() || "default")]
@@ -103,7 +230,56 @@ export function registerApprovalChangeSetRoutes(app: Express, dependencies: Appr
     if (!changeSet) {
       return res.status(404).json({ code: "not_found", message: "Workspace change set not found." });
     }
-    return res.json(changeSet);
+    return res.json(changeSet.origin === "conversation"
+      ? { ...changeSet, review_digest: taskReviewedChangesDigest(changeSet) }
+      : changeSet);
+  });
+
+  app.post("/api/internal/desktop/workspace-change-sets/:changeSetId/pull-request", async (req: Request, res: Response) => {
+    if (!desktopBridgeToken || !hasBearerToken(req, desktopBridgeToken)) {
+      return res.status(401).json({ code: "unauthorized", message: "Invalid Desktop bridge token." });
+    }
+    const changeSetId = getSingleParam(req.params.changeSetId);
+    const body = isPlainObject(req.body) ? req.body : {};
+    const changeSet = changeSetId ? getRuntimeWorkspaceChangeSet(changeSetId) : null;
+    const session = changeSet?.session_id ? getSession(changeSet.session_id) : null;
+    if (!changeSet || !session || changeSet.origin !== "conversation" || !changeSet.workspace_binding_id) {
+      return res.status(404).json({ code: "not_found", message: "Task Change Set not found." });
+    }
+    function checkReview() {
+      const current = getRuntimeWorkspaceChangeSet(changeSet!.change_set_id);
+      const binding = getWorkspaceBinding(changeSet!.workspace_binding_id!);
+      if (!current || current.status !== "pending" || conversationChangeSetUpdating(current) ||
+        body.review_digest !== taskReviewedChangesDigest(current) || !binding ||
+        binding.status !== "active" || binding.access !== "sandbox-write" || binding.root_path !== current.source_root ||
+        binding.workspace_id !== (session!.workspace_id || "default") || binding.desktop_instance_id !== body.desktop_instance_id ||
+        typeof body.capability_id !== "string" || workspaceCapabilityDigest(body.capability_id) !== binding.capability_digest) {
+        throw new Error("This reviewed change or its workspace authorization changed. Open the review again.");
+      }
+      const acceptance = workspaceChangeSetAcceptanceGate(current);
+      if (!acceptance.allowed) throw new Error(acceptance.reason || "The task has not passed the required acceptance checks.");
+    }
+    try {
+      checkReview();
+      if (typeof body.review !== "string") return res.json(await taskPullRequestPreview(changeSet));
+      const lease = acquireConversationTurnLease({ workspaceId: session.workspace_id || "default", sessionId: session.session_id });
+      if (!lease) return res.status(409).json({ code: "conversation_turn_in_progress", message: "Wait for the current task turn or publication to finish." });
+      try {
+        const result = await publishTaskPullRequest({ changeSet, review: body.review, title: session.title, checkReview });
+        const latest = getSession(session.session_id);
+        if (latest) {
+          latest.metadata = { ...latest.metadata, task_pull_request: { ...result, change_set_id: changeSet.change_set_id } };
+          latest.updated_at = nowIso();
+          saveSession(latest);
+        }
+        invalidateSessionWorkspace(session.session_id);
+        return res.json(result);
+      } finally {
+        releaseConversationTurnLease(lease);
+      }
+    } catch (error) {
+      return res.status(409).json({ code: "task_pull_request_failed", message: error instanceof Error && !("stderr" in error) ? error.message : "Git could not prepare the reviewed worktree." });
+    }
   });
 
   app.post("/api/runtime/workspace-change-sets/:changeSetId/apply", (req: Request, res: Response) => {
@@ -138,7 +314,17 @@ export function registerApprovalChangeSetRoutes(app: Express, dependencies: Appr
         comment: typeof body.comment === "string" ? body.comment : undefined,
         idempotencyKey,
       });
-      if (!applied.idempotency_replayed) resolveConversationArtifactChangeSet(applied, "published");
+      if (!applied.idempotency_replayed) {
+        resolveConversationArtifactChangeSet(applied, "published");
+        if (protectedChangeSet) {
+          settleLinkedSessionsAfterChangeSet({
+            changeSet: protectedChangeSet,
+            outcome: "applied",
+            resolvedAt: applied.resolved_at || nowIso(),
+            comment: typeof body.comment === "string" ? body.comment : undefined,
+          });
+        }
+      }
       if (applied.session_id) invalidateSessionWorkspace(applied.session_id);
       return res.json(applied);
     } catch (error) {
@@ -219,105 +405,12 @@ export function registerApprovalChangeSetRoutes(app: Express, dependencies: Appr
       });
       if (!applied.idempotency_replayed) {
         resolveConversationArtifactChangeSet(applied, "published");
-        const linkedSessionIds = changeSet.session_id
-        ? [changeSet.session_id]
-        : run
-          ? getSessionIdsLinkedToRun(run.run_id)
-          : [];
-        for (const sessionId of linkedSessionIds) {
-        const linkedSession = getSession(sessionId);
-        if (
-          linkedSession &&
-          (changeSet.session_id === sessionId || linkedSession.metadata?.latest_workspace_change_set_id === changeSet.change_set_id)
-        ) {
-          const metadata = getSessionMetadataObject(linkedSession);
-          const existingRouteState = isPlainObject(metadata.mission_route_state)
-            ? metadata.mission_route_state
-            : {};
-          const existingTemplateId =
-            typeof existingRouteState.selected_template_id === "string" &&
-            existingRouteState.selected_template_id.trim() &&
-            existingRouteState.selected_template_id !== "conversation-direct"
-              ? existingRouteState.selected_template_id
-              : null;
-          const pendingArtifactReviews = listSessionAttachments(sessionId).filter((attachment) =>
-            attachment.kind === "generated_output" &&
-            attachment.metadata?.publication_status === "pending_review");
-          const missingArtifactNames = metadataStringList(linkedSession, "missing_artifact_names");
-          if (!["failed", "cancelled"].includes(linkedSession.status)) {
-            linkedSession.status = pendingArtifactReviews.length || missingArtifactNames.length
-              ? "waiting_human"
-              : "completed";
-          }
-          const artifactApplication = changeSet.origin === "artifact";
-          linkedSession.metadata = {
-            ...metadata,
-            pending_decision: pendingArtifactReviews.length
-              ? `Review and save the remaining generated files: ${pendingArtifactReviews.map((item) => item.name).join(", ")}.`
-              : missingArtifactNames.length
-                ? `Complete the remaining requested files: ${missingArtifactNames.join(", ")}.`
-                : null,
-            pending_artifact_review_names: pendingArtifactReviews.map((item) => item.name),
-            latest_orchestrator_intent: artifactApplication
-              ? "generated_artifacts_saved"
-              : "workspace_changes_applied",
-            mission_route_state: {
-              ...existingRouteState,
-              selected_template_id: existingTemplateId,
-              selected_template_name:
-                existingTemplateId &&
-                typeof existingRouteState.selected_template_name === "string" && existingRouteState.selected_template_name.trim()
-                  ? existingRouteState.selected_template_name
-                  : null,
-              stale: false,
-              stale_reason: null,
-            },
-            latest_workspace_change_set_id: changeSet.change_set_id,
-            latest_workspace_change_set_status: "applied",
-            latest_workspace_change_set_resolved_at: applied.resolved_at || nowIso(),
-            latest_workspace_change_set_file_count: changeSet.changes.length,
-            latest_completion_summary: artifactApplication
-              ? `${changeSet.changes.length} generated file${changeSet.changes.length === 1 ? " was" : "s were"} saved to the Task Workspace.`
-              : `${changeSet.changes.length} reviewed workspace file${changeSet.changes.length === 1 ? " was" : "s were"} applied successfully.`,
-          };
-          linkedSession.updated_at = nowIso();
-          syncSessionWorkingState(sessionId, linkedSession);
-          const taskCheckpoint = getLatestTaskCheckpoint(sessionId, linkedSession.workspace_id);
-          if (taskCheckpoint && !["completed", "failed", "superseded"].includes(taskCheckpoint.status)) {
-            const completed = linkedSession.status === "completed";
-            transitionTaskCheckpoint(taskCheckpoint, {
-              status: completed ? "completed" : "waiting_human",
-              reason: completed ? "turn_completed" : "waiting_approval",
-              detail: completed
-                ? "The reviewed Workspace Change Set was applied to the source workspace."
-                : "The Workspace Change Set was applied, but other required reviews or files remain.",
-              contextSummary: taskCheckpointContextSummary(linkedSession),
-              nextAction: completed ? null : linkedSession.metadata.pending_decision as string | null,
-            });
-          }
-          saveSession(linkedSession);
-          invalidateSessionWorkspace(sessionId);
-        }
-        if (linkedSession) {
-          void runBackgroundMemoryReviewFailOpen(sessionId, {
-            trigger: "user_approval",
-            triggerId: changeSet.change_set_id,
-            sourceText: `User approved Workspace Change Set ${changeSet.change_set_id}. ${typeof body.comment === "string" ? body.comment : ""}`.trim(),
-          });
-        }
-        const controller = getAutopilotController(sessionId);
-        if (controller?.pending_gate === "change_review") {
-          saveAutopilotController({
-            ...controller,
-            status: "ready",
-            phase: "quality",
-            pending_gate: null,
-            handoff_reason: null,
-            next_tick_at: nowIso(),
-            updated_at: nowIso(),
-          });
-        }
-        }
+        settleLinkedSessionsAfterChangeSet({
+          changeSet,
+          outcome: "applied",
+          resolvedAt: applied.resolved_at || nowIso(),
+          comment: typeof body.comment === "string" ? body.comment : undefined,
+        });
       }
       return res.json(applied);
     } catch (error) {
@@ -356,43 +449,13 @@ export function registerApprovalChangeSetRoutes(app: Express, dependencies: Appr
         comment: isPlainObject(req.body) && typeof req.body.comment === "string" ? req.body.comment : undefined,
       });
       if (rejected.session_id) invalidateSessionWorkspace(rejected.session_id);
-      const rejectedArtifacts = resolveConversationArtifactChangeSet(rejected, "rejected");
-      if (rejected.session_id && rejectedArtifacts.length) {
-        const session = getSession(rejected.session_id);
-        if (session) {
-          const metadata = getSessionMetadataObject(session);
-          const pendingArtifactReviews = listSessionAttachments(session.session_id).filter((attachment) =>
-            attachment.kind === "generated_output" &&
-            attachment.metadata?.publication_status === "pending_review");
-          const missingNames = metadataStringList(session, "missing_artifact_names");
-          if (!["failed", "cancelled"].includes(session.status)) {
-            session.status = pendingArtifactReviews.length || missingNames.length ? "waiting_human" : "completed";
-          }
-          session.metadata = {
-            ...metadata,
-            pending_decision: pendingArtifactReviews.length
-              ? `Review and save the remaining generated files: ${pendingArtifactReviews.map((item) => item.name).join(", ")}.`
-              : missingNames.length ? `Complete the remaining requested files: ${missingNames.join(", ")}.` : null,
-            pending_artifact_review_names: pendingArtifactReviews.map((item) => item.name),
-            latest_orchestrator_intent: "generated_artifacts_not_saved",
-            latest_workspace_change_set_id: rejected.change_set_id,
-            latest_workspace_change_set_status: "rejected",
-          };
-          session.updated_at = nowIso();
-          syncSessionWorkingState(session.session_id, session);
-          const checkpoint = getLatestTaskCheckpoint(session.session_id, session.workspace_id);
-          if (checkpoint && !["completed", "failed", "superseded"].includes(checkpoint.status)) {
-            const complete = session.status === "completed";
-            transitionTaskCheckpoint(checkpoint, {
-              status: complete ? "completed" : "waiting_human",
-              reason: complete ? "turn_completed" : "waiting_approval",
-              detail: "The generated file review was resolved without saving the rejected changes.",
-              nextAction: complete ? null : session.metadata.pending_decision as string | null,
-            });
-          }
-          saveSession(session);
-        }
-      }
+      resolveConversationArtifactChangeSet(rejected, "rejected");
+      const rejectedChangeSet = getRuntimeWorkspaceChangeSet(rejected.change_set_id) || rejected;
+      settleLinkedSessionsAfterChangeSet({
+        changeSet: rejectedChangeSet,
+        outcome: "rejected",
+        resolvedAt: rejected.resolved_at || nowIso(),
+      });
       return res.json(rejected);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Workspace change set rejection failed.";

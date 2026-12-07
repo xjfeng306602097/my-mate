@@ -7,6 +7,7 @@ const SYNTHESIS_WORK_PATTERN = /(?:\b(?:synthesi[sz]e|merge|combine|aggregate|fi
 const NEGATED_AGENT_DELEGATION_PATTERN = /(?:\b(?:do not|don't|never|without|avoid)\b[^.!?;,\n\u3002\uff01\uff1f\uff1b\uff0c]{0,64}(?:agents?|workers?|delegate|sub[\s-]?agents?)\b|(?:\u4e0d\u8981|\u65e0\u9700|\u4e0d\u9700\u8981|\u7981\u6b62|\u52ff|\u5148\u4e0d|\u6682\u4e0d)[^.!?;,\n\u3002\uff01\uff1f\uff1b\uff0c]{0,48}(?:agent|\u667a\u80fd\u4f53|\u5b50\s*agent|\u5de5\u4f5c\u8005))/iu;
 const FOCUSED_AGENT_ASSIGNMENT_PATTERN = /(?:\b(?:create|start|launch|open|run|use|delegate|assign|dispatch)\b[^.!?;,\n。！？；，]{0,96}\b(?:sub[\s-]?agents?|agents?|workers?)\b|(?:\u521b\u5efa|\u5f00\u542f|\u542f\u52a8|\u62c9\u8d77|\u59d4\u6d3e|\u5b89\u6392|\u5206\u914d|\u6d3e\u51fa|\u8c03\u7528|\u4f7f\u7528)[^.!?;,\n。！？；，]{0,96}(?:\u5b50\s*agent|agent|\u667a\u80fd\u4f53|\u5de5\u4f5c\u8005))/iu;
 const SHORT_NEGATED_AGENT_DELEGATION_PATTERN = /(?:不|未|别)\s*(?:委派|调用|使用|创建|启动|开启|分配|安排)[^.!?;,\n。！？；，]{0,48}(?:agent|智能体|工作者)/iu;
+const PARALLEL_SPECIALIST_REQUEST = /(?:^|[.!?。！？\n]\s*)(?:please\s+|can you\s+)?(?:use|ask|get|bring in|have)\s+(?:(?:parallel|concurrent)\s+(?:specialists?|specialist help)\b|(?:\w+\s+){0,3}specialists?\b[^.!?\n]{0,48}\b(?:in parallel|concurrently)\b)|(?:^|[。！？\n])\s*(?:请|帮我|麻烦你)?\s*(?:(?:并行|同时)\s*(?:找|请|安排|叫|让)\s*(?:几位|几名|几个|多个|不同的?)?\s*(?:专家|专业助手|专员)|(?:找|请|安排|叫|让)\s*(?:几位|几名|几个|多个|不同的?)?\s*(?:专家|专业助手|专员)[^。！？\n]{0,28}(?:并行|同时|分别))/iu;
 
 export function withoutNegatedReviewRequests(value: string): string {
   return value.replace(/(?:\b(?:do not|don't|never|no|without|avoid)\b|不要|无需|不需要|没有|禁止|勿|无)[^.!?;,\n。！？；，]{0,48}(?:\b(?:reviewers?|reviews?|audit|quality\s+gate)\b|审核|审查|评审|复核|验收|返工|质量关卡)/giu, "");
@@ -53,5 +54,5 @@ export function hasFocusedAgentDelegationRequest(value: string | null | undefine
   const text = typeof value === "string" ? value : "";
   if (!text || NEGATED_AGENT_DELEGATION_PATTERN.test(text) || SHORT_NEGATED_AGENT_DELEGATION_PATTERN.test(text)) return false;
   if (MULTI_AGENT_REFERENCE_PATTERN.test(text) || hasCountedAgentAssignmentRequest(text) || hasExplicitAgentFanOutRequest(text)) return false;
-  return FOCUSED_AGENT_ASSIGNMENT_PATTERN.test(text);
+  return FOCUSED_AGENT_ASSIGNMENT_PATTERN.test(text) || PARALLEL_SPECIALIST_REQUEST.test(text.trim().split(/[\n:：]/u, 1)[0]!);
 }

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AgentDagRunner, completionGateExplanation, usableWebEvidence, semanticResultFailure } from "../src/agent-dag-runner.js";
 import { agentDagBlockedReport } from "../src/agent-dag-coordination.js";
+import { agentDagDeliveryAssessment } from "../src/agent-dag-aggregation.js";
 import { addAgentDagTask, createAgentDag, createAgentDagGate, getAgentDag, getAgentTask, listAgentDagGates, listAgentResults, resolveAgentDagGate, saveAgentDag, saveAgentTask, saveAgentResult } from "../src/agent-orchestration-store.js";
 import { listAgentDagEvents } from "../src/agent-dag-event-store.js";
 import { createAgentBindingSnapshot, createAgentRun, saveAgentRun, upsertAgentDefinition } from "../src/agent-runtime-store.js";
@@ -41,6 +42,39 @@ function configureWebAgent() {
   seedAgentProfile({ profile_id: "default-agent", name: "Main Agent", description: "Main", provider_connection_id: connection.connection_id, agent_runtime: "glm", default_skills: [], allowed_tools: ["dag_status"], policy_tags: ["autopilot"], status: "active", metadata: {} });
   upsertAgentDefinition({ agentId: "web-agent", name: "Web Research", createdBy: "test", version: { role: "worker", model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "web-model", allow_runtime_override: false }, tool_policy: { allowed_tools: ["web_search", "web_fetch"], denied_tools: [], max_tool_rounds: 8 }, workspace_policy: { read: false, write: false, allowed_project_ids: [] } } });
 }
+
+test("population research revises an unsupported migration proxy before handing results downstream", async () => {
+  resetTestRoot(); configureWebAgent();
+  const parent = createSession({ title: "人口结构调研" });
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  const objective = "调研广州市常住人口、性别和年龄结构，核对较新的官方数据。";
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, title: "Population", objective,
+    orchestratorBinding: binding, createdBy: "test", idempotencyKey: "population-denominator" });
+  const research = addAgentDagTask({ dag, binding, name: "广州人口结构", objective,
+    allowedTools: ["web_fetch"], idempotencyKey: "research" });
+  let attempts = 0;
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    const child = getSession(input.sessionId)!;
+    attempts++;
+    if (attempts === 1) {
+      assert.match(input.content ?? "", /1% sample survey/u);
+      const url = "https://statistics.example/population";
+      const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id,
+        toolCallId: "read-source", toolName: "web_fetch", arguments: { url }, riskLevel: "T0" });
+      completeConversationAction({ action, result: { ok: true, url, content: "Figure 1. The published resident population is 1910.10 and the registered population is 1091.14." } });
+    } else {
+      assert.match(input.content ?? "", /不能估算外来常住人口/u);
+    }
+    const text = attempts === 1
+      ? "常住−户籍差约 818.96万人（1910.10 − 1091.14），通常被视作外来常住人口的近似规模。"
+      : "常住人口1910.10万人，户籍人口1091.14万人。外来常住人口未核实。";
+    return { session: child, assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text } }) };
+  } });
+  const completed = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  assert.equal(completed.status, "completed", JSON.stringify(listAgentResults(research.task.task_id).map(result => result.summary)));
+  assert.equal(attempts, 2);
+  assert.deepEqual(listAgentResults(research.task.task_id).map(result => result.status), ["blocked", "completed"]);
+});
 
 test("DAG acceptance is frozen from its source user request across plan revisions", () => {
   resetTestRoot(); configureWebAgent();
@@ -231,6 +265,67 @@ test("blocked research publishes an explicit partial report without satisfying t
   assert.equal(agentDagBlockedReport(dag)?.identity, report.identity, "idle state revisions do not duplicate reports");
   research.node.status = "running";
   assert.equal(agentDagBlockedReport(dag), null);
+});
+
+for (const sampleCount of [1, 2]) test(`accepted partial research preserves its receipts and checks coverage before synthesis (${sampleCount} samples)`, async () => {
+  resetTestRoot(); configureWebAgent();
+  const binding = createAgentBindingSnapshot({ agentId: "web-agent" });
+  const request = "调研北京当前招聘岗位薪酬，至少2条可核验网页样本，然后汇总。";
+  const parent = createSession({ title: "Partial research handoff", initial_message: request });
+  const dag = createAgentDag({ workspaceId: "default", sessionId: parent.session_id, title: "Partial research handoff",
+    objective: request, orchestratorBinding: binding, createdBy: "test", idempotencyKey: "partial-receipts" });
+  const research = addAgentDagTask({ dag, binding, name: "北京调研", objective: "北京招聘岗位薪酬调研",
+    allowedTools: ["web_fetch"], idempotencyKey: "beijing" });
+  research.node.metadata.max_completion_attempts = 1;
+  const join = addAgentDagTask({ dag, binding, name: "汇总", objective: "汇总上游结果，禁止联网",
+    allowedTools: [], dependsOn: [research.node.node_id], joinPolicy: "all", requiresUpstreamEvidence: true, purpose: "synthesis", idempotencyKey: "join" });
+  saveAgentDag(dag);
+  const receipts: string[] = [];
+  let synthesisCalls = 0;
+  let researchCalls = 0;
+  const runner = new AgentDagRunner({ turnHandler: async input => {
+    const session = getSession(input.sessionId)!;
+    const synthesis = session.metadata.agent_task_id === join.task.task_id;
+    let text = "汇总完成。";
+    if (synthesis) synthesisCalls++;
+    else {
+      researchCalls++;
+      text = Array.from({ length: researchCalls > 1 ? 2 : sampleCount }, (_, index) => {
+        const url = `https://jobs.example/jobs/detail/${index}?source=partial`;
+        const content = `北京甲${index}公司 AI工程师，薪资20-30K/月，正在招聘。`;
+        const action = createConversationAction({ workspaceId: "default", sessionId: session.session_id, toolCallId: `read-${researchCalls}-${index}`,
+          toolName: "web_fetch", arguments: { url }, riskLevel: "T0" });
+        completeConversationAction({ action, result: { ok: true, url, content } });
+        receipts.push(action.action_id);
+        return `${content} [岗位](${url})`;
+      }).join("\n");
+    }
+    return { session, assistantMessage: createSessionMessage({ session_id: session.session_id, role: "orchestrator", kind: "text", content: { text } }),
+      providerEvidence: { response_source: "provider", provider: "fixture", model: "web-model", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop",
+        completion_contract: { status: synthesis || researchCalls > 1 ? "satisfied" : "incomplete", reason: synthesis || researchCalls > 1 ? "done" : "A remaining output check was unfinished.",
+          successful_action_ids: synthesis ? [] : receipts, failed_action_ids: [] } } as never };
+  } });
+  assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "waiting_human");
+  const gate = listAgentDagGates("default", dag.dag_id).find(item => item.node_id === research.node.node_id && item.status === "pending")!;
+  assert.ok(gate);
+  resolveAgentDagGate({ workspaceId: "default", gateId: gate.gate_id, approved: true, response: { decision: "accept_partial" }, resolvedBy: "test" });
+  const outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+  const partial = listAgentResults(research.task.task_id).find(result => result.status === "partial");
+  assert.ok(partial);
+  assert.deepEqual(partial.evidence_refs, receipts);
+  assert.equal((partial.verification.evidence.completion_contract as { satisfied: boolean }).satisfied, false);
+  assert.equal(synthesisCalls, sampleCount === 2 ? 1 : 0, JSON.stringify(outcome));
+  if (sampleCount === 2) assert.equal(outcome.status, "completed");
+  else {
+    assert.equal(outcome.status, "waiting_human");
+    const gap = listAgentDagGates("default", dag.dag_id).find(item => item.node_id === join.node.node_id && item.status === "pending")!;
+    assert.match(gap?.prompt || "", /北京调研.*Report generation has not started/u);
+    resolveAgentDagGate({ workspaceId: "default", gateId: gap.gate_id, approved: true, response: { decision: "continue", feedback: "Read the second supplied source." }, resolvedBy: "test" });
+    assert.equal((await runner.run({ workspaceId: "default", dagId: dag.dag_id })).status, "completed");
+    assert.equal(researchCalls, 2);
+    assert.equal(synthesisCalls, 1);
+    assert.equal(listAgentResults(research.task.task_id).find(result => result.result_id === partial.result_id)?.evidence_refs?.length, 1);
+  }
 });
 
 test("the completion gate says in plain words why a step stopped and whether a result exists", () => {
@@ -741,7 +836,7 @@ test("isolated Web DAG branches keep invalid evidence out of the join and bound 
   }
 });
 
-for (const scenario of ["optional-404", "search-timeout", "search-circuit", "permission-denied", "required-read", "progress-only"] as const) {
+for (const scenario of ["optional-404", "search-timeout", "search-circuit", "permission-denied", "required-read", "progress-only", "unfinished-provider"] as const) {
 test(`a terminal summary classifies observation failure ${scenario}`, async () => {
   resetTestRoot();
   configureWebAgent();
@@ -768,7 +863,9 @@ test(`a terminal summary classifies observation failure ${scenario}`, async () =
       return {
         session: child,
         assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text", content: { text: scenario === "progress-only" ? "I will continue assembling the report in the next step." : "Final report assembled." } }),
-        providerEvidence: { response_source: "provider", provider: "fixture", model: "web-model", usage: { input_tokens: 1, output_tokens: 1 }, completion_contract: { status: "incomplete", reason: "The Provider returned 1 unresolved tool action failure(s); the task is not complete until they are resolved.", successful_action_ids: [], failed_action_ids: [failedFetch.action_id] } } as never,
+        providerEvidence: { response_source: "provider", provider: "fixture", model: "web-model", usage: { input_tokens: 1, output_tokens: 1 },
+          finish_reason: scenario === "unfinished-provider" ? "length" : "stop",
+          completion_contract: { status: "incomplete", reason: "The Provider returned 1 unresolved tool action failure(s); the task is not complete until they are resolved.", successful_action_ids: [], failed_action_ids: [failedFetch.action_id] } } as never,
       };
     }
     return {
@@ -786,6 +883,90 @@ test(`a terminal summary classifies observation failure ${scenario}`, async () =
   assert.equal(summaryNode.status, recovered ? "completed" : "blocked");
   assert.equal(summaryAttempts, 1);
 });
+}
+
+for (const scenario of ["optional", "required", "skipped-required", "read-required", "permission", "digest", "missing-deliverable"] as const) {
+  test(`workspace input miss preserves the completion boundary: ${scenario}`, async () => {
+    resetTestRoot();
+    configureWebAgent();
+    upsertAgentDefinition({ agentId: "file-intake", name: "File intake", createdBy: "test", version: { role: "worker",
+      model_policy: { deployment_id: null, provider_connection_id: "web-provider", model: "web-model", allow_runtime_override: false },
+      tool_policy: { allowed_tools: ["workspace_read_text", "agent_dependency_result_read"], denied_tools: [], max_tool_rounds: 3 },
+      workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
+    const binding = createAgentBindingSnapshot({ agentId: "file-intake" });
+    const session = createSession({ title: "Review local inventory" });
+    const dag = createAgentDag({ workspaceId: "default", sessionId: session.session_id, idempotencyKey: "inventory-intake", title: "Inventory", objective: "Reconcile supplied workspace records", orchestratorBinding: binding, createdBy: "test" });
+    const producer = addAgentDagTask({ dag, name: "Intake", objective: "Record the file availability", binding, allowedTools: ["workspace_read_text"],
+      expectedOutput: scenario === "missing-deliverable" ? { expected_artifacts: ["report.pdf"] } : {}, idempotencyKey: "intake" });
+    if (scenario !== "required") producer.node.metadata.optional_workspace_inputs = ["supplied/extra.csv"];
+    if (scenario === "skipped-required" || scenario === "read-required") producer.node.metadata.required_workspace_inputs = ["supplied/main.csv"];
+    const join = addAgentDagTask({ dag, name: "Summary", objective: "Report the intake outcome and disclose missing inputs", binding,
+      dependsOn: [producer.node.node_id], joinPolicy: "all", idempotencyKey: "summary" });
+    saveAgentDag(dag);
+    let calls = 0;
+    const runner = new AgentDagRunner({ turnHandler: async (input) => {
+      const child = getSession(input.sessionId)!;
+      const intake = child.metadata.agent_task_id === producer.task.task_id;
+      const failedActionIds: string[] = [];
+      const successfulActionIds: string[] = [];
+      if (intake) {
+        const addFailure = (tool: string, code: string, args: Record<string, unknown>) => {
+          const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id,
+            toolCallId: `failed-${failedActionIds.length}`, toolName: tool, arguments: args, riskLevel: "T0", checkpointReadOnly: true });
+          completeConversationAction({ action, result: { ok: false, code }, errorCode: code });
+          failedActionIds.push(action.action_id);
+        };
+        addFailure("workspace_read_text", scenario === "permission" ? "workspace_scope_denied" : "workspace_path_not_found", { path: "supplied/extra.csv" });
+        if (scenario === "digest") addFailure("agent_dependency_result_read", "agent_dependency_result_digest_mismatch", { field: "sources" });
+        if (scenario === "read-required") {
+          const action = createConversationAction({ workspaceId: "default", sessionId: child.session_id, toolCallId: "read-main",
+            toolName: "workspace_read_text", arguments: { path: "supplied/main.csv" }, riskLevel: "T0", checkpointReadOnly: true });
+          completeConversationAction({ action, result: { ok: true, path: "supplied/main.csv", content: "verified" } });
+          successfulActionIds.push(action.action_id);
+        }
+      } else {
+        calls++;
+        assert.match(input.content || "", /"status":"partial"/u);
+        assert.match(input.content || "", /Use field=sources only when that exact result supplies sources_manifest.content_digest/u);
+      }
+      return {
+        session: child,
+        assistantMessage: createSessionMessage({ session_id: child.session_id, role: "orchestrator", kind: "text",
+          content: { text: "The supplemental record could not be read. No values are available for that file." } }),
+        providerEvidence: { response_source: "provider", provider: "fixture", model: "web-model", usage: { input_tokens: 1, output_tokens: 1 }, finish_reason: "stop", completion_contract: { status: intake ? "incomplete" : "satisfied",
+          reason: intake ? `The Provider returned ${failedActionIds.length} unresolved tool action failure(s); the task is not complete until they are resolved.` : "Complete.",
+          successful_action_ids: successfulActionIds, failed_action_ids: failedActionIds } } as never,
+      };
+    } });
+    let outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+    for (let i = 0; i < 3 && outcome.status === "queued"; i++) outcome = await runner.run({ workspaceId: "default", dagId: dag.dag_id });
+    const persisted = getAgentDag("default", dag.dag_id)!;
+    const latest = new Map(persisted.nodes.flatMap(node => {
+      const result = listAgentResults(node.task_id).at(-1);
+      return result ? [[node.task_id, result] as const] : [];
+    }));
+    const intakeResult = latest.get(producer.task.task_id)!;
+    const accepted = scenario === "optional" || scenario === "read-required";
+    assert.equal(outcome.status, accepted ? "completed" : "waiting_human", JSON.stringify(persisted.nodes.map(node => ({ name: node.name, status: node.status, error: node.metadata.error_code, message: node.metadata.error_message }))));
+    assert.equal(calls, accepted ? 1 : 0);
+    assert.equal(intakeResult.status, accepted ? "partial" : "blocked");
+    const delivery = agentDagDeliveryAssessment(persisted, latest);
+    assert.equal(delivery.status, accepted ? "partial" : "incomplete");
+    assert.equal(delivery.apply_allowed, false);
+    if (scenario === "skipped-required") {
+      assert.match(JSON.stringify(intakeResult.verification.evidence.completion_contract), /no successful read receipt: supplied\/main\.csv/u);
+      const gate = listAgentDagGates("default", dag.dag_id).find(item => item.status === "pending")!;
+      assert.match(gate.prompt, /supplied\/main\.csv/u);
+      assert.throws(() => resolveAgentDagGate({ workspaceId: "default", gateId: gate.gate_id, approved: true,
+        response: { decision: "accept_partial" }, resolvedBy: "test" }), /Required workspace files have not been read/u);
+    }
+    if (accepted) {
+      assert.match(intakeResult.summary, /Optional workspace files not found: supplied\/extra\.csv/u);
+      const handoff = persisted.nodes.find(node => node.node_id === join.node.node_id)!;
+      assert.equal((handoff.metadata.dependency_result_bindings as Record<string, { result_id: string }>)[producer.node.node_id]?.result_id, intakeResult.result_id);
+      assert.equal(listAgentDagGates("default", dag.dag_id).length, 0);
+    }
+  });
 }
 
 test("a retrieved live weather report survives optional HTTP 405/417 and releases its synthesis", async () => {

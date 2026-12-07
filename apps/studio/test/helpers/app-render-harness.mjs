@@ -2,6 +2,9 @@ import * as workflowGateView from "../../src/workflow-gate-view.js";
 import { steeringTarget, queueControlError, queueAfterSyncError, updateConversationSendButtons, createQueuedConversationMessage } from "../../src/conversation-queue-client.js";
 import { renderScheduledTaskControl } from "../../src/schedule-manager-view.js";
 import * as taskStatusVocabulary from "../../src/task-status-vocabulary.js";
+import { conversationHandoff } from "../../src/conversation-handoff-model.js";
+import * as taskIntelligence from "../../src/task-intelligence-model.js";
+import { deriveTaskGuidance } from "../../src/task-guidance-model.js";
 // Component-level render harness for apps/studio/src/app.js.
 //
 // app.js is a browser-only module (top-level DOM listeners, remote /node_modules
@@ -27,6 +30,7 @@ import * as taskResultsView from "../../src/task-results-view.js";
 import * as workflowReworkView from "../../src/workflow-rework-view.js";
 import * as workflowSaveModel from "../../src/workflow-save-model.js";
 import * as executionDeliverablesModel from "../../src/execution-deliverables-model.js";
+import { renderResearchCoverage } from "../../src/research-evidence-view.js";
 import { reconcileDelegatedTaskInventory } from "../../src/task-workspace-model.js";
 import * as proposalModelChoiceModel from "../../src/proposal-model-choice-model.js";
 import * as memoryWorkspaceView from "../../src/memory-workspace-view.js";
@@ -34,6 +38,9 @@ import * as memoryWorkspaceActions from "../../src/memory-workspace-actions.js";
 import { renderAgentDefinitionEditor as renderAgentDefinitionEditorView } from "../../src/agent-editor-view.js";
 import * as memorySettingsActions from "../../src/memory-settings-actions.js";
 import { renderConversationWorkflowLinks, renderConversationWorkflowPicker, renderSessionWorkflowHistory } from "../../src/session-workflow-history.js";
+import * as studioCodingToolbar from "../../src/studio-coding-toolbar.js";
+import { renderImChannelsSettingsCard } from "../../src/im-settings-panel.js";
+import { renderComputerUseSettingsCard } from "../../src/computer-use-settings-card.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const studioRoot = path.resolve(here, "..", "..");
@@ -333,8 +340,8 @@ export function createAppRenderHarness({ functions, exclude = [], globals = {}, 
 
   const code = wanted.map((name) => index.get(name).source).join("\n\n");
   const hostGlobal = globalThis;
-  const target = { state, steeringTarget, queueControlError, queueAfterSyncError, updateConversationSendButtons, createQueuedConversationMessage, ...taskStatusVocabulary, ...workflowGateView, ...taskResultsView, ...workflowReworkView, ...workflowSaveModel, ...executionDeliverablesModel, ...proposalModelChoiceModel, ...memoryWorkspaceView, ...memorySettingsActions,
-    ...memoryWorkspaceActions, renderAgentDefinitionEditorView, reconcileDelegatedTaskInventory, renderConversationWorkflowLinks, renderConversationWorkflowPicker, renderSessionWorkflowHistory, ...globals };
+  const target = { state, steeringTarget, queueControlError, queueAfterSyncError, updateConversationSendButtons, createQueuedConversationMessage, renderResearchCoverage, conversationHandoff, deriveTaskGuidance, ...taskIntelligence, ...taskStatusVocabulary, ...workflowGateView, ...taskResultsView, ...workflowReworkView, ...workflowSaveModel, ...executionDeliverablesModel, ...proposalModelChoiceModel, ...memoryWorkspaceView, ...memorySettingsActions,
+    ...memoryWorkspaceActions, renderAgentDefinitionEditorView, reconcileDelegatedTaskInventory, renderConversationWorkflowLinks, renderConversationWorkflowPicker, renderSessionWorkflowHistory, ...studioCodingToolbar, renderImChannelsSettingsCard, renderComputerUseSettingsCard, codingToolbarState: studioCodingToolbar.createCodingToolbarState(), workspaceTerminalPanel: null, ...globals };
   const sandbox = new Proxy(target, {
     has: () => true,
     get(current, key) {
@@ -381,6 +388,7 @@ export function createStudioState(overrides = {}) {
       intent: "",
     },
     templates: [],
+    product: { autonomyMode: "assisted" },
     workspaceDetail: null,
     agentInspection: {
       sessionId: "",

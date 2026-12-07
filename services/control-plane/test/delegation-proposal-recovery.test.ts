@@ -5,6 +5,7 @@ import { completionContractForReply, completionContractToolResults, generateProv
 import { listAgentDags } from "../src/agent-orchestration-store.js";
 import { upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { createDagProposal, getDagProposal, updateDagProposal } from "../src/dag-proposal-store.js";
+import { listConversationEventPage } from "../src/conversation-event-store.js";
 import { normalizeDagDefinition } from "../src/orchestration-protocol.js";
 import { routeConversationIntent } from "../src/conversation-intent-router.js";
 import { refineConversationIntent } from "../src/conversation-intent-intelligence.js";
@@ -24,6 +25,27 @@ function batchArguments() {
     synthesis: { name: "统筹汇总四城90后婚育统计", objective: "Compare all four cities and produce a sourced report", agent_id: "default-agent", agent_version: 2 },
   };
 }
+
+test("a durable proposal publishes its review-ready state before the conversation finishes", () => {
+  resetTestRoot();
+  const session = createSession({ title: "Independent review of upstream evidence" });
+  const proposal = createDagProposal({
+    sessionId: session.session_id, missionId: session.session_id, orchestratorAgentId: null,
+    sourceMessageId: null, sourceRevision: null, sourceOption: null, title: "Review", summary: "Review",
+    missionSpecContract: null,
+    plannerContext: { provider_id: null, model: null, orchestrator_agent_id: null, system_prompt_summary: null, fallback_used: false, fallback_reason: null },
+    dagDraft: {}, routeCompare: null, status: "draft",
+  });
+  const events = () => listConversationEventPage({ workspaceId: session.workspace_id || "default", sessionId: session.session_id,
+    afterSequence: 0, limit: 10 }).events.filter(event => event.payload.proposal_id === proposal.proposal_id);
+  assert.equal(events().length, 0);
+  updateDagProposal(session.session_id, proposal.proposal_id, current => ({ ...current, status: "review_ready" }));
+  assert.equal(getDagProposal(session.session_id, proposal.proposal_id)?.status, "review_ready");
+  updateDagProposal(session.session_id, proposal.proposal_id, current => ({ ...current, summary: "Revised summary" }));
+  assert.equal(events().length, 1);
+  assert.equal(events()[0]!.type, "conversation.workspace_updated");
+  assert.equal(events()[0]!.payload.proposal_status, "review_ready");
+});
 
 test("model-qualified multiple Agent assignments replace an older goal and cannot be downgraded by intent refinement", async () => {
   resetTestRoot();

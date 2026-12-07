@@ -123,9 +123,11 @@ function createState(ts: TS, view: CodeFileView): WorkspaceState {
   return state;
 }
 
-export function openCodeIntelProject(view: CodeFileView, timeoutMs: number): CodeIntelProject {
+export function openCodeIntelProject(view: CodeFileView, timeoutMs: number, subtree?: string): CodeIntelProject {
   const ts = requireTypeScript();
-  let state = states.get(view.root);
+  // The language service caches source snapshots, so separate read grants and index roots.
+  const cacheKey = JSON.stringify([view.root, view.scopeKey, subtree ?? null]);
+  let state = states.get(cacheKey);
   const tsconfig = loadCompilerOptions(ts, view);
   if (!state || state.tsconfigVersion !== tsconfig.version) {
     state?.service.dispose();
@@ -135,11 +137,11 @@ export function openCodeIntelProject(view: CodeFileView, timeoutMs: number): Cod
       states.get(oldest)?.service.dispose();
       states.delete(oldest);
     }
-    states.set(view.root, state);
+    states.set(cacheKey, state);
   }
   state.current = { view, deadline: Date.now() + timeoutMs };
   if (Date.now() - state.listedAt > ROOT_LIST_TTL_MS) {
-    const listed = view.list({ maxFiles: MAX_PROJECT_FILES, deadline: state.current.deadline, extensions: TS_EXTENSIONS });
+    const listed = view.list({ subtree, maxFiles: MAX_PROJECT_FILES, deadline: state.current.deadline, extensions: TS_EXTENSIONS });
     state.rootNames = listed.files.map((f) => f.absolute);
     state.truncated = listed.truncated;
     state.listedAt = Date.now();

@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { SESSION_LIFECYCLE, isTerminalStatus } from "@my-mate/shared-types/domain-lifecycle";
+import { quorumAbsorbedNodeIds } from "./agent-dag-quorum-policy.js";
 import { agentDagDeliveryAssessment } from "./agent-dag-aggregation.js";
 import { getConversationAction } from "./conversation-action-store.js";
 import { getDagProposal } from "./dag-proposal-store.js";
@@ -16,18 +17,31 @@ import { findLatestSessionMessage } from "./session-message-store.js";
 import { getSession, saveSessionFromAsyncProjection } from "./session-store.js";
 import { getJsonStorageBackend, runJsonStorageTransaction } from "./storage-backend.js";
 import { beginTaskCheckpoint, getLatestTaskCheckpoint, taskCheckpointContextSummary, transitionTaskCheckpoint } from "./task-checkpoint-store.js";
-import type { AgentDagRecord, AgentRunRecord, SessionMessageRecord, SessionRecord } from "./types.js";
+import type { AgentDagGateRecord, AgentDagRecord, AgentRunRecord, SessionMessageRecord, SessionRecord } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
 import { rootSessionFor } from "./web-source-store.js";
 import { collectWorkflowDags } from "./workflow-run-projection.js";
 import { inspectSandboxWorkspace, listRuntimeWorkspaceChangeSetsForSession } from "./runtime/workspace-change-set.js";
 import { auditPersistedWorkflowLifecycle } from "./workflow-lifecycle-audit.js";
 
-export function agentDagCompletionBarrier(dag: AgentDagRecord) {
+export function agentDagCompletionBarrier(
+  dag: AgentDagRecord,
+  prefetched: {
+    dags?: AgentDagRecord[];
+    agentRuns?: AgentRunRecord[];
+    gates?: AgentDagGateRecord[];
+    allChangeSets?: ReturnType<typeof listRuntimeWorkspaceChangeSetsForSession>;
+  } = {},
+) {
   if (!["completed", "failed", "cancelled"].includes(dag.status)) return [];
-  const audit = auditPersistedWorkflowLifecycle(dag);
-  const ownedDags = collectWorkflowDags(dag, listAgentDags(dag.workspace_id));
-  const ownedRuns = ownedDags.flatMap((candidate) => listWorkflowAgentRuns(dag.workspace_id, candidate.dag_id));
+  const ownedDags = prefetched.dags || collectWorkflowDags(dag, listAgentDags(dag.workspace_id));
+  const ownedRuns = prefetched.agentRuns || ownedDags.flatMap((candidate) => listWorkflowAgentRuns(dag.workspace_id, candidate.dag_id));
+  const audit = auditPersistedWorkflowLifecycle(dag, {
+    dags: ownedDags,
+    agentRuns: ownedRuns,
+    gates: prefetched.gates,
+    allChangeSets: prefetched.allChangeSets,
+  });
   const terminalNodeIds = new Set(ownedDags
     .flatMap((candidate) => candidate.nodes)
     .filter((node) => ["completed", "failed", "cancelled", "skipped"].includes(node.status))
@@ -45,12 +59,32 @@ export function agentDagCompletionBarrier(dag: AgentDagRecord) {
     issue.code === "terminal_nonterminal_node" && dag.status === "completed");
 }
 
+export function isAgentDagDeliveryRun(dag: AgentDagRecord, run: AgentRunRecord): boolean {
+  return !run.node_run_id && run.session_id === dag.session_id &&
+    run.metadata.agent_dag_id === dag.dag_id && run.metadata.orchestration_phase === "reduce";
+}
+
+function deliveryRequestId(dag: AgentDagRecord): string {
+  return `dag-delivery:${dag.dag_id}:${dag.state_revision}`;
+}
+
 export function agentDagAggregationProjection(
   workspaceId: string,
   dag: AgentDagRecord,
-  prefetched: { latestSummary?: SessionMessageRecord | null; agentRuns?: AgentRunRecord[] } = {},
+  prefetched: {
+    latestSummary?: SessionMessageRecord | null;
+    agentRuns?: AgentRunRecord[];
+    ownedDags?: AgentDagRecord[];
+    ownedAgentRuns?: AgentRunRecord[];
+    ownedGates?: AgentDagGateRecord[];
+    allChangeSets?: ReturnType<typeof listRuntimeWorkspaceChangeSetsForSession>;
+    parentSession?: SessionRecord | null;
+    ownedLeaseId?: string;
+  } = {},
 ) {
-  const parentSession = getSession(dag.session_id);
+  const parentSession = prefetched.parentSession === undefined
+    ? getSession(dag.session_id)
+    : prefetched.parentSession;
   const latestSummary = prefetched.latestSummary === undefined
     ? findLatestSessionMessage(
         dag.session_id,
@@ -75,21 +109,27 @@ export function agentDagAggregationProjection(
   const summaryText = latestSummary
     ? String(latestSummary.content?.text || latestSummary.content?.summary || "").trim()
     : "";
-  const runs = (prefetched.agentRuns || listWorkflowAgentRuns(workspaceId, dag.dag_id)).filter((run) =>
-    run.metadata?.agent_dag_id === dag.dag_id &&
-    run.metadata?.orchestration_phase === "reduce"
-  );
-  const latestRun = runs[0] || null;
+  const runs = (prefetched.agentRuns || listWorkflowAgentRuns(workspaceId, dag.dag_id)).filter(run => isAgentDagDeliveryRun(dag, run));
+  const latestRun = runs.find(run => (run.metadata.delivery_state_revision === undefined || run.metadata.delivery_state_revision === dag.state_revision) &&
+    (run.metadata.delivery_dag_status === undefined || run.metadata.delivery_dag_status === dag.status)) || null;
   const markedCompleted = parentSession?.metadata?.latest_aggregated_agent_dag_id === dag.dag_id &&
     parentSession?.metadata?.latest_agent_dag_aggregation_dag_status === dag.status &&
     parentSession?.metadata?.latest_agent_dag_aggregation_state_revision === dag.state_revision;
-  const barrier = agentDagCompletionBarrier(dag);
+  const barrier = agentDagCompletionBarrier(dag, {
+    dags: prefetched.ownedDags,
+    agentRuns: prefetched.ownedAgentRuns,
+    gates: prefetched.ownedGates,
+    allChangeSets: prefetched.allChangeSets,
+  });
   const completed = validStoredSummary && barrier.length === 0;
   const invalidStoredSummary = markedCompleted && !validStoredSummary;
   const terminal = ["completed", "failed", "cancelled"].includes(dag.status);
+  const lease = terminal && !completed ? getConversationTurnLease(workspaceId, dag.session_id) : null;
+  const busy = lease && lease.lease_id !== prefetched.ownedLeaseId && isConversationTurnLeaseActive(lease);
+  const delivering = busy && lease?.request_id === deliveryRequestId(dag);
   const status = completed
     ? "completed"
-    : barrier.length > 0 || latestRun?.status === "running" && isConversationTurnLeaseActive(getConversationTurnLease(workspaceId, latestRun.session_id || dag.session_id))
+    : barrier.length > 0 || busy
       ? "running"
     : latestRun?.status === "failed" || invalidStoredSummary
         ? "failed"
@@ -101,8 +141,12 @@ export function agentDagAggregationProjection(
     can_retry: terminal && status !== "completed" && status !== "running",
     attempt_count: runs.length,
     latest_run_id: latestRun?.agent_run_id || null,
-    error_code: barrier.length ? "agent_dag_completion_pending" : latestRun?.error_code || (invalidStoredSummary ? "agent_dag_aggregation_invalid" : null),
-    error_message: barrier.length ? barrier.map((issue) => issue.summary).join(" ") : latestRun?.error_message || (invalidStoredSummary
+    error_code: barrier.length ? "agent_dag_completion_pending" : delivering ? "agent_dag_aggregation_running" : busy ? "agent_dag_delivery_waiting_for_turn"
+      : latestRun?.error_code || (invalidStoredSummary ? "agent_dag_aggregation_invalid" : null),
+    error_message: barrier.length ? barrier.map((issue) => issue.summary).join(" ")
+      : delivering ? "The Main Agent final summary is already running."
+      : busy ? "Final delivery is waiting for the current conversation turn to finish."
+      : latestRun?.error_message || (invalidStoredSummary
       ? "The stored Main Agent summary did not satisfy the aggregation contract and must be regenerated."
       : null),
     completed_at: completed ? latestRun?.finished_at || parentSession?.updated_at || null : null,
@@ -110,8 +154,7 @@ export function agentDagAggregationProjection(
     summary_message_id: validStoredSummary ? latestSummary?.message_id || null : null,
     delivery: validStoredSummary ? latestSummary?.content?.agent_dag_delivery || null : null,
     coordination: (() => {
-      const owner = getSession(dag.session_id);
-      const parentId = owner ? rootSessionFor(owner) : dag.session_id;
+      const parentId = parentSession ? rootSessionFor(parentSession) : dag.session_id;
       const entries = listConversationInbox(workspaceId, parentId).filter((entry) =>
         entry.request_id.startsWith("dag-coordination:") && JSON.parse(entry.command.content!).dag_id === dag.dag_id);
       const recovery = entries.find((entry) => entry.status === "recovery_required");
@@ -132,7 +175,8 @@ export function agentDagAcceptanceGate(dag: AgentDagRecord): { allowed: boolean;
     return { allowed: false, reason: "The workflow still has unfinished work or a pending Human Gate." };
   }
   const agentNodeKinds = new Set(["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"]);
-  const requiredNodes = dag.nodes.filter((node) => node.status !== "skipped" && agentNodeKinds.has(node.kind));
+  const absorbed = quorumAbsorbedNodeIds(dag);
+  const requiredNodes = dag.nodes.filter((node) => node.status !== "skipped" && agentNodeKinds.has(node.kind) && !absorbed.has(node.node_id));
   const incompleteNode = requiredNodes.find((node) => node.status !== "completed");
   if (incompleteNode) {
     return { allowed: false, reason: `Step ${incompleteNode.name} did not succeed (${incompleteNode.status}).` };
@@ -200,7 +244,7 @@ export function createAgentDagDelivery(hooks: {
     const dag = getAgentDag(workspaceId, dagId);
     if (!dag || !["completed", "failed", "cancelled"].includes(dag.status)) return null;
     const lease = acquireConversationTurnLease({ workspaceId, sessionId: dag.session_id,
-      ownerId: `agent-dag-delivery:${process.pid}:${randomUUID()}`, requestId: `dag-delivery:${dagId}:${dag.state_revision}` });
+      ownerId: `agent-dag-delivery:${process.pid}:${randomUUID()}`, requestId: deliveryRequestId(dag) });
     if (!lease) return null;
     const controller = new AbortController();
     const ttlMs = resolveConversationTurnLeaseTtlMs();

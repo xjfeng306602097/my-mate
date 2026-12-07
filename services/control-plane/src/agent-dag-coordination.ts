@@ -178,6 +178,7 @@ export function agentDagCoordinationStable(dag: AgentDagRecord): boolean {
 
 const BLOCKED_REASON_TEXT: Record<string, string> = {
   artifact_authorization: "报告正文已保存，文件生成仍需任务工作区或桌面授权",
+  artifact_worker_unavailable: "报告正文已保存，但 Docker Desktop 或 Artifact Worker 镜像尚未就绪，启动后重试即可直接生成文件",
   workspace_authorization: "这一步需要任务工作区写入授权",
   web_evidence_unusable: "调研仍缺少可核验的网页来源；生成文件不会补齐资料核验",
   tool_budget: "已用完这一步的工具调用预算",
@@ -828,6 +829,7 @@ export function needsAgentDagReconciliation(dag: AgentDagRecord, hooks: {
       ["completed", "failed", "cancelled"].includes(dag.status)) return false;
     if (owner?.metadata?.latest_agent_dag_id === dag.dag_id &&
       owner.metadata.latest_agent_dag_aggregation_state_revision === dag.state_revision &&
+      owner.metadata.latest_agent_dag_aggregation_dag_status === dag.status &&
       owner.status === "completed" && owner.metadata.agent_dag_delivery !== undefined &&
       !recoveryPending &&
       pendingAgentDagCoordinationEvents(dag.session_id, dag.dag_id).length === 0) return false;
@@ -846,15 +848,18 @@ export function needsAgentDagReconciliation(dag: AgentDagRecord, hooks: {
     // supervisor tick. Keep the evidence available for inspection and let an
     // explicit recovery action repair the attempt before trying delivery again.
     if (["completed", "failed", "cancelled"].includes(dag.status)) {
-      return !hooks.historical && aggregation.status === "not_started" && aggregation.attempt_count === 0;
-    }
-    if (hooks.historical) {
+      if (aggregation.status !== "not_started") return false;
+      if (aggregation.attempt_count === 0) return !hooks.historical;
+      if (dag.status !== "completed") return false;
+      // A previous terminal outcome may already have been summarized. An
+      // accepted final result for the current outcome can now be published directly.
       const results = new Map(dag.nodes.flatMap((node) => {
         const result = listAgentResults(node.task_id).at(-1);
         return result ? [[node.task_id, result] as const] : [];
       }));
-      return !!qualifiedAgentDagFinalResult(dag, results) || agentDagDeliveryAssessment(dag, results).status === "partial";
+      return !!qualifiedAgentDagFinalResult(dag, results);
     }
+    if (hooks.historical) return false;
     if (["ready", "running", "waiting_human"].includes(dag.status)) {
       const owner = getSession(dag.session_id);
       const parentId = owner ? rootSessionFor(owner) : dag.session_id;

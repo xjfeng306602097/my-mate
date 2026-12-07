@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { validateResearchDefinition } from "./research-findings.js";
 import { isSuccessRoutingPort, isFailureRoutingPort } from "./runtime/edge-condition.js";
-import { effectiveAgentTaskTools, explicitDagArtifactPaths, inferExplicitWorkspaceFileDeliverables } from "./agent-task-file-contract.js";
+import { effectiveAgentTaskTools, explicitDagArtifactPaths, explicitRequiredWorkspaceInputs, inferExplicitWorkspaceFileDeliverables } from "./agent-task-file-contract.js";
+import { textHarness } from "./agent-execution-route.js";
+import { requiresConversationOnlyDelivery } from "./conversation-file-deliverable-intent.js";
+import { optionalWorkspaceInputPaths } from "./workspace-path-guard.js";
 import {
   addAgentDagTask,
   createAgentDag,
@@ -98,7 +102,7 @@ function strings(value: unknown): string[] {
     : [];
 }
 
-export const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "file-and-model-constraints-v9";
+export const DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION = "file-and-model-constraints-v10";
 
 export interface ExplicitDagIntentConformance {
   required: boolean;
@@ -275,21 +279,37 @@ export function requiresExplicitDagIntentConformance(value: string): boolean {
 }
 
 /** Protect explicit user-authored DAG structure from silent planner compression. */
+/** Workspace paths an earlier turn settled, frozen on the Proposal at creation. */
+export function proposalSettledPaths(proposal: { metadata?: Record<string, unknown> | null }): string[] {
+  const value = proposal.metadata?.intent_settled_paths;
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
 export function evaluateExplicitDagIntentConformance(input: {
   objective: string;
   definition: DagDefinition;
+  /**
+   * Workspace paths that earlier, already finished turns of the same Task
+   * read or delivered. A follow-up Workflow must not be forced to re-read or
+   * re-produce them unless its own request names them again.
+   */
+  settledPaths?: Iterable<string>;
 }): ExplicitDagIntentConformance {
   const objective = String(input.objective || "");
+  const settled = new Set([...(input.settledPaths || [])].map((value) => value.replaceAll("\\", "/").replace(/^\.\//u, "").toLowerCase()));
+  const unsettled = (path: string) => !settled.has(path.replaceAll("\\", "/").replace(/^\.\//u, "").toLowerCase());
+  const conversationOnly = requiresConversationOnlyDelivery(objective);
+  const requiredInputs = explicitRequiredWorkspaceInputs(objective).filter(unsettled);
   const nodeExpectation = explicitDagNodeExpectation(objective);
   const requestedAgentIds = explicitDagAgentIds(objective);
-  const requiredArtifacts = [...new Set(objective.split(/[。！？;；\n]|\.(?=\s|$)/u).flatMap(clause => {
+  const requiredArtifacts = conversationOnly ? [] : [...new Set(objective.split(/[。！？;；\n]|\.(?=\s|$)/u).flatMap(clause => {
     // Referenced contracts and existing inputs are evidence to read, not
     // additional files that every plan must promise to recreate.
     if (/的(?:契约|规范)/u.test(clause) && !/写|保存|产出|生成|创建|导出|输出/u.test(clause)) return [];
     return /\b(?:read|existing|input|source|provided)\b|读取|阅读|参考|依据|根据|基于|按照|只读|已有|输入(?:文件|数据)|测试数据|原始(?:文件|数据)|禁止修改|现有(?:输入)?文件|当前\s*Workspace/iu.test(clause)
       ? inferExplicitWorkspaceFileDeliverables([clause])
       : explicitDagArtifactPaths(clause);
-  }))];
+  }))].filter(unsettled);
   const permissionIntent = parseExplicitPermissionIntent(objective);
   const parallelJoinIntent = parseParallelJoinIntent(objective);
   const branchFanOutControlsCount = nodeExpectation?.source === "branch_count" &&
@@ -303,6 +323,22 @@ export function evaluateExplicitDagIntentConformance(input: {
   }));
   const missingAgentIds = requestedAgentIds.filter((agentId) => !actualByAgentId.has(agentId.toLowerCase()));
   const gaps: string[] = [];
+  const proposedRequired = new Set(input.definition.nodes.flatMap((node) => optionalWorkspaceInputPaths(node.metadata.required_workspace_inputs)));
+  for (const file of requiredInputs) {
+    if (!proposedRequired.has(file)) gaps.push(`The user requires reading ${file}. Add it to required_workspace_inputs on its reading step.`);
+  }
+  for (const node of input.definition.nodes) {
+    const requiredPaths = optionalWorkspaceInputPaths(node.metadata.required_workspace_inputs);
+    for (const file of optionalWorkspaceInputPaths(node.metadata.optional_workspace_inputs)) {
+      if (requiredPaths.includes(file) || requiredInputs.includes(file)) gaps.push(`Step ${node.node_id} lists required input ${file} as optional.`);
+    }
+    if (requiredPaths.length && (!node.agent_selector || (node.metadata.allowed_tools_explicit !== false && !node.allowed_tools.includes("workspace_read_text")))) {
+      gaps.push(`Step ${node.node_id} needs workspace_read_text to verify its required workspace inputs.`);
+    }
+    if (conversationOnly && (expectedContractArtifacts(node.output_contract).length || node.output_contract.required_download_extension || node.output_contract.required_source_inclusions)) {
+      gaps.push(`Step ${node.node_id} adds a file deliverable, but the user requested the final result in the conversation only. Remove the file contract.`);
+    }
+  }
   const actualCountForExpectation = nodeExpectation?.scope === "total" ? actualTotalNodeCount : actualNodeCount;
   const nodeCountFailed = expectedNodeCount !== null && (
     nodeExpectation?.operator === "minimum"
@@ -408,8 +444,12 @@ export function evaluateExplicitDagIntentConformance(input: {
       gaps.push(`Explicit dependency ${edge.from_node_id} -> ${edge.to_node_id} is missing from the Proposal.`);
     }
   }
+  for (const item of explicitTopology.exclusive_dependencies) {
+    const unexpected = [...(upstreamByNode.get(item.node_id) || [])].filter(id => !item.depends_on.includes(id));
+    if (unexpected.length) gaps.push(`Step ${item.node_id} must depend only on ${item.depends_on.join(", ")}. Remove direct dependencies on ${unexpected.join(", ")}.`);
+  }
   for (const [left, right] of explicitTopology.parallel_pairs) {
-    if (actualEdges.has(`${left}->${right}`) || actualEdges.has(`${right}->${left}`)) {
+    if (ancestorSets.get(left)?.has(right) || ancestorSets.get(right)?.has(left)) {
       gaps.push(`Nodes ${left} and ${right} must remain parallel in the Proposal.`);
     }
   }
@@ -482,7 +522,7 @@ export function evaluateExplicitDagIntentConformance(input: {
     }
   }
 
-  const required = requiresExplicitDagIntentConformance(objective);
+  const required = conversationOnly || requiredInputs.length > 0 || proposedRequired.size > 0 || requiresExplicitDagIntentConformance(objective);
   return {
     required,
     status: !required ? "not_required" : gaps.length ? "failed" : "passed",
@@ -1103,6 +1143,11 @@ export function validateDagDefinition(
   definition: DagDefinition,
   options: DagDefinitionValidationOptions = {},
 ): void {
+  try {
+    validateResearchDefinition(definition.nodes);
+  } catch (error) {
+    throw Object.assign(error as Error, { code: "dag_research_requirements_invalid" });
+  }
   if (!definition.objective) throw Object.assign(new Error("DagDefinition objective is required."), { code: "dag_definition_objective_missing" });
   const ids = definition.nodes.map((node) => node.node_id);
   if (ids.some((id) => !id)) throw Object.assign(new Error("Every DAG node requires node_id."), { code: "dag_definition_node_id_missing" });
@@ -1238,6 +1283,8 @@ export function compileDagProposalToAgentDag(input: {
   // Legacy definitions can retain only a compact display objective. Preserve
   // the original task brief as the authority for explicit-DAG conformance.
   intentObjective?: string;
+  /** Paths settled by earlier turns, frozen on the Proposal at creation. */
+  intentSettledPaths?: Iterable<string>;
   workspaceBindingId?: string | null;
   createdBy: string;
   availableToolNames?: Iterable<string>;
@@ -1259,6 +1306,7 @@ export function compileDagProposalToAgentDag(input: {
       || input.proposal.mission_spec_contract?.objective?.trim()
       || definition.objective,
     definition,
+    settledPaths: input.intentSettledPaths ?? proposalSettledPaths(input.proposal),
   });
   if (intentConformance.status === "failed") {
     throw Object.assign(new Error(intentConformance.gaps.join(" ")), {
@@ -1396,6 +1444,19 @@ export function compileDagProposalToAgentDag(input: {
       code: "agent_tool_authority_missing", node_id: node.node_id, missing_tools: deniedTools,
     });
     const kind = binding.agent_role === "reviewer" ? "reviewer" : node.kind;
+    const harness = textHarness(binding);
+    if (requiresAgent && harness) {
+      if (selectedRoutingMode !== "pinned" || selectedVersion?.model_policy.provider_connection_id !== binding.provider_connection_id ||
+          !["agent_task", "reviewer"].includes(node.kind) || effectiveTools.size || node.allowed_skills.length ||
+          binding.skill_policy.locked_skills.length || binding.skill_policy.dynamic_activation ||
+          binding.workspace_policy.read || binding.workspace_policy.write ||
+          expectedContractArtifacts(node.output_contract).length || node.output_contract.required_download_extension ||
+          node.output_contract.required_source_inclusions) {
+        throw Object.assign(new Error(`Node ${node.node_id} must select a pinned Agent for text input and output. Choose a tool-capable Agent for files or Workspace operations.`), {
+          code: harness === "deepseek-harness" ? "deepseek_harness_text_workflow_required" : "desktop_agent_text_workflow_required", node_id: node.node_id,
+        });
+      }
+    }
     const entryPolicy = isPlainObject(node.metadata.entry_policy) ? node.metadata.entry_policy : {};
     const requiresUpstreamEvidence = kind === "reviewer" || node.metadata.requires_upstream_evidence === true || entryPolicy.requires_upstream_evidence === true;
     if (requiresUpstreamEvidence && node.depends_on.length === 0) {
@@ -1431,11 +1492,17 @@ export function compileDagProposalToAgentDag(input: {
   const missionDeliverables = input.proposal.mission_spec_contract?.executionContract?.deliverables || [];
   const declaredDeliverables = new Set(definition.nodes.flatMap((node) => expectedContractArtifacts(node.output_contract)));
   const unassignedMissionDeliverables = missionDeliverables.filter((deliverable) => !declaredDeliverables.has(deliverable));
-  const fallbackDeliveryNodeId = unassignedMissionDeliverables.length
+  const fallbackDeliveryNode = unassignedMissionDeliverables.length
     ? [...planned].reverse().find(({ node, kind }) => kind !== "reviewer" && (
         kind === "agent_task" || kind === "repeat_until" || kind === "review_loop" || kind === "subworkflow"
-      ))?.node.node_id || null
+      ))
     : null;
+  if (fallbackDeliveryNode && textHarness(fallbackDeliveryNode.binding)) {
+    throw Object.assign(new Error("Assign file deliverables to a tool-capable workflow node."), {
+      code: fallbackDeliveryNode.binding.runtime_policy.executor === "deepseek-harness" ? "deepseek_harness_text_workflow_required" : "desktop_agent_text_workflow_required", node_id: fallbackDeliveryNode.node.node_id,
+    });
+  }
+  const fallbackDeliveryNodeId = fallbackDeliveryNode?.node.node_id || null;
   let dag: AgentDagRecord | null = null;
   try {
     const proposalInputs = isPlainObject(input.proposal.metadata.inputs)

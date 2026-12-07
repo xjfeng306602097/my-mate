@@ -48,7 +48,9 @@ test("harness capability projection only exposes runtimes that pass the same pro
   for (const runtime of supported.filter((item) => item !== "local")) {
     assert.deepEqual(capabilities[runtime]?.controls, ["cancel"]);
     assert.equal(capabilities[runtime]?.native_human_gate, false);
-    assert.equal(capabilities[runtime]?.tool_budget_admission, runtime === "claude-sdk" || runtime === "glm" ? "pre_tool" : "unsupported");
+    if (runtime !== "claude-sdk" && runtime !== "glm") {
+      assert.equal(capabilities[runtime]?.tool_budget_admission, "unsupported");
+    }
   }
 });
 
@@ -85,6 +87,24 @@ test("command-mode Claude and GLM advertise no bounded tool admission", () => {
     MY_MATE_GLM_HARNESS: "command",
   };
   const capabilities = getHarnessCapabilities(env);
+  assert.equal(capabilities["claude-sdk"]?.tool_budget_admission, "unsupported");
+  assert.equal(capabilities.glm?.tool_budget_admission, "unsupported");
+});
+
+test("custom CLI and first-party policy configurations do not advertise bounded tool admission", () => {
+  const env = {
+    ...envWithoutProviderCredentials(),
+    ANTHROPIC_API_KEY: "fixture-claude-key",
+    ANTHROPIC_BASE_URL: "https://api.anthropic.com/",
+    GLM_API_KEY: "fixture-glm-key",
+    MY_MATE_GLM_ANTHROPIC_BASE_URL: "https://glm.example.test/anthropic",
+    MY_MATE_CLAUDE_HARNESS: "agent-sdk",
+    MY_MATE_GLM_HARNESS: "agent-sdk",
+    MY_MATE_CLAUDE_CODE_EXECUTABLE: "",
+  };
+  assert.equal(getHarnessCapabilities(env)["claude-sdk"]?.tool_budget_admission, "unsupported");
+  const customExecutable = { ...env, ANTHROPIC_BASE_URL: "https://fixture.invalid", MY_MATE_CLAUDE_CODE_EXECUTABLE: "C:/configured/claude.exe" };
+  const capabilities = getHarnessCapabilities(customExecutable);
   assert.equal(capabilities["claude-sdk"]?.tool_budget_admission, "unsupported");
   assert.equal(capabilities.glm?.tool_budget_admission, "unsupported");
 });

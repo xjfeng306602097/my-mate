@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import path from "node:path";
 import test from "node:test";
+import { WORKER_EVIDENCE_DIR } from "../src/config.js";
 import { classifyUsageCompleteness } from "../src/evaluation/run-evidence-snapshot.js";
 import type { WorkerEvidence } from "../src/runtime-protocol.js";
+import { getJsonStorageBackend } from "../src/storage-backend.js";
 import {
   listWorkerEvidence,
   saveWorkerEvidence,
@@ -83,6 +86,24 @@ test("Worker evidence deduplicates native provider events independently of evide
 
   assert.equal(duplicate.evidence_id, first.evidence_id);
   assert.equal(listWorkerEvidence("run-evidence-v2").length, 1);
+});
+
+test("Worker evidence stores long IDs in compact files and reuses legacy receipts", () => {
+  resetTestRoot();
+  const runId = "conversation-worker:sess_fixture:12345678-1234-1234-1234-123456789012";
+  const directory = path.join(WORKER_EVIDENCE_DIR, encodeURIComponent(runId));
+  const storage = getJsonStorageBackend();
+  const legacy = evidence({ run_id: runId, evidence_id: "legacy:usage" });
+  storage.ensureDir(directory);
+  storage.writeJson(path.join(directory, `${encodeURIComponent(legacy.evidence_id)}.json`), legacy);
+  assert.equal(saveWorkerEvidence({ ...legacy, summary: "duplicate" }).summary, legacy.summary);
+
+  const long = evidence({ run_id: runId, evidence_id: `${runId}:${"native-event:".repeat(23)}model_text` });
+  saveWorkerEvidence(long);
+  assert.equal(saveWorkerEvidence({ ...long, summary: "duplicate" }).summary, long.summary);
+  assert.deepEqual(new Set(listWorkerEvidence(runId).map(item => item.evidence_id)), new Set([legacy.evidence_id, long.evidence_id]));
+  assert.deepEqual(storage.listJsonFiles(directory).map(file => path.basename(file)).sort()
+    .map(file => file.replace(/^@[a-f0-9]{64}\.json$/u, "compact")), ["compact", "legacy%3Ausage.json"]);
 });
 
 test("usage completeness does not treat synthetic unavailable usage as complete", () => {

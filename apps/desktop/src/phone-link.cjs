@@ -20,7 +20,7 @@ class DesktopPhoneLink {
   start() {
     if (this.enabled) return;
     this.enabled = true;
-    this.connect();
+    if (this.origin) this.connect();
     this.expiry = setInterval(() => {
       for (const [id, peer] of this.peers) {
         if (peer.token && !this.remote.store.authenticate(peer.token, this.remote.credential())) this.closePeer(id);
@@ -48,31 +48,38 @@ class DesktopPhoneLink {
       let msg;
       try { msg = JSON.parse(raw); } catch { return socket.terminate(); }
       if (msg?.type === "ready") { this.ready = true; this.delay = 1000; return; }
-      if (msg?.type !== "offer" || !/^[a-f0-9-]{36}$/.test(msg.attempt) || !/^[a-f0-9-]{36}$/.test(msg.nonce)
-          || typeof msg.sdp !== "string" || msg.sdp.length > 64 * 1024 || !Array.isArray(msg.iceServers)) return;
-      if (this.peers.size >= 16 || this.peers.has(msg.attempt)) return this.signal({ type: "unavailable", attempt: msg.attempt });
-      const peer = { offer: msg, socket, controller: new AbortController(), requests: new Map(), authPending: false, token: "" };
-      peer.timer = setTimeout(() => this.closePeer(msg.attempt), 60_000);
-      this.peers.set(msg.attempt, peer);
-      this.emit(msg);
+      if (!this.acceptOffer(msg, answer => { if (socket === this.socket) this.signal(answer); })) {
+        if (msg?.type === "offer") this.signal({ type: "unavailable", attempt: msg.attempt });
+      }
     });
   }
 
-  issue() {
-    if (!this.ready || !this.remote.status().enabled) throw new Error("手机连接服务尚未就绪，请稍后重试。");
+  acceptOffer(offer, reply) {
+    if (!this.enabled || !this.remote.status().enabled || offer?.type !== "offer" || !/^[a-f0-9-]{36}$/.test(offer.attempt)
+        || !/^[a-f0-9-]{36}$/.test(offer.nonce) || typeof offer.sdp !== "string" || offer.sdp.length > 64 * 1024
+        || !Array.isArray(offer.iceServers) || this.peers.size >= 16 || this.peers.has(offer.attempt)) return false;
+    const peer = { offer, reply, controller: new AbortController(), requests: new Map(), authPending: false, token: "" };
+    peer.timer = setTimeout(() => this.closePeer(offer.attempt), 60_000);
+    this.peers.set(offer.attempt, peer);
+    this.emit(offer);
+    return true;
+  }
+
+  issue(lan) {
+    if ((!lan && !this.ready) || !this.remote.status().enabled) throw new Error("手机连接服务尚未就绪，请稍后重试。");
     const { secret, expiresAt } = this.invitation.issue(this.remote.credential());
-    return { text: `mymate-phone:${Buffer.from(JSON.stringify({ v: 1, relay: this.origin, route: this.identity.route,
-      key: this.identity.publicKey, invite: secret })).toString("base64url")}`, expiresAt };
+    return { text: `mymate-phone:${Buffer.from(JSON.stringify({ v: 1, relay: lan?.relay || this.origin, route: this.identity.route,
+      key: this.identity.publicKey, invite: secret, ...(lan ? { pin: lan.pin } : {}) })).toString("base64url")}`, expiresAt };
   }
 
   signal(message) { if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(JSON.stringify(message)); }
 
   answer(id, sdp) {
     const peer = this.peers.get(id);
-    if (!peer || peer.answered || peer.socket !== this.socket || typeof sdp !== "string" || sdp.length > 64 * 1024
+    if (!peer || peer.answered || typeof sdp !== "string" || sdp.length > 64 * 1024
         || !/^a=fingerprint:sha-256 [\dA-F:]+\r?$/mi.test(sdp)) return this.closePeer(id);
     peer.answered = true;
-    this.signal({ type: "answer", attempt: id, sdp, signature: signedAnswer(this.identity, peer.offer, sdp) });
+    peer.reply({ type: "answer", attempt: id, sdp, signature: signedAnswer(this.identity, peer.offer, sdp) });
   }
 
   send(id, frame) { if (this.peers.has(id)) this.emit({ type: "frame", attempt: id, frame }); }
@@ -85,7 +92,7 @@ class DesktopPhoneLink {
     for (const call of peer.requests.keys()) this.cancelRequest(peer, call);
     peer.controller.abort();
     peer.channel?.terminate();
-    if (!peer.answered && peer.socket === this.socket) this.signal({ type: "unavailable", attempt: id });
+    if (!peer.answered) peer.reply({ type: "unavailable", attempt: id });
     this.emit({ type: "close", attempt: id });
   }
 

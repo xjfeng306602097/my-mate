@@ -4,13 +4,13 @@ import { listArtifacts } from "../artifact-store.js";
 import { listRunEvents } from "../event-store.js";
 import { listHumanInputs } from "../human-input-store.js";
 import { listNodeRuns } from "../node-run-store.js";
-import { projectTaskActivityEvents } from "../workflow-run-projection.js";
+import { projectTaskActivityEvents, workflowNodeStatus, workflowRunStatus } from "../workflow-run-projection.js";
 import { getActiveWorkspaceId } from "../request-security.js";
 import { getSession, listSessions } from "../session-store.js";
 import { getRun } from "../run-store.js";
 import { getRunPlan } from "../run-plan-store.js";
 import { listAgentDagEvents } from "../agent-dag-event-store.js";
-import { getAgentDagRetryPlan, listAgentDags, listAgentTasks } from "../agent-orchestration-store.js";
+import { getAgentDag, getAgentDagRetryPlan, getAgentTask, listAgentDagGates, listAgentDags, listAgentTasks } from "../agent-orchestration-store.js";
 import type { ApprovalRecord, AgentDagRecord, EventRecord, MobileInboxItem, MobileRunDetail, MobileRunFollowUp, MobileRunSummary, MobileWorkflowDetail, MobileWorkflowTaskItem, MobileWorkflowSummary, MobileWorkflowControlAction, HumanInputRecord, WorkflowRunSummary } from "../types.js";
 import { isPlainObject } from "../utils.js";
 import { workflowRunListSummaries, workflowRunFacts } from "./workflow-run-projection.js";
@@ -115,10 +115,37 @@ export function buildMobileRunSummary(
   };
 }
 
-export function buildMobileWorkflowSummaries(): MobileWorkflowSummary[] {
+export function buildMobileWorkflowSummaries(workspaceId = getActiveWorkspaceId() || "default"): MobileWorkflowSummary[] {
+  const workspaceSessionIds = new Set(
+    listSessions()
+      .filter((session) => (session.workspace_id || "default") === workspaceId)
+      .map((session) => session.session_id),
+  );
+  const allWorkspaceDags = listAgentDags(workspaceId);
+  const dagsBySession = new Map<string, AgentDagRecord[]>();
+  const roots: AgentDagRecord[] = [];
+  for (const dag of allWorkspaceDags) {
+    if (!workspaceSessionIds.has(dag.session_id)) continue;
+    const list = dagsBySession.get(dag.session_id) || [];
+    list.push(dag);
+    dagsBySession.set(dag.session_id, list);
+    if (!dag.parent_dag_id) roots.push(dag);
+  }
+  roots.sort((left, right) =>
+    right.updated_at.localeCompare(left.updated_at) || right.dag_id.localeCompare(left.dag_id),
+  );
+  const activeRoots = roots.filter((root) => !["completed", "failed", "cancelled"].includes(root.status));
+  const candidateIds = new Set<string>(activeRoots.map((root) => root.dag_id));
+  const candidateRoots = [...activeRoots];
+  for (const root of roots) {
+    if (candidateRoots.length >= 25) break;
+    if (candidateIds.has(root.dag_id)) continue;
+    candidateIds.add(root.dag_id);
+    candidateRoots.push(root);
+  }
   const summaries: MobileWorkflowSummary[] = [];
-  for (const root of listMobileWorkflowRoots()) {
-    const sessionDags = listAgentDags(root.workspace_id, root.session_id);
+  for (const root of candidateRoots) {
+    const sessionDags = dagsBySession.get(root.session_id) || [root];
     const run = workflowRunListSummaries([root], sessionDags)[0];
     if (!run) continue;
     summaries.push(mobileWorkflowSummary(run, root, getAgentDagRetryPlan(root.workspace_id, root.dag_id).retryable));
@@ -129,15 +156,16 @@ export function buildMobileWorkflowSummaries(): MobileWorkflowSummary[] {
 }
 
 export function listMobileWorkflowRoots(workspaceId = getActiveWorkspaceId() || "default"): AgentDagRecord[] {
-  const roots: AgentDagRecord[] = [];
-  for (const session of listSessions()) {
-    const sessionWorkspaceId = session.workspace_id || "default";
-    if (sessionWorkspaceId !== workspaceId) continue;
-    roots.push(...listAgentDags(sessionWorkspaceId, session.session_id).filter((dag) => !dag.parent_dag_id));
-  }
-  return roots.sort((left, right) =>
-    right.updated_at.localeCompare(left.updated_at) || right.dag_id.localeCompare(left.dag_id),
+  const workspaceSessionIds = new Set(
+    listSessions()
+      .filter((session) => (session.workspace_id || "default") === workspaceId)
+      .map((session) => session.session_id),
   );
+  return listAgentDags(workspaceId)
+    .filter((dag) => !dag.parent_dag_id && workspaceSessionIds.has(dag.session_id))
+    .sort((left, right) =>
+      right.updated_at.localeCompare(left.updated_at) || right.dag_id.localeCompare(left.dag_id),
+    );
 }
 
 export function mobileWorkflowControlActions(
@@ -179,8 +207,11 @@ export function buildMobileWorkflowDetail(
   workflowRunId: string,
   workspaceId = getActiveWorkspaceId() || "default",
 ): MobileWorkflowDetail | null {
-  const root = listMobileWorkflowRoots(workspaceId).find((dag) => dag.dag_id === workflowRunId);
-  if (!root) return null;
+  const candidate = getAgentDag(workspaceId, workflowRunId);
+  if (!candidate || candidate.parent_dag_id) return null;
+  const session = getSession(candidate.session_id);
+  if (!session || (session.workspace_id || "default") !== workspaceId) return null;
+  const root = candidate;
   const sessionDags = listAgentDags(root.workspace_id, root.session_id);
   const facts = workflowRunFacts(root, sessionDags);
   const taskById = new Map(facts.dags.flatMap((dag) => listAgentTasks(root.workspace_id, dag.dag_id)).map((task) => [task.task_id, task]));
@@ -244,23 +275,71 @@ export function buildMobileWorkflowDetail(
 
 export function buildMobileInboxItems(workspaceId = getActiveWorkspaceId() || "default"): MobileInboxItem[] {
   const workflowItems: MobileInboxItem[] = [];
-  for (const root of listMobileWorkflowRoots(workspaceId)) {
-    const detail = buildMobileWorkflowDetail(root.dag_id, workspaceId);
-    if (!detail) continue;
-    for (const gate of detail.gates.filter((item) => item.status === "pending")) {
-      const task = detail.tasks.find((item) => item.node_id === gate.node_id) || null;
+  const pendingGates = listAgentDagGates(workspaceId).filter((gate) => gate.status === "pending");
+  if (pendingGates.length > 0) {
+    const allWorkspaceDags = listAgentDags(workspaceId);
+    const dagById = new Map(allWorkspaceDags.map((dag) => [dag.dag_id, dag]));
+    const sessionCache = new Map<string, ReturnType<typeof getSession>>();
+    const getCachedSession = (sessionId: string) => {
+      if (!sessionCache.has(sessionId)) sessionCache.set(sessionId, getSession(sessionId));
+      return sessionCache.get(sessionId) ?? null;
+    };
+    const rootByGateId = new Map<string, { root: AgentDagRecord; gateDag: AgentDagRecord }>();
+    for (const gate of pendingGates) {
+      const gateDag = dagById.get(gate.dag_id) || null;
+      if (!gateDag) continue;
+      let current: AgentDagRecord | null = gateDag;
+      const visited = new Set<string>();
+      while (current && current.parent_dag_id && !visited.has(current.dag_id)) {
+        visited.add(current.dag_id);
+        current = dagById.get(current.parent_dag_id) || null;
+      }
+      if (!current || current.parent_dag_id) continue;
+      const session = getCachedSession(current.session_id);
+      if (!session || (session.workspace_id || "default") !== workspaceId) continue;
+      rootByGateId.set(gate.gate_id, { root: current, gateDag });
+    }
+    for (const gate of pendingGates) {
+      const resolved = rootByGateId.get(gate.gate_id);
+      if (!resolved) continue;
+      const { root, gateDag } = resolved;
+      const node = gateDag.nodes.find((candidate) => candidate.node_id === gate.node_id) || null;
+      const agentTask = node ? getAgentTask(workspaceId, node.task_id) : null;
+      const nodeStatus = node ? workflowNodeStatus(node.status) : null;
+      const task: MobileWorkflowTaskItem | null = node && nodeStatus
+        ? {
+            workflow_run_id: root.dag_id,
+            dag_id: gateDag.dag_id,
+            node_id: node.node_id,
+            task_id: node.task_id,
+            name: node.name || agentTask?.title || node.node_id,
+            kind: node.kind,
+            status: nodeStatus,
+            progress: {
+              percent: nodeStatus === "completed" || nodeStatus === "skipped" || nodeStatus === "failed" || nodeStatus === "cancelled"
+                ? 100
+                : nodeStatus === "running" ? 50 : 0,
+              message: gate.prompt || (nodeStatus === "completed" ? "Completed" : nodeStatus.replaceAll("_", " ")),
+              updated_at: agentTask?.updated_at || gateDag.updated_at,
+            },
+            attempt: Math.max(1, Number(node.metadata?.execution_generation || 1)),
+            current_blocker: gate.prompt || null,
+            agent_name: node.binding_snapshot?.agent_name || "",
+            updated_at: agentTask?.updated_at || gateDag.updated_at,
+          }
+        : null;
       workflowItems.push({
         kind: gate.gate_type === "input" ? "human_input" : "approval",
         request_id: gate.gate_id,
         run_id: null,
-        workflow_run_id: detail.workflow.workflow_run_id,
+        workflow_run_id: root.dag_id,
         gate_id: gate.gate_id,
         // Canonical Workflow gates use logical node IDs, not legacy Run
         // node_run IDs. Keep this compatibility field null to avoid clients
         // constructing a legacy `/runs/:runId` node link from it.
         node_run_id: null,
-        run_status: detail.workflow.status,
-        intent: detail.workflow.objective,
+        run_status: workflowRunStatus(root.status),
+        intent: root.objective,
         summary: gate.prompt,
         requested_at: gate.created_at,
         task,

@@ -2,7 +2,11 @@ import http from "node:http";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { WebSocket } from "ws";
+import { createRequire } from "node:module";
+
+// The repository root has no runtime dependencies; resolve ws from the Control
+// Plane package exactly like standalone-multi-agent-e2e.mjs does.
+const { WebSocket } = createRequire(new URL("../services/control-plane/package.json", import.meta.url))("ws");
 
 const root = path.resolve(import.meta.dirname, "..");
 const controlPlaneRoot = path.join(root, "services", "control-plane");

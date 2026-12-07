@@ -70,6 +70,14 @@ waiting and terminates the helper; automatic recall retains its fail-open
 behavior. `MY_MATE_MEMORY_RETRIEVAL_TIMEOUT_MS` can adjust this deadline between
 100 ms and 120 seconds. Timeout does not trigger a second rebuild attempt.
 
+Automatic recall gives relevant current-project records priority on
+project-specific questions. Short references to a previous procedure use the
+preceding user request as the lookup query. Configured embeddings can recover
+rephrased or cross-language matches. Automatic recall gives embedding work up
+to 1.2 seconds and falls back to the available local evidence when that budget
+expires. A later request can retry the provider. An explicit search can warm
+document vectors on a cold corpus.
+
 SQLite cache hits use the storage revision and SQLite `data_version`, so writes
 from other connections invalidate cached results. Unrelated storage writes also
 invalidate conservatively; frequent writes can therefore reduce the cache benefit.
@@ -340,6 +348,33 @@ Salary/market research requires live source evidence by default. A model cannot
 override the user's request by proposing offline estimates; explicit user
 requests for offline analysis remain supported. Existing estimated results stay
 in history and do not become verified research merely because a PDF was rendered.
+
+## Research evidence contracts
+
+For a source-backed comparison, list the approved evidence items in each collecting node's `output_contract.research_requirements`. Each item names one scope, indicator and period. Use unique IDs across the plan. Set `required` to `false` for updates the user only wants when available. A plan review shows the checklist before execution.
+
+```json
+{
+  "research_requirements": [{
+    "id": "cedar_latency_2025", "scope": "Package Cedar",
+    "metric": "Median response time", "period": "2025", "required": true,
+    "unit": "ms", "basis": "Warm cache fixture"
+  }],
+  "research_source_indexes": ["https://publisher.example/reports"]
+}
+```
+
+Each node submits `research_findings` in the final JSON object. A verified entry contains `id`, `status`, `value`, `observed_at`, `quote` and the persisted `action_id` for the readable source. Optionally supply `source_label` in the plan when the excerpt must contain a known table row or series label. Use `latest` in the plan for the most recent dated result found in that run. An explicit gap uses `not_found` after a search or read, or `source_unavailable` after a recorded lookup failure. The existing completion gate checks required items and retains source-matched items on continuation. The ledger travels with the pinned AgentResult through the existing dependency reader.
+
+Use `{{research_evidence}}` on its own line in a downstream PDF or DOCX draft with research dependencies. It inserts the approved checklist with dated values, source links and disclosed gaps. Use `{{research:cedar_latency_2025}}` for a fact in the report and `{{research-difference:left_id:right_id}}` for a numeric difference. The difference requires matching metric, observation date, unit and basis. The render gate checks these references and flags literal figures beside declared metric names. The ledger verifies the submitted excerpt against the saved source. Editorial judgments and the relevance of arbitrary prose still require review.
+
+When search yields no usable result, authorized source readers get up to three unread directory links from the approved indexes or same-origin links in pages already read. The next read goes through the usual capability, network policy and budget checks. The Outputs view shows source matches and outstanding items independently of file readiness.
+
+In a `dag_propose` worker node, `optional_workspace_inputs` lists exact workspace-relative paths the user allows to be missing. The approval screen shows these paths. An audited `workspace_read_text` miss for one of them can produce a partial result with the missing path attached, while the remaining acceptance checks still run. Permission errors, undeclared paths and required verification still follow normal recovery. Partial results do not authorize Workspace Apply. When reading dependencies, use their inline citations as given. Request `field=sources` only with the exact digest in that dependency's `sources_manifest`.
+
+Use `required_workspace_inputs` for mandatory text inputs. The approval screen shows them separately and the runtime requires a successful `workspace_read_text` receipt for each path. Conversation-only plans do not infer downloadable files from step prose, and a contradictory explicit file contract prevents approval. Explicitly exclusive dependency lists cannot silently acquire extra direct inputs.
+
+For eligible read-only workflows with a published partial delivery, **Continue after adding files** checks the original workspace and creates an updated run. It snapshots unaffected results without a Provider invocation, runs only the incomplete steps and their downstream consumers, and publishes a new report. The prior report and its result bindings stay available. Complex control flow, review and write workflows require their existing explicit recovery paths.
 
 ## Known Limitations and Deferred Work
 

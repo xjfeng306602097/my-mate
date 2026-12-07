@@ -161,3 +161,64 @@ test("relational primary workflow authority claims use the same fencing semantic
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("sqlite-kv workflow authority claims increment fencing tokens monotonically", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-workflow-authority-sqlite-kv-"));
+  const databasePath = path.join(root, "_storage", "control-plane.sqlite3");
+  const previousDataDir = DATA_DIR;
+  const previousBackend = getJsonStorageBackend();
+  const previous = {
+    backend: process.env.MY_MATE_STORAGE_BACKEND,
+    sqlitePath: process.env.MY_MATE_SQLITE_PATH,
+  };
+  try {
+    process.env.MY_MATE_STORAGE_BACKEND = "sqlite";
+    process.env.MY_MATE_SQLITE_PATH = databasePath;
+    overrideDataDir(root);
+    setJsonStorageBackend(createJsonStorageBackend("sqlite"));
+
+    const first = acquireWorkflowAuthorityClaim({
+      workspaceId: "workspace-kv",
+      workflowKey: "session:kv-root",
+      authority: "agent-dag-orchestrator",
+      targetId: "dag-kv",
+      ownerId: "runner-kv",
+      ttlMs: 5_000,
+    });
+    assert.ok(first);
+    assert.equal(first.fencing_token, 1);
+    assert.equal(releaseWorkflowAuthorityClaim(first, "kv_release_1"), true);
+
+    const second = acquireWorkflowAuthorityClaim({
+      workspaceId: "workspace-kv",
+      workflowKey: "session:kv-root",
+      authority: "agent-dag-orchestrator",
+      targetId: "dag-kv",
+      ownerId: "runner-kv",
+      ttlMs: 5_000,
+    });
+    assert.ok(second);
+    assert.equal(second.fencing_token, 2);
+    assert.equal(assertWorkflowAuthorityClaimFence(first), false);
+    assert.equal(assertWorkflowAuthorityClaimFence(second), true);
+    assert.equal(releaseWorkflowAuthorityClaim(second, "kv_release_2"), true);
+
+    const third = acquireWorkflowAuthorityClaim({
+      workspaceId: "workspace-kv",
+      workflowKey: "session:kv-root",
+      authority: "agent-dag-orchestrator",
+      targetId: "dag-kv",
+      ownerId: "runner-kv",
+      ttlMs: 5_000,
+    });
+    assert.ok(third);
+    assert.equal(third.fencing_token, 3);
+  } finally {
+    getJsonStorageBackend().dispose?.();
+    setJsonStorageBackend(previousBackend);
+    restoreEnv("MY_MATE_STORAGE_BACKEND", previous.backend);
+    restoreEnv("MY_MATE_SQLITE_PATH", previous.sqlitePath);
+    overrideDataDir(previousDataDir);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -23,6 +23,27 @@ test("windows argument quoting", () => {
   assert.equal(quoteWindowsArgument(`C:${bs}x y${bs}`), `"C:${bs}x y${bs}${bs}"`);
 });
 
+test("isolated stdout is observable before exit and preserves split UTF-8", async () => {
+  const script = [
+    "process.stdout.write(Buffer.from([0xe4]));",
+    "setTimeout(() => process.stdout.write(Buffer.from([0xb8, 0xad, 10])), 50);",
+    "setInterval(() => {}, 1000);",
+  ].join("");
+  const controller = new AbortController();
+  const chunks: string[] = [];
+  const result = await spawnIsolated(process.execPath, ["-e", script], {
+    timeoutMs: 20_000,
+    signal: controller.signal,
+    onStdout: chunk => {
+      chunks.push(chunk);
+      controller.abort();
+    },
+  });
+  assert.deepEqual(chunks, ["\u4e2d\n"]);
+  assert.equal(result.timedOut, false);
+  assert.equal(result.code, null);
+});
+
 test("Job Object kills the process tree on timeout", { skip: process.platform !== "win32", timeout: 60_000 }, async () => {
   const grandchild = "setInterval(()=>{},1000)";
   const parent = `const c=require('child_process').spawn(process.execPath,['-e',${JSON.stringify(grandchild)}],{stdio:'ignore'});console.log('PID:'+c.pid);setInterval(()=>{},1000)`;

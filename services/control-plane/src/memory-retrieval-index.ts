@@ -87,6 +87,8 @@ export interface MemoryRetrievalSearchInput {
   scopeId?: string;
   kind?: MemoryKind;
   limit?: number;
+  /** Interactive recall caps remote embedding work; explicit search can warm the cache. */
+  embeddingBudgetMs?: number;
 }
 
 const retrievalCache = new Map<string, {
@@ -405,6 +407,7 @@ function cosine(left: number[], right: number[]): number {
 async function embeddingRanks(
   query: string,
   records: MemoryRecord[],
+  signal?: AbortSignal,
 ): Promise<{ ranks: Map<string, number>; scores: Map<string, number>; fallback: boolean }> {
   records = records.filter((record) => record.sensitivity !== "private");
   const provider = getMemoryEmbeddingProvider();
@@ -412,6 +415,7 @@ async function embeddingRanks(
     return { ranks: new Map(), scores: new Map(), fallback: false };
   }
   try {
+    const generation = retrievalGeneration;
     const cache = readEmbeddingCache(provider.fingerprint);
     const missing = records.filter((record) => {
       const entry = cache.entries[record.memory_id];
@@ -419,7 +423,7 @@ async function embeddingRanks(
     });
     for (let offset = 0; offset < missing.length; offset += 32) {
       const batch = missing.slice(offset, offset + 32);
-      const vectors = await provider.embed(batch.map((record) => `${record.kind}: ${record.content}\nTags: ${record.tags.join(", ")}`));
+      const vectors = await provider.embed(batch.map((record) => `${record.kind}: ${record.content}\nTags: ${record.tags.join(", ")}`), signal);
       batch.forEach((record, index) => {
         cache.entries[record.memory_id] = {
           version: record.version,
@@ -428,12 +432,12 @@ async function embeddingRanks(
         };
       });
     }
-    const [queryVector] = await provider.embed([query]);
+    const [queryVector] = await provider.embed([query], signal);
     const ordered = records
       .map((record) => [record.memory_id, cosine(queryVector!, cache.entries[record.memory_id]!.vector)] as const)
       .filter(([, score]) => score > 0)
       .sort((left, right) => right[1] - left[1]);
-    writeEmbeddingCache(cache);
+    if (generation === retrievalGeneration) writeEmbeddingCache(cache);
     return {
       ranks: new Map(ordered.map(([memoryId], index) => [memoryId, index + 1])),
       scores: new Map(ordered),
@@ -506,7 +510,8 @@ async function searchMemoryRetrievalInternal(input: MemoryRetrievalSearchInput, 
     records = visibleRecords(input, workspaceId, principalId, readMemories(workspaceId));
     recordMap = new Map(records.map((record) => [record.memory_id, record]));
   }
-  const embedding = await embeddingRanks(input.query, records);
+  const embedding = await embeddingRanks(input.query, records,
+    input.embeddingBudgetMs === undefined ? undefined : AbortSignal.timeout(input.embeddingBudgetMs));
   // Embedding can await external I/O. A record deleted, expired or rebound
   // while it was in flight must not be returned with its earlier visibility.
   const currentRecords = new Map(visibleRecords(input, workspaceId, principalId, readMemories(workspaceId)).map((record) => [record.memory_id, record]));
@@ -595,6 +600,7 @@ export async function searchMemoryRetrievalCached(
     input.scopeId || null,
     input.kind || null,
     input.limit || 8,
+    input.embeddingBudgetMs ?? null,
     getMemoryEmbeddingProvider()?.fingerprint || null,
   ]);
   const fingerprint = () => {
@@ -621,7 +627,7 @@ export async function searchMemoryRetrievalCached(
   }
   before ||= fingerprint();
   const result = await retrieveMemory(input, readMemories);
-  if (ttlSeconds > 0) {
+  if (ttlSeconds > 0 && !result.embedding_fallback) {
     const after = fingerprint();
     if (after.digest === before.digest) retrievalCache.set(key, {
       generation: retrievalGeneration,

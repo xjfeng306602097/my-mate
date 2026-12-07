@@ -26,6 +26,14 @@ function normalizeRelative(relative: string, allowRoot = false): string {
   return parts.join("/");
 }
 
+export function optionalWorkspaceInputPaths(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.slice(0, 20).flatMap((item) => {
+    if (typeof item !== "string" || item.length > 512 || /[\u0000-\u001f*?]/u.test(item)) return [];
+    try { return [normalizeRelative(item)]; } catch { return []; }
+  }))];
+}
+
 function rootRealPath(root: string): string {
   let real: string;
   try {
@@ -49,8 +57,11 @@ function inspectSegments(root: string, relative: string, allowMissing: boolean):
       if (stat.isSymbolicLink()) reject("workspace_symlink_rejected", "Symbolic links and junctions are not allowed.");
     } catch (error) {
       if (error instanceof WorkspacePathGuardError) throw error;
-      if ((error as NodeJS.ErrnoException).code === "ENOENT" && allowMissing) continue;
-      reject("workspace_path_not_found", "Workspace path does not exist.");
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        if (allowMissing) continue;
+        reject("workspace_path_not_found", "Workspace path does not exist.");
+      }
+      reject("workspace_path_unavailable", "Workspace path could not be inspected.");
     }
   }
   const resolved = path.resolve(realRoot, ...normalized.split("/"));
@@ -67,7 +78,8 @@ export function resolveForRead(root: string, relative: string): string {
     if (stat.isSymbolicLink()) reject("workspace_symlink_rejected", "Symbolic links and junctions are not allowed.");
   } catch (error) {
     if (error instanceof WorkspacePathGuardError) throw error;
-    reject("workspace_path_not_found", "Workspace path does not exist.");
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") reject("workspace_path_not_found", "Workspace path does not exist.");
+    reject("workspace_path_unavailable", "Workspace path could not be inspected.");
   }
   return resolved;
 }

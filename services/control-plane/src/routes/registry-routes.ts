@@ -10,6 +10,7 @@ import { registerMcpOAuthRoutes } from "./mcp-oauth-routes.js";
 import { listMcpConnectorPresets } from "../mcp-connector-presets.js";
 import { getMcpServer, listMcpServers, publicMcpServer, upsertMcpServer, type UpsertMcpServerInput } from "../mcp-server-store.js";
 import { disableProviderConnection, enableProviderConnection, getProviderConnection, listProviderConnections, providerConnectionStatus, recordProviderConnectionVerification, upsertProviderConnection } from "../provider-connection-store.js";
+import { getDesktopAgentConnection } from "../desktop-codex-conversation.js";
 import { deleteProviderConnection, inspectProviderConnectionReferences, migrateProviderConnectionReferences, ProviderConnectionLifecycleError } from "../provider-connection-lifecycle.js";
 import type { runDoctor } from "../diagnostics/doctor-service.js";
 import type { DoctorRuntime } from "../diagnostics/types.js";
@@ -246,7 +247,9 @@ export function registerRegistryRoutes(app: Express, dependencies: RegistryRoute
     const status = getSingleParam(req.query.status as string | string[] | undefined);
     const items = listProviderConnections(status === "active" || status === "disabled" ? status : undefined)
       .map((item) => ({ ...item, ...providerConnectionStatus(item) }));
-    return res.json({ items });
+    const localCodex = status === "disabled" ? null : getDesktopAgentConnection("codex");
+    const localClaude = status === "disabled" ? null : getDesktopAgentConnection("claude");
+    return res.json({ items, ...(localCodex ? { desktop_local_codex: localCodex } : {}), ...(localClaude ? { desktop_local_claude: localClaude } : {}) });
   });
 
   app.post("/api/registry/provider-connections", (req: Request, res: Response) => {

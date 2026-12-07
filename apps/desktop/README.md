@@ -29,8 +29,43 @@ off by default. Enabling it starts a separate listener on `127.0.0.1`, normally
 three ports above `MY_MATE_DESKTOP_PORT_BASE` (6375 with the default base).
 The local Studio and Control Plane listeners remain private.
 
-For access from a phone, connect both devices to your Tailscale network. The
-panel shows the exact `tailscale serve --bg http://127.0.0.1:<port>` command.
+### Public access with a named Cloudflare Tunnel
+
+1. Enable phone access and expand **Set up Cloudflare Tunnel** to copy the
+   exact phone service URL. This service proxies only the phone operations.
+2. In Cloudflare, create a named tunnel and add a published hostname in a DNS
+   zone you control. Set its service type to HTTP and paste the copied loopback
+   URL. Keep the original public Host header so My Mate can check the origin.
+3. Run `cloudflared` on the PC. For a Windows test run, the official Windows
+   executable can run in a regular PowerShell 7 terminal under the current user.
+   Use the connection token for that named tunnel.
+
+   ```powershell
+   $env:TUNNEL_TOKEN = Read-Host 'Tunnel connector token' -MaskInput
+   try { cloudflared tunnel run } finally { Remove-Item Env:TUNNEL_TOKEN }
+   ```
+
+4. Save the hostname as an HTTPS origin in **Phone HTTPS address**. Choose
+   **Show public HTTPS QR**. Desktop checks that the hostname routes to this
+   instance before issuing the one-time QR code.
+5. Put the phone on mobile data or another Wi-Fi, scan in My Mate, and confirm
+   the request on Desktop. Open a session, send a message, approve a supported
+   action, and download its artifact. Restart the connector and check that the
+   existing paired phone can reopen the session.
+
+The Cloudflare dashboard owns the tunnel and DNS configuration. The connector
+token stays on the machine that runs it. My Mate issues its own device session
+after Desktop confirmation. Closing the connector makes the phone address
+unreachable until it reconnects. The tunnel maps to the same loopback service
+after a restart when the Desktop port base stays the same.
+
+See [Cloudflare tunnel setup](https://developers.cloudflare.com/tunnel/get-started/)
+and [connector run options](https://developers.cloudflare.com/tunnel/reference/run-parameters/#token).
+
+### Tailscale and manual pairing
+
+Connect both devices to your Tailscale network. The panel shows the exact
+`tailscale serve --bg http://127.0.0.1:<port>` command.
 Check existing Serve mappings before running it, then save the HTTPS origin
 reported by Serve in the panel. Use Serve within your tailnet; keep Funnel off.
 Tailscale installation and account sign-in are separate from My Mate.

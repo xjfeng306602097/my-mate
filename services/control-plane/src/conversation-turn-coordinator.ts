@@ -10,10 +10,12 @@ import {
   subscribeConversationTurnCancellation,
 } from "./conversation-turn-lease-store.js";
 import { listSessionMessages } from "./session-message-store.js";
+import { finalizeConversationCodingTransaction } from "./conversation-coding-workspace.js";
 import { projectConversationCompletionContext } from "./conversation-capability-projection.js";
 import { getLatestTaskCheckpoint, transitionTaskCheckpoint } from "./task-checkpoint-store.js";
 import { runWithRequestContext } from "./request-security.js";
 import { getSession, saveSession } from "./session-store.js";
+import { getAgentVersion, getPublishedAgentVersion } from "./agent-runtime-store.js";
 import { waitForConversationResume } from "./conversation-resume-backoff.js";
 import { assertScheduledExecutionScope, scheduledConversationPolicy } from "./user-schedule-runtime.js";
 import type { SessionRecord } from "./types.js";
@@ -242,7 +244,16 @@ async function streamAuthorizedSessionConversationTurnImpl(
           await input.onDesktopCapability!(request, capabilitySignal ? AbortSignal.any([inputSignal, capabilitySignal]) : inputSignal);
         } : undefined,
       };
-      if (dependencies.requiredBoundary() === "runtime-worker" || session.metadata.execution_boundary === "runtime-worker") {
+      const binding = session.metadata.agent_binding_snapshot;
+      let requiresHarnessWorker = isPlainObject(binding) && isPlainObject(binding.runtime_policy) && binding.runtime_policy.executor === "deepseek-harness";
+      if (!binding && typeof session.metadata.agent_id === "string") {
+        // Draft sessions can predate verification. Select the published executor before the first dispatch.
+        const version = typeof session.metadata.agent_version === "number"
+          ? getAgentVersion(session.metadata.agent_id, session.metadata.agent_version, session.workspace_id)
+          : getPublishedAgentVersion(session.metadata.agent_id, session.workspace_id);
+        requiresHarnessWorker = version?.runtime_policy.executor === "deepseek-harness";
+      }
+      if (requiresHarnessWorker || dependencies.requiredBoundary() === "runtime-worker" || session.metadata.execution_boundary === "runtime-worker") {
         const workerDispatcher = dependencies.workerDispatcher();
         if (!workerDispatcher) {
           throw Object.assign(new Error("The persisted turn requires a Runtime Worker dispatcher."), {
@@ -255,6 +266,15 @@ async function streamAuthorizedSessionConversationTurnImpl(
     } finally {
       unsubscribeCancellation();
       clearInterval(heartbeat);
+      try {
+        // Ensure a carried-over coding transaction reopened for this reply is
+        // never left stuck in "active" (409 workspace_change_set_updating) if
+        // the turn exited via manual stop, timeout, or unhandled exception.
+        const latestSession = getSession(input.sessionId) || session;
+        finalizeConversationCodingTransaction(latestSession, { carriedOnly: true });
+      } catch (error) {
+        console.error(`Failed to seal carried coding transaction for ${input.sessionId}:`, error);
+      }
       if (ownsLease) releaseConversationTurnLease(lease);
       if (!inputSignal.aborted) setImmediate(() => dependencies.afterTurn(input, session));
     }

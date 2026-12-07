@@ -99,7 +99,7 @@ async function screenshot(name) {
 }
 function checked(label) { evidence.checks.push(label); }
 try {
-  browser = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", "--disable-gpu", "--no-first-run", `--remote-debugging-port=${port}`, `--user-data-dir=${path.join(root, "tmp/human-review-design-e2e", stamp, "edge")}`, "about:blank"], { windowsHide: true, stdio: "ignore" });
+  browser = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", ["--headless=new", "--disable-gpu", "--no-first-run", "--lang=en-US", "--accept-lang=en-US", `--remote-debugging-port=${port}`, `--user-data-dir=${path.join(root, "tmp/human-review-design-e2e", stamp, "edge")}`, "about:blank"], { windowsHide: true, stdio: "ignore" });
   const target = await until(async () => (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(item => item.type === "page"), "Edge target");
   client = await connect(target.webSocketDebuggerUrl);
   await client.send("Page.enable");

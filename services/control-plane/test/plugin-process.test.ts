@@ -19,6 +19,17 @@ function make(extra: Record<string, unknown> = {}) {
 }
 const code = (p: Promise<unknown>) => p.then(() => "ok", (e: unknown) => (e as PluginRpcError).code);
 
+for (const started of [false, true]) test(`concurrency slots include ${started ? "running" : "starting"} invocations and are released`, { timeout: 60000 }, async () => {
+  const { proc } = make({ maxConcurrency: 2 });
+  try {
+    if (started) await proc.ensureStarted();
+    const outcomes = await Promise.all(Array.from({ length: 4 }, (_, index) => code(proc.invoke("fixture.echo", { index }))));
+    assert.equal(outcomes.filter(value => value === "busy").length, 2, JSON.stringify(outcomes));
+    assert.equal(outcomes.filter(value => value === "ok").length, 2, JSON.stringify(outcomes));
+    assert.deepEqual(await proc.invoke("fixture.echo", { released: true }), { echoed: { released: true } });
+  } finally { await proc.shutdown(); }
+});
+
 test("invoke works and env is scrubbed", { timeout: 60000 }, async () => {
   process.env.OPENAI_API_KEY = "sk-secret"; process.env.MY_MATE_TOKEN = "t";
   const { proc } = make();
@@ -67,10 +78,11 @@ test("crash backs off then circuit breaks", { timeout: 60000 }, async () => {
 });
 
 test("oversized messages are rejected", { timeout: 60000 }, async () => {
-  const { proc } = make({ maxMessageBytes: 4096, backoffBaseMs: 10 });
+  const { proc } = make({ maxMessageBytes: 4096, maxConcurrency: 1, backoffBaseMs: 10 });
   try {
     assert.equal(await code(proc.invoke("fixture.echo", { s: "x".repeat(8000) })), "message_too_large");
     assert.equal(await code(proc.invoke("fixture.big", { size: 20000 })), "plugin_error");
+    assert.deepEqual(await proc.invoke("fixture.echo", {}), { echoed: {} });
   } finally { await proc.shutdown(); }
 });
 

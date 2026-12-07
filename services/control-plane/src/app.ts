@@ -24,7 +24,8 @@ import type { NextFunction, Request, Response } from "express";
 import { ROLE_PERMISSIONS } from "@my-mate/shared-types/identity";
 
 import { getApproval } from "./approval-store.js";
-import { recoverInterruptedRuntimeWorkspaceChangeSetApplies } from "./runtime/workspace-change-set.js";
+import { checkArtifactWorkerAvailability } from "./artifact-worker-runner.js";
+import { runControlPlaneStartupMaintenance } from "./startup-migrations.js";
 
 import { createAgentDagCoordinator, needsAgentDagReconciliation } from "./agent-dag-coordination.js";
 import { agentDagAggregationProjection, agentDagDeliveryPendingDecision, createAgentDagDelivery } from "./agent-dag-delivery.js";
@@ -59,9 +60,8 @@ import { RuntimeWorkerConversationTurnDispatcher } from "./runtime-worker-conver
 
 import { WorkerRuntimeDispatcher } from "./worker-runtime-dispatcher.js";
 import { AgentDagSupervisor } from "./agent-dag-supervisor.js";
+import { hasActionableWaitingHumanWakeup } from "./agent-dag-gates.js";
 import { AgentDagSubagentProvider } from "./subagent-provider.js";
-
-import { auditAllPersistedWorkflowLifecycles } from "./workflow-lifecycle-audit.js";
 
 import { appendAuditEvent } from "./audit-store.js";
 
@@ -71,8 +71,6 @@ import { getActiveSessionWorkspaceBinding, publicWorkspaceBinding, registerWorks
 import { getLocalProject, listLocalProjects, publicLocalProject, registerLocalProject, validateProjectCapability } from "./local-project-store.js";
 import { bindTaskWorkspace, getTaskWorkspace, publicTaskWorkspace } from "./task-workspace-store.js";
 import { getActiveWorkspaceId, hasPermission, requiredPermission, resolveTrustedRequestContext, runWithRequestContext, runWithSystemWorkspaceContext, type SecurityOptions } from "./request-security.js";
-import { migrateLegacyWorkspaceRecords } from "./workspace-migration.js";
-import { migrateLegacyConversationArtifacts } from "./artifact-productization-migration.js";
 
 import { installUserScheduleRunner } from "./user-schedule-runner.js";
 import { runDoctor } from "./diagnostics/doctor-service.js";
@@ -87,13 +85,11 @@ import { getRun } from "./run-store.js";
 import { getTemplate } from "./template-store.js";
 
 import { getCapabilityPluginHost } from "./plugin-host.js";
-import { getMcpHost } from "./mcp-host.js";
 
-import { authorizeBootstrapWorkspaceTools, recoverOrphanedAgentRuns } from "./agent-runtime-store.js";
+import { authorizeBootstrapWorkspaceTools } from "./agent-runtime-store.js";
 
 import { desktopStartupHistoricalDagIds } from "./desktop-startup-dags.js";
 import { getAgentDag, listAgentDagGates, listAllAgentDags, listAgentDags, recoverInterruptedAgentDags, resolveAgentDagGate } from "./agent-orchestration-store.js";
-import { getMcpServer, publicMcpServer, upsertMcpServer, type UpsertMcpServerInput } from "./mcp-server-store.js";
 
 import type { SessionWorkspaceDetailResponse, SessionMessageRecord } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
@@ -122,7 +118,12 @@ import { registerSessionStreamMessageRoutes } from "./routes/session-stream-mess
 import { registerSessionInterventionPlanRoutes } from "./routes/session-intervention-plan-routes.js";
 import { registerRunRoutes } from "./routes/run-routes.js";
 import { registerApprovalChangeSetRoutes } from "./routes/approval-change-set-routes.js";
-import { repairStaleArtifactWorkerFailureStates, type ConversationStreamTurnInput, type ConversationStreamTurnResult, checkpointResumeToolHistory, filterActionableDagProposals } from "./app-helpers/conversation-turn-support.js";
+import { registerImAdapterRoutes } from "./routes/im-adapter-routes.js";
+import { createControlPlaneImCallbacks } from "./im/im-control-plane-wiring.js";
+import { registerComputerUseRoutes } from "./routes/computer-use-routes.js";
+import { registerWorkspaceTerminalRoutes } from "./routes/workspace-terminal-routes.js";
+import { getWorkspaceTerminalHost } from "./workspace-terminal-host.js";
+import { type ConversationStreamTurnInput, type ConversationStreamTurnResult, checkpointResumeToolHistory, filterActionableDagProposals } from "./app-helpers/conversation-turn-support.js";
 import { captureAgentDagCoordinationContext, workflowRunListSummaries, workflowRunRoot, workflowRunFacts, workflowRunAttemptsPage, workflowRunOutputsPage } from "./app-helpers/workflow-run-projection.js";
 import { refreshSessionsLinkedToRun, appendSessionMessage, extractPlanOptionExecutionConfig, publishDurableSessionMessage, getPlanningMessageByRevision, buildSessionWorkspaceStreamEvent, buildSessionMessageTurnResponse } from "./app-helpers/session-plan.js";
 import { getSessionIdsLinkedToRun, workflowAuthorityKeyForSession, captureDagPatchTopology, inferInterventionKind, getSessionLinkedRunIds, resolveInterventionStatus, summarizeInterventionContent, buildDagPatchProposal, buildDagPatchGraphPreview, buildInterventionIntent, buildInterventionReceipt, resolveMaxParallelNodes, resolveRequestedParallelism } from "./app-helpers/session-runtime-steering.js";
@@ -159,29 +160,27 @@ export function createApp(options?: CreateAppOptions) {
         const dagId = current?.metadata?.latest_agent_dag_id;
         const dag = typeof dagId === "string" ? getAgentDag(session.workspace_id || "default", dagId) : null;
         if (dag && !isOrchestrationSession(session)) wakeAgentDagCoordination(dag.workspace_id, dag.dag_id);
-        if (!dag || dag.session_id !== input.sessionId || dag.status !== "completed" ||
-          desktopRuntime && desktopStartupDagIds.has(dag.dag_id)) return;
+        if (!dag || dag.session_id !== input.sessionId || dag.status !== "completed") return;
         const aggregation = agentDagAggregationProjection(dag.workspace_id, dag);
-        if (aggregation.status !== "not_started" || aggregation.attempt_count !== 0) return;
+        if (aggregation.status !== "not_started" || !needsAgentDagReconciliation(dag, {
+            historical: desktopRuntime && desktopStartupDagIds.has(dag.dag_id),
+            aggregation: () => aggregation, pendingDecision: agentDagDeliveryPendingDecision,
+          })) return;
         void runWithSystemWorkspaceContext(dag.workspace_id, () => synthesizeAgentDagOutcome(dag.workspace_id, dag.dag_id))
           .catch((error) => console.error(`Agent DAG post-turn delivery failed for ${dag.dag_id}:`, error));
 
     },
   });
 
-  migrateLegacyWorkspaceRecords();
-  migrateLegacyConversationArtifacts();
-  repairStaleArtifactWorkerFailureStates();
-  recoverOrphanedAgentRuns("default");
-  recoverInterruptedRuntimeWorkspaceChangeSetApplies();
-  const startupWorkflowLifecycleAudits = auditAllPersistedWorkflowLifecycles();
-  for (const report of startupWorkflowLifecycleAudits) {
-    options?.onWorkflowLifecycleAudit?.(report);
-  }
   getCapabilityPluginHost().ensureDiscovered();
   const app = express();
   registerControlPlaneMetrics(app);
-  app.locals.workflowLifecycleAudits = startupWorkflowLifecycleAudits;
+  app.locals.workflowLifecycleAudits = runControlPlaneStartupMaintenance({
+    onWorkflowLifecycleAudit: options?.onWorkflowLifecycleAudit,
+    onDeferredAuditReady: (reports) => {
+      app.locals.workflowLifecycleAudits = reports;
+    },
+  });
   const sessionWorkspaceInvalidations = new EventEmitter();
   sessionWorkspaceInvalidations.setMaxListeners(256);
 
@@ -203,11 +202,16 @@ export function createApp(options?: CreateAppOptions) {
   const allowDevelopmentIdentity =
     options?.security?.allowDevelopmentIdentity ??
     (ALLOW_DEVELOPMENT_IDENTITY || process.env.MY_MATE_ALLOW_DEV_IDENTITY === "1");
-  app.use(express.json({ limit: "12mb" }));
+  app.use(express.json({
+    limit: "12mb",
+    verify: (req, _res, buf) => {
+      (req as Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  }));
   app.use("/api", (req: Request, res: Response, next) => {
     if (req.path.startsWith("/internal/") || req.method.toUpperCase() !== "POST") return next();
     const isHeavyStart = /^\/sessions(?:\/[^/]+\/(?:messages|runs))?$/u.test(req.path)
-      || /^\/(?:dag-proposals|agent-dags)\/[^/]+\/(?:confirm|start|run|retry)$/u.test(req.path);
+      || /^\/(?:dag-proposals|agent-dags)\/[^/]+\/(?:confirm|start|run|retry|continue-partial)$/u.test(req.path);
     if (!isHeavyStart) return next();
     const admission = options?.runtimeMemoryMonitor?.admission();
     if (!admission || admission.allowed) return next();
@@ -238,7 +242,7 @@ export function createApp(options?: CreateAppOptions) {
     });
   });
   app.use("/api", (req: Request, res: Response, next) => {
-    if (req.path.startsWith("/internal/")) return next();
+    if (req.path.startsWith("/internal/") || req.path.startsWith("/im/webhooks/")) return next();
     const resolution = resolveTrustedRequestContext(req, {
       internalAuthSecret,
       allowDevelopmentIdentity,
@@ -288,7 +292,7 @@ export function createApp(options?: CreateAppOptions) {
     });
   });
   app.use("/api", (req: Request, res: Response, next) => {
-    if (req.path.startsWith("/internal/")) return next();
+    if (req.path.startsWith("/internal/") || req.path.startsWith("/im/webhooks/")) return next();
     const permission = requiredPermission(req);
     if (!hasPermission(permission)) {
       return res.status(403).json({
@@ -299,7 +303,7 @@ export function createApp(options?: CreateAppOptions) {
     return next();
   });
   app.use("/api", (req: Request, res: Response, next) => {
-    if (req.path.startsWith("/internal/")) return next();
+    if (req.path.startsWith("/internal/") || req.path.startsWith("/im/webhooks/")) return next();
     const runMatch = /^\/(?:mobile\/)?runs\/([^/]+)/.exec(req.path);
     if (runMatch && !getRun(decodeURIComponent(runMatch[1]))) {
       return res.status(404).json({ code: "not_found", message: "Run not found." });
@@ -600,66 +604,6 @@ export function createApp(options?: CreateAppOptions) {
     isDesktopAuthorized: (req) => Boolean(desktopBridgeToken && hasBearerToken(req, desktopBridgeToken)),
   });
 
-  app.post("/api/internal/desktop/registry/mcp-servers", async (req: Request, res: Response) => {
-    if (!desktopBridgeToken || !hasBearerToken(req, desktopBridgeToken)) {
-      return res.status(401).json({ code: "unauthorized", message: "Invalid Desktop bridge token." });
-    }
-    const body = isPlainObject(req.body) ? req.body as unknown as UpsertMcpServerInput : null;
-    if (!body || body.transport !== "stdio") {
-      return res.status(400).json({ code: "mcp_stdio_invalid", message: "Desktop can configure only stdio MCP servers through this route." });
-    }
-    try {
-      const workspaceId = typeof (body as unknown as Record<string, unknown>).workspace_id === "string"
-        ? String((body as unknown as Record<string, unknown>).workspace_id).trim() || "default"
-        : "default";
-      const saved = upsertMcpServer(workspaceId, body);
-      if (saved.enabled) {
-        await getMcpHost().connect(saved.server_id, workspaceId).catch(() => undefined);
-        if (req.body?.approve_permission_scopes === true) getMcpHost().grantCurrentToolScopes(saved.server_id, workspaceId, "desktop.mcp.configure");
-      }
-      else await getMcpHost().disconnect(saved.server_id, { workspaceId });
-      return res.status(201).json(publicMcpServer(getMcpServer(saved.server_id, workspaceId) || saved));
-    } catch (error) {
-      return res.status(400).json({
-        code: "mcp_server_invalid",
-        message: error instanceof Error ? error.message : "MCP server configuration is invalid.",
-      });
-    }
-  });
-
-  app.post("/api/internal/desktop/registry/mcp-servers/:serverId/:operation(test|enable)", async (req: Request, res: Response) => {
-    if (!desktopBridgeToken || !hasBearerToken(req, desktopBridgeToken)) {
-      return res.status(401).json({ code: "unauthorized", message: "Invalid Desktop bridge token." });
-    }
-    const serverId = getSingleParam(req.params.serverId) || "";
-    const operation = getSingleParam(req.params.operation) || "";
-    const body = isPlainObject(req.body) ? req.body : {};
-    const workspaceId = typeof body.workspace_id === "string" && body.workspace_id.trim()
-      ? body.workspace_id.trim()
-      : "default";
-    const record = getMcpServer(serverId, workspaceId);
-    if (!record) return res.status(404).json({ code: "not_found", message: "MCP server not found." });
-    if (record.transport !== "stdio") {
-      return res.status(400).json({ code: "mcp_transport_invalid", message: "Desktop authorization is reserved for stdio MCP servers." });
-    }
-    try {
-      const updated = operation === "enable"
-        ? await getMcpHost().setEnabled(serverId, true, workspaceId, {
-          approvePermissionScopes: body.approve_permission_scopes === true,
-          grantedBy: "desktop.mcp.configure",
-        })
-        : await getMcpHost().connect(serverId, workspaceId);
-      return res.json(publicMcpServer(updated));
-    } catch (error) {
-      const current = getMcpServer(serverId, workspaceId);
-      return res.status(400).json({
-        code: operation === "enable" ? "mcp_enable_failed" : "mcp_connection_failed",
-        message: error instanceof Error ? error.message : "MCP operation failed.",
-        ...(current ? { server: publicMcpServer(current) } : {}),
-      });
-    }
-  });
-
   app.get("/api/projects", (req: Request, res: Response) => {
     const includeArchived = getSingleParam(req.query.visibility) === "all";
     return res.json({ items: listLocalProjects({ includeArchived }).map(publicLocalProject) });
@@ -735,9 +679,7 @@ export function createApp(options?: CreateAppOptions) {
   const runtimeWorkerTurnDispatcher = options?.dispatcher instanceof WorkerRuntimeDispatcher
     ? new RuntimeWorkerConversationTurnDispatcher(options.dispatcher)
     : null;
-  const agentDagRunner = new AgentDagRunner({
-    turnHandler: streamSessionConversationTurn,
-    turnDispatcher: agentDagExecutionBoundary === "runtime-worker" && runtimeWorkerTurnDispatcher
+  const workerDagDispatcher = runtimeWorkerTurnDispatcher
       ? {
           kind: runtimeWorkerTurnDispatcher.kind,
           executionBoundary: runtimeWorkerTurnDispatcher.executionBoundary,
@@ -745,7 +687,11 @@ export function createApp(options?: CreateAppOptions) {
           capabilities: runtimeWorkerTurnDispatcher.capabilities,
           dispatch: streamSessionConversationTurn,
         }
-      : undefined,
+      : undefined;
+  const agentDagRunner = new AgentDagRunner({
+    turnHandler: streamSessionConversationTurn,
+    workerTurnDispatcher: workerDagDispatcher,
+    turnDispatcher: agentDagExecutionBoundary === "runtime-worker" ? workerDagDispatcher : undefined,
     requiredExecutionBoundary: agentDagExecutionBoundary,
     // Lets background DAG turns request Desktop workspace authorization through
     // the connected My Mate Desktop. Without a handler the governed Workspace
@@ -761,6 +707,8 @@ export function createApp(options?: CreateAppOptions) {
       }
       return recoveryDesktopCapabilityHandler(request, signal);
     },
+    checkArtifactWorkerAvailability: options?.artifactWorker?.preflight
+      ?? (options?.artifactWorker?.run || options?.conversation?.toolExecutor ? undefined : checkArtifactWorkerAvailability),
     onError: (error, input) => {
       console.error(`Agent DAG background resume failed for ${input.workspaceId}/${input.dagId}:`, error);
     },
@@ -797,14 +745,15 @@ export function createApp(options?: CreateAppOptions) {
     listDags: listAllAgentDags,
     maxReconciliationChecksPerTick: desktopRuntime ? 2 : undefined,
     recoveryIntervalMs: 30_000,
-    shouldExecute: (dag) => !desktopRuntime || !desktopStartupDagIds.has(dag.dag_id),
+    shouldExecute: (dag) => !agentDagRunner.isRunning(dag.dag_id) && (!desktopRuntime || !desktopStartupDagIds.has(dag.dag_id)),
+    canResumeWaitingHuman: (dag) => hasActionableWaitingHumanWakeup(dag, undefined, { autoResumeOnly: true }),
     // Desktop must reconcile durable projections so ambiguous historical
     // dispatches become visible review gates. `desktopStartupDagIds` below
     // still prevents the supervisor from automatically executing history.
     recoverInterrupted: () => recoverInterruptedAgentDags(),
     run: ({ workspaceId, dagId }) => runWithSystemWorkspaceContext(workspaceId, async () => {
       if (desktopRuntime && desktopStartupDagIds.has(dagId)) return { skipped: true, reason: "desktop_startup_historical_dag" };
-      const result = await agentDagRunner.run({ workspaceId, dagId });
+      const result = await agentDagRunner.run({ workspaceId, dagId, wakeup: false });
       return result;
     }),
     needsReconciliation: (dag) => supersededActiveAgentRuns(dag).length > 0 || needsAgentDagReconciliation(dag, {
@@ -1069,6 +1018,7 @@ export function createApp(options?: CreateAppOptions) {
     registerAgentRoutes(app, {
     agentDagRunner,
     synthesizeAgentDagOutcome,
+    invalidateSessionWorkspace,
     options,
   });
 
@@ -1236,6 +1186,20 @@ export function createApp(options?: CreateAppOptions) {
     options,
     notifyRuntimeNodeAction,
   });
+
+  registerWorkspaceTerminalRoutes(app, {
+    host: getWorkspaceTerminalHost(),
+    resolveWorkspaceRoot: (sessionId) => getActiveSessionWorkspaceBinding(sessionId)?.root_path || null,
+    resolveSessionExists: (sessionId) => Boolean(getSession(sessionId)),
+  });
+
+  registerImAdapterRoutes(app, {
+    callbacks: createControlPlaneImCallbacks({
+      streamSessionConversationTurn,
+    }),
+  });
+
+  registerComputerUseRoutes(app);
 
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (res.headersSent) return;

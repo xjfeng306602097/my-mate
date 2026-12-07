@@ -153,15 +153,27 @@ function processIsAlive(pid: number): boolean {
   }
 }
 
+export function currentConversationTurnLeaseInstanceEpoch(): string {
+  return INSTANCE_EPOCH;
+}
+
 /**
  * Reclaiming an active lease before its TTL is safe only when it was written by
- * this host and the owning PID has exited. Remote and legacy/opaque owners are
- * intentionally left to the TTL so a shared data directory remains safe.
+ * this host and the owning process has exited. When a container or host restarts
+ * and reuses the same PID (e.g. Docker PID 1), a persisted non-empty
+ * instance_epoch different from this process's INSTANCE_EPOCH proves the prior
+ * owner exited, since only one live process on this host can hold process.pid.
+ * Remote and legacy/opaque owners remain governed by the TTL so a shared data
+ * directory stays safe.
  */
 function reclaimableDeadLocalOwner(lease: ConversationTurnLease | null): boolean {
   if (!lease || !active(lease) || !sameHost(lease.owner_host)) return false;
   const ownerPid = lease.owner_pid;
-  if (typeof ownerPid !== "number" || !Number.isInteger(ownerPid) || ownerPid <= 0 || ownerPid === process.pid) return false;
+  if (typeof ownerPid !== "number" || !Number.isInteger(ownerPid) || ownerPid <= 0) return false;
+  if (ownerPid === process.pid) {
+    const priorEpoch = typeof lease.instance_epoch === "string" ? lease.instance_epoch.trim() : "";
+    return Boolean(priorEpoch) && priorEpoch !== INSTANCE_EPOCH;
+  }
   return !processIsAlive(ownerPid);
 }
 

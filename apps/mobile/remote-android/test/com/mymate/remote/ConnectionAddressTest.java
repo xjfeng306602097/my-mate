@@ -12,6 +12,13 @@ public final class ConnectionAddressTest {
         try { ConnectionAddress.normalize("http://127.0.0.1:6375", false); throw new AssertionError("Release accepted HTTP"); } catch (IllegalArgumentException expected) {}
         try { ConnectionAddress.normalize("http://192.168.1.2:6375", true); throw new AssertionError("Debug accepted LAN HTTP"); } catch (IllegalArgumentException expected) {}
         String origin = "https://pc.example.ts.net";
+        String invite = "#mymate-pair-" + "A".repeat(43);
+        assert ConnectionAddress.httpsPairingPage("https://PC.example.ts.net:443/" + invite).equals(origin + "/" + invite);
+        for (String unsafe : new String[]{"http://pc.example.ts.net/" + invite, origin + "/path" + invite, origin + "/?x=1" + invite,
+                "https://attacker@pc.example.ts.net/" + invite, origin + "/#mymate-pair-short"}) {
+            try { ConnectionAddress.httpsPairingPage(unsafe); throw new AssertionError("Accepted invalid HTTPS pairing page"); }
+            catch (IllegalArgumentException expected) {}
+        }
         assert ConnectionAddress.appPage(origin, origin + "/#sess_123");
         assert !ConnectionAddress.appPage(origin, origin + "/?auth=secret");
         assert !ConnectionAddress.appPage(origin, "https://pc.example.ts.net.attacker.example/");

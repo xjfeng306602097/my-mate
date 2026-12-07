@@ -34,13 +34,39 @@ test("public address validation rejects credentials, insecure origins, paths and
   for (const value of ["http://example.com", "https://user:password@example.com", "https://example.com/api", "https://example.com/?token=secret", "javascript:alert(1)"]) assert.throws(() => publicOrigin(value));
 });
 
-async function fixture(t) {
+test("public QR distinguishes a network failure from a gateway error and a mismatched endpoint", async t => {
+  const host = new RemoteAccessHost({ storeFile: path.join(temp(t), "devices.json") });
+  host.store.state.enabled = true;
+  host.store.state.publicOrigin = "https://phone.example.com";
+  host.server = { listening: true, address: () => ({ port: 39863 }) };
+  host.options.publicFetch = async () => { throw new TypeError("TLS attempt timed out"); };
+  await assert.rejects(host.issueHttpsPairing(), /无法访问公网 HTTPS/u);
+  host.options.publicFetch = async () => new Response("gateway unavailable", { status: 502 });
+  await assert.rejects(host.issueHttpsPairing(), /HTTP 502/u);
+  host.options.publicFetch = async () => new Response(null, { status: 204, headers: { "x-my-mate-pairing-check": "wrong-instance" } });
+  await assert.rejects(host.issueHttpsPairing(), /未连到本机/u);
+  assert.equal(host.httpsInvitation.current, null);
+  host.options.publicFetch = async url => {
+    assert.equal(new URL(url).pathname, host.httpsProbe.path);
+    return new Response(null, { status: 204, headers: { "x-my-mate-pairing-check": host.httpsProbe.proof } });
+  };
+  assert.match((await host.issueHttpsPairing()).text, /^https:\/\/phone\.example\.com\/#mymate-pair-[A-Za-z0-9_-]{43}$/u);
+});
+
+async function fixture(t, options = {}) {
   let permissions = ["gate.resolve", "mission.edit"];
   const requests = [];
   const gateway = http.createServer((req, res) => {
     requests.push({ path: req.url, headers: req.headers });
+    if (req.url.endsWith("/artifacts/file/download")) {
+      res.writeHead(200, { "content-type": "text/plain", "content-disposition": "attachment; filename=remote-check.txt" });
+      res.end("remote artifact\n");
+      return;
+    }
     res.setHeader("content-type", "application/json");
-    res.end(JSON.stringify(req.url === "/api/auth/me" ? { ...identity, permissions } : { items: [] }));
+    const payload = req.url === "/api/auth/me" ? { ...identity, permissions } :
+      req.url.endsWith("/state") ? { provider_connection_id: "fixture-provider", model: "fixture-model" } : { items: [] };
+    res.end(JSON.stringify(payload));
   });
   const upstream = new WebSocket.WebSocketServer({ server: gateway });
   const commands = [];
@@ -49,7 +75,7 @@ async function fixture(t) {
   const root = temp(t);
   const host = new RemoteAccessHost({ storeFile: path.join(root, "devices.json"), port: 0,
     assetsRoot: path.resolve(__dirname, "../../studio/mobile"), gatewayBaseUrl: `http://127.0.0.1:${gateway.address().port}`,
-    controlPlaneBaseUrl: `http://127.0.0.1:${gateway.address().port}`, bridgeToken: "private-bridge", getBearerToken: () => "private-gateway" });
+    controlPlaneBaseUrl: `http://127.0.0.1:${gateway.address().port}`, bridgeToken: "private-bridge", getBearerToken: () => "private-gateway", ...options });
   t.after(async () => { await host.stop(); for (const socket of upstream.clients) socket.terminate(); upstream.close(); await new Promise(resolve => gateway.close(resolve)); });
   await host.configure({ enabled: true, publicOrigin: "https://pc.example.ts.net" });
   const base = host.status().localUrl;
@@ -111,6 +137,74 @@ test("Serve-style proxy requests get Secure cookies; forwarded headers cannot ov
   assert.match(response.headers["set-cookie"][0], /; HttpOnly; SameSite=Strict; Max-Age=2592000; Secure$/);
   const denied = await raw("/remote/session", { headers: { cookie: f.cookie, host: "attacker.example", "x-forwarded-host": "pc.example.ts.net", "x-forwarded-proto": "https" } });
   assert.equal(denied.status, 403);
+});
+
+test("public-HTTPS QR verifies the reverse-proxy route and requires one Desktop confirmation before granting phone access", async t => {
+  let answer, confirmationCount = 0, showConfirmation;
+  const shown = new Promise(resolve => { showConfirmation = resolve; });
+  const f = await fixture(t, { onConfirmPairing: () => {
+    confirmationCount++;
+    return new Promise(resolve => { answer = resolve; showConfirmation(); });
+  } });
+  const origin = "https://pc.example.ts.net";
+  const publicHost = new URL(origin).host;
+  const proxy = (route, { method = "GET", cookie, csrf, input, host = publicHost } = {}) => new Promise((resolve, reject) => {
+    const headers = { host, ...(input ? { origin, "content-type": "application/json" } : {}),
+      ...(cookie ? { cookie } : {}), ...(csrf ? { "x-csrf-token": csrf } : {}) };
+    const request = http.request(`${f.base}${route}`, { method, headers }, response => {
+      const chunks = [];
+      response.on("data", chunk => chunks.push(chunk));
+      response.once("end", () => resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks).toString() }));
+    });
+    request.once("error", reject);
+    request.end(input ? JSON.stringify(input) : undefined);
+  });
+  f.host.options.publicFetch = async () => new Response(null, { status: 204, headers: { "x-my-mate-pairing-check": "wrong-instance" } });
+  await assert.rejects(f.host.issueHttpsPairing(), /未连到本机/u);
+  f.host.options.publicFetch = async (address, options) => {
+    const url = new URL(address);
+    assert.equal(url.origin, origin);
+    assert.equal(options.redirect, "error");
+    const response = await proxy(url.pathname);
+    return new Response(null, { status: response.status, headers: response.headers });
+  };
+  const invitation = await f.host.issueHttpsPairing();
+  const url = new URL(invitation.text);
+  assert.equal(url.origin, origin);
+  assert.equal(url.search, "");
+  const invite = url.hash.match(/^#mymate-pair-([A-Za-z0-9_-]{43})$/u)?.[1];
+  assert.ok(invite);
+  const attempt = () => proxy("/remote/pair", { method: "POST", input: { invite, name: "Wi-Fi test phone" } });
+  assert.equal((await proxy("/remote/pair", { method: "POST", host: new URL(f.base).host, input: { invite } })).status, 403);
+  const paired = attempt();
+  await Promise.race([shown, paired.then(result => assert.fail(`pairing finished before confirmation with status ${result.status}`))]);
+  assert.equal(f.host.store.publicDevices().length, 1, "the already paired fixture phone is the only authorized device");
+  assert.equal((await attempt()).status, 401, "a concurrent replay cannot open a second confirmation");
+  answer(true);
+  const result = await paired;
+  assert.equal(confirmationCount, 1);
+  assert.equal(result.status, 200);
+  assert.match(result.headers["set-cookie"][0], /HttpOnly; SameSite=Strict; Max-Age=2592000; Secure$/u);
+  assert.equal((await attempt()).status, 401, "a successful invitation remains single-use");
+
+  const cookie = result.headers["set-cookie"][0].split(";")[0];
+  const { csrf } = JSON.parse(result.body);
+  const socket = new WebSocket(`${f.base.replace("http:", "ws:")}/remote/api/sessions/s1/conversation`,
+    ["my-mate-remote", `csrf.${csrf}`], { headers: { host: publicHost, origin, cookie } });
+  t.after(() => socket.terminate());
+  await new Promise((resolve, reject) => { socket.once("open", resolve); socket.once("error", reject); });
+  const reply = new Promise(resolve => socket.once("message", resolve));
+  socket.send(JSON.stringify({ type: "conversation.send", request_id: "public-qr-turn", content: "test chat" }));
+  assert.equal(JSON.parse((await reply).toString()).type, "conversation.idle");
+  assert.equal(f.commands.at(-1).content, "test chat");
+  const approvals = "/remote/api/sessions/s1/approvals";
+  assert.equal((await proxy(approvals, { cookie })).status, 200);
+  assert.equal((await proxy(`${approvals}/action-one`, { method: "POST", cookie, csrf, input: { decision: "approve" } })).status, 200);
+  assert.equal(f.requests.at(-1).path, "/api/internal/desktop/remote/sessions/s1/approvals/action-one");
+  const artifact = await proxy("/remote/api/sessions/s1/artifacts/file/download", { cookie });
+  assert.equal(artifact.status, 200);
+  assert.equal(artifact.body, "remote artifact\n");
+  assert.match(artifact.headers["content-disposition"], /remote-check\.txt/u);
 });
 
 test("a role revoked after socket connection cannot send another command", async t => {

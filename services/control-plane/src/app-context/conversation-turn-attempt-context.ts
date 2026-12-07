@@ -21,7 +21,7 @@ import { assertConversationTurnLeaseFence } from "../conversation-turn-lease-sto
 
 import { isEditableDagProposal, listSessionDagProposals } from "../dag-proposal-store.js";
 
-import { executionShapeFromDecision } from "../orchestration-policy.js";
+import { executionShapeFromDecision, hasExplicitDurableWorkflowRequest } from "../orchestration-policy.js";
 
 import { classifyTurnOutcome, checkpointStatusFor } from "../conversation-turn-outcome.js";
 import { createSessionMessage, listSessionMessages, saveSessionMessage } from "../session-message-store.js";
@@ -34,8 +34,9 @@ import { listSessionAttachments } from "../session-attachment-store.js";
 import { runJsonStorageTransaction } from "../storage-backend.js";
 
 import { DESKTOP_AUTHORIZATION_FAILURE_CODES, renderClockToolResult, streamProviderConversationReply, type ConversationProviderEvidence } from "../conversation-provider.js";
+import { isDesktopAgentConnection } from "../desktop-codex-conversation.js";
 import { projectConversationCapabilities, type ConversationCompletionContext } from "../conversation-capability-projection.js";
-import { isUnexecutedArtifactAction } from "../conversation-artifact-recovery.js";
+import { isArtifactWorkerUnavailableErrorCode, isUnexecutedArtifactAction } from "../conversation-artifact-recovery.js";
 import { artifactWorkspaceAuthorization } from "../conversation-tools.js";
 
 import { buildLongTaskRuntimeState } from "../conversation-usage-accounting.js";
@@ -148,6 +149,7 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
     }
     const activeConnectionId =
       conversationSelection.selection?.provider_connection_id || previousConnectionId;
+    const desktopLocalTurn = isDesktopAgentConnection(activeConnectionId);
     const activeModel = conversationSelection.selection?.model || previousModel;
     const modelSwitch =
       !!conversationSelection.selection &&
@@ -366,6 +368,32 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
           signal: input.signal,
         });
     const executionRoutePreference = getTaskExecutionRoutePreference(session);
+    // A Task that already delivered a completed Workflow keeps its workflow
+    // route preference, but a plain follow-up question about that result is
+    // not a new durable plan. Answer it directly with read tools instead of
+    // forcing another dag_propose round. An explicit new workflow request, a
+    // draft or a revision still goes through the Proposal path.
+    const sessionProposals = listSessionDagProposals(input.sessionId);
+    const deliveredWorkflowFollowUp = !delegatedAgentTurn &&
+      interpretation.orchestrationDecision.requires_dag &&
+      !["ask_draft", "ask_revise", "ask_run", "ask_confirm"].includes(interpretation.intent) &&
+      !sessionHasUnfinishedAgentDag(session) &&
+      sessionProposals.some((proposal) => proposal.compiled_agent_dag_id &&
+        getAgentDag(session.workspace_id || "default", proposal.compiled_agent_dag_id)?.status === "completed") &&
+      !filterActionableDagProposals(sessionProposals, (dagId) =>
+        getAgentDag(session.workspace_id || "default", dagId)?.status || null,
+      ).some((proposal) => ["draft", "review_ready", "confirmed"].includes(proposal.status)) &&
+      !isExplicitOrchestrationContinuation(userText) &&
+      !hasExplicitDurableWorkflowRequest({ missionSpec: null, userText });
+    if (deliveredWorkflowFollowUp) {
+      interpretation.orchestrationDecision = {
+        ...interpretation.orchestrationDecision,
+        mode: "direct",
+        requires_dag: false,
+        turn_execution_shape: "direct",
+        reason: "Follow-up on a completed Workflow result is answered directly; no new durable plan was requested.",
+      };
+    }
     const requiresOrchestration = !delegatedAgentTurn &&
       (interpretation.orchestrationDecision.requires_dag || interpretation.intent === "ask_draft");
     let routeAutoUpgradeNotice: string | null = null;
@@ -1574,7 +1602,10 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         // the user explicitly names a model so the Main Agent can search the
         // catalog before submitting the proposal.
         const modelSelectionRequested = /(?:\b(?:gpt|o\d|claude|gemini|deepseek|kimi|glm|qwen|mistral|llama)[-_\w.]*\b|模型|provider|连接)/iu.test(checkpointSourceUserText);
-    const requiredOrchestrationTool = providerDagProposalRequired && !modelSelectionRequested ? "dag_propose" : undefined;
+        const crossHarnessRequested = interpretation.orchestrationDecision.evidence?.signals.includes("explicit_cross_harness_execution");
+        const requiredOrchestrationTool = providerDagProposalRequired && !modelSelectionRequested && !crossHarnessRequested
+          ? "dag_propose"
+          : undefined;
         const reply = await streamProviderConversationReply({
           session,
           messages: listSessionMessages(input.sessionId),
@@ -1715,6 +1746,13 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         signalReasonCode === "conversation_manual_interrupt" ||
         signalReasonCode === "agent_dag_manual_pause" ||
         signalReasonCode === "subagent_task_paused";
+      // Mid-flight steering aborts a delegated turn on purpose so the runner
+      // can continue the same child conversation with the new instruction.
+      // It is neither a failure nor a user stop: no fallback prose may be
+      // written into the child session, and its status must stay running.
+      const steeringInterrupted = delegatedAgentTurn && (
+        rawErrorCode === "subagent_steering_interrupt" || signalReasonCode === "subagent_steering_interrupt"
+      );
       const providerTimedOut = rawErrorCode === "conversation_provider_timeout" ||
         signalReasonCode === "conversation_provider_timeout";
       const taskBudgetExceeded = rawErrorCode === "agent_task_timeout" || signalReasonCode === "agent_task_timeout";
@@ -1758,9 +1796,31 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         errorCode === "conversation_dag_proposal_required";
       if (errorCode === "conversation_turn_lease_fenced") throw error;
       assertTurnLease();
+      if (steeringInterrupted) {
+        const steeringReason = fallbackReason || "Interrupted to apply a steering instruction.";
+        transitionTaskCheckpoint(checkpoint, {
+          status: "resumable",
+          reason: "manual_interrupt",
+          detail: steeringReason,
+          progressSummary: streamedText || "Interrupted to apply a steering instruction; completed work is saved.",
+          nextAction: "Continue the same conversation with the steering instruction applied.",
+          errorCode: "subagent_steering_interrupt",
+          errorMessage: steeringReason,
+          autoResumeEligible: false,
+          providerEvidence: partialProviderEvidence,
+          longTaskRuntime: interruptedRuntime,
+        });
+        carryDelegatedAgentDagLinks(session, getSession(input.sessionId));
+        saveSession(session);
+        throw Object.assign(new Error(steeringReason), { code: "subagent_steering_interrupt" });
+      }
       const interrupted = providerTimedOut || providerCircuitOpen || input.signal?.aborted === true ||
         (error instanceof Error && error.name === "AbortError") ||
         /aborted|terminated|network|fetch failed|socket|timed out|DNS lookup|ENOTFOUND|EAI_AGAIN|HTTP (?:429|5\d\d)/iu.test(fallbackReason);
+      const desktopInterrupted = desktopLocalTurn && (manuallyInterrupted || interrupted || Boolean(streamedText.trim()) ||
+        errorCode === "desktop_codex_execution_failed" || errorCode === "desktop_claude_execution_failed" ||
+        errorCode === "conversation_provider_first_response_timeout" || errorCode === "conversation_turn_timeout");
+      const desktopRetryAction = "Explicitly retry to start a fresh local model response from the saved conversation.";
       const toolBudgetInterrupted = errorCode === "conversation_tool_round_limit" ||
         errorCode === "conversation_tool_call_limit";
       const continuationBudgetInterrupted = errorCode === "conversation_continuation_limit" &&
@@ -1776,6 +1836,13 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         /HTTP 400/iu.test(fallbackReason) &&
         hasPersistedToolEvidence;
       const workspaceInterrupted = errorCode === "conversation_workspace_interrupted";
+      const workspaceErrorCode = error && typeof error === "object" && "workspace_error_code" in error && typeof error.workspace_error_code === "string"
+        ? error.workspace_error_code
+        : null;
+      const artifactWorkerInterrupted = workspaceInterrupted && isArtifactWorkerUnavailableErrorCode(workspaceErrorCode);
+      const artifactWorkerRetryAction = workspaceErrorCode === "artifact_worker_docker_unavailable"
+        ? "Start Docker Desktop, then retry generating the missing files."
+        : "Build or install the configured Artifact Worker image, then retry generating the missing files.";
       const desktopAuthorizationBlocked = DESKTOP_AUTHORIZATION_FAILURE_CODES.has(errorCode);
       const capabilityGapBlocked = errorCode === "agent_capability_gap";
       const savedProposal = !manuallyInterrupted && !input.signal?.aborted && fallbackReason === "Conversation Provider returned an empty response."
@@ -1783,14 +1850,14 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         : null;
       const savedProposalReady = savedProposal?.status === "review_ready" &&
         (savedProposal.metadata.intent_conformance as { status?: unknown } | undefined)?.status !== "failed";
-      const resumable = !taskBudgetExceeded && (manuallyInterrupted || workspaceInterrupted || interrupted || toolBudgetInterrupted || continuationBudgetInterrupted ||
+      const resumable = !taskBudgetExceeded && (manuallyInterrupted || workspaceInterrupted || interrupted || desktopInterrupted || toolBudgetInterrupted || continuationBudgetInterrupted ||
         transientAuthorizationFailure || providerRejectedContinuation);
       const partialToolRounds = partialProviderEvidence?.tool_rounds || 0;
       const toolBudgetAfterAttempt = (input.accumulatedToolRounds || 0) + partialToolRounds;
       const callerToolBudgetAvailable = typeof input.maxToolRounds !== "number" || toolBudgetAfterAttempt < input.maxToolRounds;
       // A no-first-response timeout is visible and user recoverable. Do not
       // silently spend all automatic resume attempts on the same dead route.
-      const willAutoResume = resumable && !input.signal?.aborted && !manuallyInterrupted && !providerTimedOut && !providerCircuitOpen && !workspaceInterrupted &&
+      const willAutoResume = resumable && !desktopLocalTurn && !input.signal?.aborted && !manuallyInterrupted && !providerTimedOut && !providerCircuitOpen && !workspaceInterrupted &&
         !desktopAuthorizationBlocked && !providerRejectedContinuation && !continuationBudgetInterrupted && callerToolBudgetAvailable && checkpoint.auto_resume_eligible &&
         checkpoint.resume_attempts < checkpoint.max_resume_attempts;
       const recoveryAuditMessage = willAutoResume
@@ -1880,7 +1947,7 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
             ? "unrecoverable_error"
             : workspaceInterrupted
             ? "workspace_interrupted"
-            : interrupted || transientAuthorizationFailure || providerRejectedContinuation
+            : interrupted || desktopInterrupted || transientAuthorizationFailure || providerRejectedContinuation
             ? input.signal?.aborted
               ? "client_disconnected"
               : "provider_interrupted"
@@ -1894,7 +1961,11 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
             ? streamedText || "Task stopped at your request. Completed work and conversation context are saved."
             : streamedText || "The model turn stopped before a complete reply was available.",
           nextAction: resumable
-            ? manuallyInterrupted
+            ? desktopInterrupted
+              ? desktopRetryAction
+              : artifactWorkerInterrupted
+              ? artifactWorkerRetryAction
+              : manuallyInterrupted
               ? "Continue from the saved task state when you are ready."
               : providerTimedOut
               ? "Retry this response or switch the conversation model, then continue from the saved checkpoint."
@@ -1902,13 +1973,14 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
             : "Review the error and retry with corrected configuration or guidance.",
           errorCode,
           errorMessage: fallbackReason,
-          ...(manuallyInterrupted || input.signal?.aborted ? { autoResumeEligible: false } : {}),
+          ...(desktopLocalTurn || manuallyInterrupted || input.signal?.aborted ? { autoResumeEligible: false } : {}),
           providerEvidence: partialProviderEvidence,
           longTaskRuntime: interruptedRuntime,
           ...(recoveryAuditMessage ? { sourceAssistantMessageId: recoveryAuditMessage.message_id } : {}),
         });
       }
       if (taskBudgetExceeded) {
+        try { finalizeConversationCodingTransaction(session, { carriedOnly: true }); } catch { /* preserve timeout error */ }
         session.status = "failed";
         carryDelegatedAgentDagLinks(session, getSession(input.sessionId));
         saveSession(session);
@@ -1918,15 +1990,32 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         session.status = "waiting_human";
         session.metadata = {
           ...getSessionMetadataObject(session),
-          pending_decision: "Task stopped at your request. Continue from the saved task state when you are ready.",
+          pending_decision: desktopInterrupted ? desktopRetryAction : "Task stopped at your request. Continue from the saved task state when you are ready.",
           latest_orchestrator_intent: "conversation_manual_interrupt",
+        };
+      } else if (desktopInterrupted) {
+        session.status = "waiting_human";
+        session.metadata = {
+          ...getSessionMetadataObject(session),
+          pending_decision: desktopRetryAction,
+          latest_orchestrator_intent: "desktop_local_turn_interrupted",
         };
       } else if (workspaceInterrupted) {
         session.status = "waiting_human";
         session.metadata = {
           ...getSessionMetadataObject(session),
-          pending_decision: "Restore the Workspace runtime, then explicitly continue from the persisted checkpoint.",
-          latest_orchestrator_intent: "workspace_runtime_interrupted",
+          pending_decision: artifactWorkerInterrupted
+            ? artifactWorkerRetryAction
+            : "Restore the Workspace runtime, then explicitly continue from the persisted checkpoint.",
+          latest_orchestrator_intent: artifactWorkerInterrupted
+            ? "artifact_worker_preflight_failed"
+            : "workspace_runtime_interrupted",
+          ...(artifactWorkerInterrupted
+            ? {
+                requested_artifact_worker_status: "failed",
+                latest_artifact_worker_error_code: workspaceErrorCode,
+              }
+            : {}),
         };
       } else if (providerTimedOut) {
         session.status = "waiting_human";
@@ -1944,11 +2033,12 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         };
       }
       if (manuallyInterrupted) {
+        try { finalizeConversationCodingTransaction(session, { carriedOnly: true }); } catch { /* preserve interrupt error */ }
         assertTurnLease();
         carryDelegatedAgentDagLinks(session, getSession(input.sessionId));
         saveSession(session);
         throw Object.assign(
-          new Error("Task stopped. Conversation history, completed work, and generated files are saved; continue when you are ready."),
+          new Error(desktopInterrupted ? `Task stopped. ${desktopRetryAction}` : "Task stopped. Conversation history, completed work, and generated files are saved; continue when you are ready."),
           { code: "conversation_interrupted" },
         );
       }
@@ -1994,6 +2084,10 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         ? usesChinese
           ? "这一步需要 My Mate Desktop 授权，本轮未执行操作。请在桌面客户端打开同一任务，审阅授权后明确重试。"
           : "This step requires My Mate Desktop authorization; no action was executed this turn. Open the same Task in Desktop, review its authorization, then explicitly retry."
+        : desktopInterrupted
+        ? (streamedText ? "\n\n" : "") + (usesChinese
+          ? `本机模型响应已中断（${fallbackReason}）。已保存任务状态。手动重试会根据已保存的对话发起新的本机响应。`
+          : `The local model response was interrupted: ${fallbackReason} Task state is saved. ${desktopRetryAction}`)
         : providerTimedOut && resumable
         ? usesChinese
           ? `模型在 ${providerTimeoutSeconds} 秒内没有返回响应。本轮已暂停并保存任务状态；点击“继续”重试，或先切换模型。`
@@ -2423,6 +2517,7 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
       finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
         status: "resumable",
         reason: "completion_contract_incomplete",
+        ...(desktopLocalTurn ? { autoResumeEligible: false } : {}),
         detail: providerEvidence.completion_contract.reason,
         sourceAssistantMessageId: assistantMessage.message_id,
         progressSummary: checkpointProgress,
@@ -2436,7 +2531,7 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
       finalCheckpoint = transitionTaskCheckpoint(latestCheckpoint, {
         status: "waiting_human",
         reason: "waiting_approval",
-        autoResumeEligible: providerEvidence.completion_contract.auto_resume_eligible !== false,
+        autoResumeEligible: !desktopLocalTurn && providerEvidence.completion_contract.auto_resume_eligible !== false,
         detail: providerEvidence.completion_contract.reason,
         sourceAssistantMessageId: assistantMessage.message_id,
         progressSummary: checkpointProgress,
@@ -2623,6 +2718,7 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
       session.metadata?.latest_agent_dag_aggregation_status === "running" ||
       sessionHasUnfinishedAgentDag(session);
     if (
+      !desktopLocalTurn &&
       finalCheckpoint.status === "resumable" &&
       finalCheckpoint.last_error_code !== "conversation_provider_timeout" &&
       finalCheckpoint.last_error_code !== "conversation_provider_circuit_open" &&
@@ -2661,6 +2757,7 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
       };
     }
     if (
+      !desktopLocalTurn &&
       finalCheckpoint.status === "resumable" &&
       !orchestrationManagedTurn &&
       finalCheckpoint.auto_resume_eligible &&
@@ -2704,6 +2801,10 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
       assistantMessage,
       toolRoundsUsed: accumulatedToolRounds,
       providerEvidence: providerEvidence || undefined,
+      checkpointStatus: finalCheckpoint.status,
+      turnFailed: conversationTurnFailed,
+      terminalErrorCode: finalCheckpoint.last_error_code || null,
+      terminalErrorMessage: finalCheckpoint.last_error_message || null,
     };
   }
 

@@ -40,6 +40,22 @@ test("code intel definition, references and hover cross files", async () => {
   } finally { cleanup(); }
 });
 
+test("a package root limits reference indexing without reusing the broader project cache", async () => {
+  const { session, cleanup } = fixture({ ...FIXTURE_FILES, "another/consumer.ts": "import { greet } from '../src/util';\ngreet('outside package');\n" });
+  try {
+    const args = { operation: "references", path: "src/util.ts", symbol: "greet" };
+    const list = async (project_root?: string) => {
+      const result = payload(await callTool(session, "workspace_code_intel", { ...args, ...(project_root ? { project_root } : {}) }));
+      return (result.references as Array<{ file: string }>).map(reference => reference.file);
+    };
+    assert.ok((await list()).includes("another/consumer.ts"));
+    const scoped = await list("src");
+    assert.ok(scoped.includes("src/main.ts"));
+    assert.ok(!scoped.includes("another/consumer.ts"));
+    assert.ok((await list()).includes("another/consumer.ts"));
+  } finally { cleanup(); }
+});
+
 test("code intel picks up edits through the mtime cache", async () => {
   const { root, session, cleanup } = fixture();
   try {

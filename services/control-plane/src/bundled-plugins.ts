@@ -1,4 +1,5 @@
 import type { CapabilityPluginModule } from "./plugin-host.js";
+import { webHostScopeKeyForSession } from "./agent-dag-web-host-circuit.js";
 import { fetchWeb, searchWeb } from "./web-capabilities.js";
 import { memoryCorePlugin } from "./memory-capabilities.js";
 import { skillsCorePlugin } from "./skill-capabilities.js";
@@ -6,10 +7,11 @@ import { rootSessionFor } from "./web-source-store.js";
 
 const webCorePlugin: CapabilityPluginModule = {
   register(context) {
-    context.registerTool("web_search", async ({ arguments: args }) => {
+    context.registerTool("web_search", async ({ arguments: args, session }) => {
       return await searchWeb(String(args.query || "").trim(), Number(args.limit || 5), {
         allowedDomains: Array.isArray(args.allowed_domains) ? args.allowed_domains.filter((value): value is string => typeof value === "string") : [],
         blockedDomains: Array.isArray(args.blocked_domains) ? args.blocked_domains.filter((value): value is string => typeof value === "string") : [],
+        scopeKey: webHostScopeKeyForSession(session),
       });
     });
     context.registerTool("web_fetch", async ({ arguments: args, session }) => {

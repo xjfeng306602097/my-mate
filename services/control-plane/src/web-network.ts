@@ -5,6 +5,7 @@ import { BlockList, isIP } from "node:net";
 import * as tls from "node:tls";
 import { Agent, fetch as undiciFetch } from "undici";
 import { CapabilityToolError } from "./capability-registry.js";
+import { recordWebFakeIpDetection } from "./control-plane-metrics.js";
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
@@ -64,6 +65,8 @@ export class WebNetworkError extends CapabilityToolError {
   }
 }
 
+export const BROWSER_DNS_FAILURE = "browser_fake_ip_resolution_failed";
+
 /** Older receipts wrapped a page-size limit as a host transport failure. */
 export function normalizeWebFailureCode(code: unknown, message: unknown): string {
   return code === "web_request_failed" && /^Web request to .+ failed: Web response exceeds \d+ bytes\.$/u.test(String(message || ""))
@@ -78,6 +81,46 @@ export interface WebNetworkTimings {
   tls_ms: number;
   first_byte_ms: number;
   download_ms: number;
+  fake_ip_detected?: boolean;
+}
+
+export interface WebNetworkDiagnostics {
+  fake_ip_detections_total: number;
+  fake_ip_doh_resolved_total: number;
+  fake_ip_doh_failed_total: number;
+  fake_ip_sample_hosts: string[];
+  last_fake_ip_detected_at: string | null;
+}
+
+const webNetworkDiag = {
+  fake_ip_detections_total: 0,
+  fake_ip_doh_resolved_total: 0,
+  fake_ip_doh_failed_total: 0,
+  fake_ip_sample_hosts: new Set<string>(),
+  last_fake_ip_detected_at: null as string | null,
+};
+
+export function getWebNetworkDiagnostics(): WebNetworkDiagnostics {
+  return {
+    fake_ip_detections_total: webNetworkDiag.fake_ip_detections_total,
+    fake_ip_doh_resolved_total: webNetworkDiag.fake_ip_doh_resolved_total,
+    fake_ip_doh_failed_total: webNetworkDiag.fake_ip_doh_failed_total,
+    fake_ip_sample_hosts: [...webNetworkDiag.fake_ip_sample_hosts],
+    last_fake_ip_detected_at: webNetworkDiag.last_fake_ip_detected_at,
+  };
+}
+
+export function resetWebNetworkDiagnosticsForTests(): void {
+  webNetworkDiag.fake_ip_detections_total = 0;
+  webNetworkDiag.fake_ip_doh_resolved_total = 0;
+  webNetworkDiag.fake_ip_doh_failed_total = 0;
+  webNetworkDiag.fake_ip_sample_hosts.clear();
+  webNetworkDiag.last_fake_ip_detected_at = null;
+}
+
+export function fakeIpRemediationHint(hostname?: string): string {
+  const target = hostname ? ` for ${hostname}` : "";
+  return `Proxy Fake-IP (198.18.0.0/15) was detected${target}. Add domestic/government domains (e.g. *.gov.cn) to your proxy Fake-IP bypass list or switch DNS to real-IP mode, and configure TAVILY_API_KEY or BRAVE_SEARCH_API_KEY for stable web search.`;
 }
 
 export interface SafeWebResponse {
@@ -204,7 +247,7 @@ function installSystemCaCertificates(): void {
     setDefaultCACertificates?: (certificates: string[]) => void;
   };
   if (typeof nodeTls.getCACertificates === "function" && typeof nodeTls.setDefaultCACertificates === "function") {
-    const certificates = [...new Set([...tls.rootCertificates, ...nodeTls.getCACertificates("system")])];
+    const certificates = [...new Set([...nodeTls.getCACertificates("default"), ...nodeTls.getCACertificates("system")])];
     nodeTls.setDefaultCACertificates(certificates);
   }
   systemCaInstalled = true;
@@ -220,9 +263,30 @@ function nestedErrorCode(error: unknown): string {
   return "";
 }
 
+const RETRYABLE_PUBLIC_ADDRESS_ERRORS = new Set(["ECONNRESET", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "ETIMEDOUT", "EPIPE"]);
+
+/** Retry only addresses already checked by the public URL policy. */
+export async function requestVerifiedAddresses<T>(
+  addresses: ResolvedAddress[],
+  signal: AbortSignal,
+  request: (address: ResolvedAddress) => Promise<T>,
+): Promise<T> {
+  const candidates = addresses.slice(0, 4);
+  for (const [index, address] of candidates.entries()) {
+    signal.throwIfAborted();
+    try {
+      return await request(address);
+    } catch (error) {
+      if (index === candidates.length - 1 || !RETRYABLE_PUBLIC_ADDRESS_ERRORS.has(nestedErrorCode(error))) throw error;
+    }
+  }
+  throw new WebNetworkError("web_dns_empty", "No verified public address was available.");
+}
+
 export async function resolvePublicWebUrl(value: string | URL, options: ResolvePublicWebUrlOptions = {}): Promise<{
   url: URL;
   addresses: ResolvedAddress[];
+  fakeIpDetected?: boolean;
 }> {
   const timeoutMs = Math.min(10_000, Math.max(1, options.timeoutMs ?? 10_000));
   const controller = new AbortController();
@@ -247,6 +311,7 @@ export async function resolvePublicWebUrl(value: string | URL, options: ResolveP
 async function resolvePublicWebUrlAddresses(value: string | URL, options: ResolvePublicWebUrlOptions): Promise<{
   url: URL;
   addresses: ResolvedAddress[];
+  fakeIpDetected?: boolean;
 }> {
   let url: URL;
   try {
@@ -277,17 +342,24 @@ async function resolvePublicWebUrlAddresses(value: string | URL, options: Resolv
   options.signal?.throwIfAborted();
   let addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
   let trustedDns: { cache: Map<string, TrustedDnsEntry>; fresh: boolean } | null = null;
+  let fakeIpDetected = false;
   if (
     literalFamily === 0 &&
     addresses.length > 0 &&
     addresses.every((item) => fakeIpAddress(item.address, item.family))
   ) {
+    fakeIpDetected = true;
+    webNetworkDiag.fake_ip_detections_total += 1;
+    webNetworkDiag.last_fake_ip_detected_at = new Date().toISOString();
+    if (webNetworkDiag.fake_ip_sample_hosts.size < 12) webNetworkDiag.fake_ip_sample_hosts.add(hostname);
+    recordWebFakeIpDetection();
     const fetchImpl = options.dohFetchImpl || fetch;
     const cache = trustedDnsCacheFor(fetchImpl);
     const cached = cache.get(hostname);
     const age = cached ? Date.now() - cached.resolved_at : Number.POSITIVE_INFINITY;
     if (cached && age < TRUSTED_DNS_FRESH_MS) {
       addresses = cached.addresses;
+      webNetworkDiag.fake_ip_doh_resolved_total += 1;
     } else {
       const usableStale = cached && age < TRUSTED_DNS_STALE_MS ? cached : null;
       try {
@@ -299,15 +371,18 @@ async function resolvePublicWebUrlAddresses(value: string | URL, options: Resolv
         resolved = await trustedPublicDnsLookup(hostname, fetchImpl, signal);
         addresses = resolved.map((item) => ({ address: item.address, family: item.family as 4 | 6 }));
         trustedDns = { cache, fresh: true };
+        webNetworkDiag.fake_ip_doh_resolved_total += 1;
       } catch (error) {
         options.signal?.throwIfAborted();
         if (!usableStale) {
+          webNetworkDiag.fake_ip_doh_failed_total += 1;
           throw new WebNetworkError(
             "web_fake_ip_resolution_failed",
-            `The public hostname resolved only to a proxy Fake-IP, and trusted public DNS verification failed: ${error instanceof Error ? error.message : "unknown error"}`,
+            `The public hostname resolved only to a proxy Fake-IP, and trusted public DNS verification failed: ${error instanceof Error ? error.message : "unknown error"}. ${fakeIpRemediationHint(hostname)}`,
           );
         }
         addresses = usableStale.addresses;
+        webNetworkDiag.fake_ip_doh_resolved_total += 1;
       }
     }
   }
@@ -323,7 +398,7 @@ async function resolvePublicWebUrlAddresses(value: string | URL, options: Resolv
     trustedDns.cache.set(hostname, { addresses, resolved_at: Date.now() });
     if (trustedDns.cache.size > TRUSTED_DNS_CACHE_LIMIT) trustedDns.cache.delete(trustedDns.cache.keys().next().value!);
   }
-  return { url, addresses };
+  return { url, addresses, ...(fakeIpDetected ? { fakeIpDetected: true } : {}) };
 }
 
 function pinnedAgent(addresses: ResolvedAddress[]): Agent {
@@ -541,6 +616,7 @@ export async function safeWebRequest(input: {
   body?: string;
   timeout_ms?: number;
   max_bytes?: number;
+  same_origin_redirects?: boolean;
 }): Promise<SafeWebResponse> {
   const started = performance.now();
   const timings: WebNetworkTimings = { elapsed_ms: 0, dns_ms: 0, request_count: 0, connect_ms: 0, tls_ms: 0, first_byte_ms: 0, download_ms: 0 };
@@ -564,9 +640,13 @@ export async function safeWebRequest(input: {
     let resolved: Awaited<ReturnType<typeof resolvePublicWebUrl>>;
     try {
       resolved = await resolvePublicWebUrl(current, { timeoutMs: Math.max(1, deadline - Date.now()), signal: deadlineSignal });
+      if (resolved.fakeIpDetected) timings.fake_ip_detected = true;
     } catch (error) {
       timings.elapsed_ms = performance.now() - started;
-      if (error instanceof WebNetworkError) throw new WebNetworkError(error.code, error.message, timings);
+      if (error instanceof WebNetworkError) {
+        if (error.code === "web_fake_ip_resolution_failed") timings.fake_ip_detected = true;
+        throw new WebNetworkError(error.code, error.message, timings);
+      }
       throw error;
     } finally {
       timings.dns_ms += performance.now() - dnsStarted;
@@ -574,18 +654,23 @@ export async function safeWebRequest(input: {
     let response: Response;
     try {
       deadlineSignal.throwIfAborted();
-      timings.request_count += 1;
-      response = await pinnedNodeRequest({
-        url: resolved.url,
-        addresses: resolved.addresses,
-        method,
-        headers,
-        body: method === "GET" ? undefined : body,
-        timeoutMs,
-        signal: deadlineSignal,
-        maximumBytes,
-        timings,
-      });
+      const requestAddress = (addresses: ResolvedAddress[]) => {
+        timings.request_count += 1;
+        return pinnedNodeRequest({
+          url: resolved.url,
+          addresses,
+          method,
+          headers,
+          body: method === "GET" ? undefined : body,
+          timeoutMs,
+          signal: deadlineSignal,
+          maximumBytes,
+          timings,
+        });
+      };
+      response = method === "GET"
+        ? await requestVerifiedAddresses(resolved.addresses, deadlineSignal, address => requestAddress([address]))
+        : await requestAddress(resolved.addresses);
     } catch (error) {
       timings.elapsed_ms = performance.now() - started;
       if (error instanceof WebNetworkError) throw new WebNetworkError(error.code, error.message, timings);
@@ -611,6 +696,9 @@ export async function safeWebRequest(input: {
         throw new WebNetworkError("web_redirect_limit", `Web request exceeded ${MAX_REDIRECTS} redirects.`);
       }
       const next = new URL(location, resolved.url);
+      if (input.same_origin_redirects && next.origin !== resolved.url.origin) {
+        throw new WebNetworkError("web_redirect_origin_changed", "The response redirected outside its configured origin.");
+      }
       if (next.origin !== resolved.url.origin) {
         const nextHeaders = new Headers(headers);
         for (const name of SENSITIVE_REDIRECT_HEADERS) nextHeaders.delete(name);

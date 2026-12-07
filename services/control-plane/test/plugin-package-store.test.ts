@@ -125,6 +125,36 @@ test("HTTP import and rollback keep packages disabled and require the current di
   } finally { await server.close(); }
 });
 
+test("Desktop plugin management requires the private bridge and pins package mutations", async () => {
+  resetTestRoot();
+  const server = await startTestServer({ desktopBridgeToken: "test-desktop-plugin-bridge" });
+  const endpoint = `${server.baseUrl}/api/internal/desktop/plugins`;
+  const headers = { authorization: "Bearer test-desktop-plugin-bridge" };
+  try {
+    assert.equal((await postJson(endpoint, { action: "list" })).status, 401);
+    const first = await postJson(endpoint, { action: "install", source_path: sourcePackage() }, headers);
+    assert.equal(first.status, 201, JSON.stringify(first.body));
+    assert.equal(first.body.enabled, false);
+    const id = first.body.item.plugin_id;
+    const versionOne = first.body.item.digest;
+    const stale = await postJson(endpoint, { action: "enable", plugin_id: id, workspace_id: "default", expected_current_digest: "wrong" }, headers);
+    assert.equal(stale.status, 409);
+    const enabled = await postJson(endpoint, { action: "enable", plugin_id: id, workspace_id: "default", expected_current_digest: versionOne }, headers);
+    assert.equal(enabled.status, 200, JSON.stringify(enabled.body));
+    const second = await postJson(endpoint, { action: "install", plugin_id: id, source_path: sourcePackage("2.0.0"), expected_current_digest: versionOne }, headers);
+    assert.equal(second.status, 201, JSON.stringify(second.body));
+    const inventory = await postJson(endpoint, { action: "list" }, headers);
+    const current = inventory.body.items.find((item: { plugin_id: string }) => item.plugin_id === id);
+    assert.equal(current.current_digest, second.body.item.digest);
+    assert.equal(current.versions.length, 2);
+    assert.equal(current.root_path, undefined);
+    const rollback = await postJson(endpoint, { action: "rollback", plugin_id: id, digest: versionOne, expected_current_digest: current.current_digest }, headers);
+    assert.equal(rollback.status, 200, JSON.stringify(rollback.body));
+    assert.equal(rollback.body.enabled, false);
+    assert.equal(rollback.body.item.digest, versionOne);
+  } finally { await server.close(); }
+});
+
 test("HTTP activation failure restores both the old bytes and its enabled state", async (t) => {
   resetTestRoot();
   const sourcePath = sourcePackage();

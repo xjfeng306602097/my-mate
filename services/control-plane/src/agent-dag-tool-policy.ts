@@ -1,9 +1,11 @@
 import { getAgentRun } from "./agent-runtime-store.js";
 import { getConversationToolDefinitions } from "./conversation-tools.js";
+import { textHarness } from "./agent-execution-route.js";
 import { ALWAYS_BLOCKED_CHILD_TOOLS, DELEGATION_TOOLS, WRITE_TOOLS } from "./agent-dag-runtime-shared.js";
 import type { AgentDagNode, AgentDagRecord, AgentTaskRecord } from "./types.js";
 
 export function allowedTools(dag: AgentDagRecord, task: AgentTaskRecord, node: AgentDagNode): string[] {
+  if (textHarness(task.binding_snapshot)) return [];
   const childSessionId = task.assigned_agent_run_id ? getAgentRun(task.assigned_agent_run_id)?.session_id : undefined;
   const registered = new Set(getConversationToolDefinitions(task.workspace_id, undefined, childSessionId || undefined).map((tool) => tool.name));
   const denied = new Set([...task.binding_snapshot.tool_policy.denied_tools, ...dag.orchestrator_binding.tool_policy.denied_tools]);

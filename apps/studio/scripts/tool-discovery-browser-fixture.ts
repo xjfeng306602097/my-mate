@@ -80,7 +80,8 @@ const recoveryProposal = { ...handoffProposal, title: "RECOVERY_DAG_E2E", idempo
 const fetchImpl: typeof fetch = async (_url, init) => {
   const request = JSON.parse(String(init?.body));
   const messages = JSON.stringify(request.messages);
-  const latestUser = JSON.stringify([...request.messages].reverse().find((message: { role: string }) => message.role === "user")?.content || "");
+  const latestUser = JSON.stringify([...request.messages].reverse().find((message: { role: string; content: unknown }) =>
+    message.role === "user" && !JSON.stringify(message.content || "").includes("Server instructions for this turn only"))?.content || "");
   const assignment = JSON.stringify([...request.messages].reverse().find((message: { role: string; content: unknown }) =>
     message.role === "user" && JSON.stringify(message.content).includes("The DAG Proposal has been confirmed and this is an execution turn"))?.content || "");
   const mode = latestUser.includes("PLANNING_REPAIR_REVISION") ? "planning-repair-revision"
@@ -102,7 +103,7 @@ const fetchImpl: typeof fetch = async (_url, init) => {
   const discoveredName = mode === "discovery" ? "agent_list" : "dag_propose";
   requests.push({ mode, round, tools });
   const childExecution = ["handoff-architecture", "handoff-implementation"].includes(behavior);
-  assert.ok(round <= (mode === "planning-repair-revision" ? 4 : mode === "planning-repair" ? 3 : mode === "recovery-architecture" ? 4 : behavior === "handoff-summary" ? 1 : behavior === "handoff-implementation" || mode === "kanban-plain-edit" ? 3 : 2), "Unexpected planning or child retry");
+  assert.ok(round <= (mode === "planning-repair-revision" ? 4 : mode === "planning-repair" ? 3 : mode === "recovery-architecture" ? 4 : behavior === "handoff-summary" ? 1 : behavior === "handoff-implementation" || mode === "kanban-plain-edit" ? 3 : 2), `Unexpected planning or child retry (${mode}:${round} tools=${tools.join(",")} latestUser=${latestUser.slice(0, 120)})`);
   if (behavior === "handoff-implementation" && round > 1) {
     assert.ok(request.messages.some((message: { role: string; content: unknown }) => message.role === "tool"
       && JSON.stringify(message.content).includes("GET /api/tasks")), "The dependent Agent must receive the actual upstream file content");
@@ -114,8 +115,10 @@ const fetchImpl: typeof fetch = async (_url, init) => {
     assert.ok(tools.includes("tool_search") && !tools.includes("dag_propose"), "A plain-language edit starts with lazy discovery");
     assert.ok(!tools.includes("delegate_task") && !tools.includes("delegate_batch"), "Revision must not enable dispatch");
   }
+  const revisionUsesDiscovery = mode === "planning-repair-revision"
+    && (requests.find(item => item.mode === mode && item.round === 1)?.tools.includes("tool_search") ?? tools.includes("tool_search"));
   let revisedProposal;
-  const repairRound = round - (mode === "planning-repair-revision" ? 1 : 0);
+  const repairRound = round - (revisionUsesDiscovery ? 1 : 0);
   if (mode.startsWith("planning-repair") && repairRound > 0 && repairRound < 3) {
     revisedProposal = structuredClone(kanbanProposal);
     revisedProposal.idempotency_key = `${mode}-${round}`;
@@ -127,7 +130,7 @@ const fetchImpl: typeof fetch = async (_url, init) => {
       const previous = [...request.messages].reverse().find((message: { role: string; content: unknown }) =>
         message.role === "tool" && JSON.stringify(message.content).includes("proposal_id"));
       const previousResult = previous && typeof previous.content === "string" ? JSON.parse(previous.content) : previous?.content;
-      const world = request.messages.find((message: { role: string; content: unknown }) => message.role === "system" && String(message.content).includes("Authoritative World State"));
+      const world = [...request.messages].reverse().find((message: { role: string; content: unknown }) => String(message.content).includes("Authoritative World State"));
       const proposalId = repairRound === 1 ? String(world?.content).match(/"dag_proposal"\s*:\s*\{\s*"proposal_id"\s*:\s*"([^"]+)"/u)?.[1] : previousResult?.proposal?.proposal_id;
       assert.ok(proposalId, "A repair must target the saved current Proposal receipt");
       revisedProposal.supersedes_proposal_id = proposalId;
@@ -137,8 +140,8 @@ const fetchImpl: typeof fetch = async (_url, init) => {
     }
   }
   if (mode === "kanban-revision" && round === 1 || mode === "kanban-plain-edit" && round === 2) {
-    const world = request.messages.find((message: { role: string; content: unknown }) => message.role === "system"
-      && String(message.content).includes("Authoritative World State"));
+    const world = [...request.messages].reverse().find((message: { role: string; content: unknown }) =>
+      String(message.content).includes("Authoritative World State"));
     const proposalId = String(world?.content).match(/"dag_proposal"\s*:\s*\{\s*"proposal_id"\s*:\s*"([^"]+)"/u)?.[1];
     assert.ok(proposalId, "The model must receive the current saved Proposal, not assume it is absent");
     revisedProposal = { ...kanbanProposal, supersedes_proposal_id: proposalId, idempotency_key: `${mode}-revision`,
@@ -168,7 +171,7 @@ const fetchImpl: typeof fetch = async (_url, init) => {
     : behavior === "handoff" && round === 1 ? { name: "dag_propose", arguments: mode === "recovery" ? recoveryProposal : handoffProposal }
     : mode === "discovery" && round === 1 ? { name: "tool_search", arguments: { query: `+${discoveredName}`, limit: 1 } }
     : mode === "kanban-plain-edit" && round === 1 ? { name: "tool_search", arguments: { query: "+dag_propose", limit: 1 } }
-    : mode === "planning-repair-revision" && round === 1 ? { name: "tool_search", arguments: { query: "+dag_propose", limit: 1 } }
+    : mode === "planning-repair-revision" && revisionUsesDiscovery && round === 1 ? { name: "tool_search", arguments: { query: "+dag_propose", limit: 1 } }
     : mode === "kanban" && round === 1 ? { name: "dag_propose", arguments: kanbanProposal }
     : revisedProposal ? { name: "dag_propose", arguments: revisedProposal }
     : !childExecution && !["discovery", "handoff-summary"].includes(behavior) && round === 1 ? { name: "dag_propose", arguments: {

@@ -1,6 +1,7 @@
 // Node completion assessment, output parsing and artifact contracts.
 import { assessResearchAcceptance, scopedResearchRequest } from "./agent-research-acceptance.js";
 import { recoverableCompletionObservations, OBSERVATION_RECOVERY_INSTRUCTION, type RecoverableObservation } from "./agent-completion-recovery.js";
+import { requiredJoinQuorum } from "./agent-dag-quorum-policy.js";
 import path from "node:path";
 import type { ConversationStreamTurnResult } from "./app.js";
 import { getAgentTask, listAgentResults } from "./agent-orchestration-store.js";
@@ -11,26 +12,31 @@ import { getSession } from "./session-store.js";
 import { getLatestTaskCheckpoint } from "./task-checkpoint-store.js";
 import { listSessionMessages } from "./session-message-store.js";
 import type { AgentArtifactReference, AgentDagNode, AgentDagRecord, AgentReviewerVerdict, AgentTaskRecord } from "./types.js";
-import { isPlainObject } from "./utils.js";
+import { isPlainObject, parseStrictJsonObject, parseTerminalJsonObject } from "./utils.js";
+export { parseTerminalJsonObject } from "./utils.js";
 import { assertContractValue, compileContractSchema, expectedContractArtifacts, normalizeContractSchema } from "./dag-state-contract.js";
-import { explicitContractArtifactFiles, hasWorkspaceFileDestination, inferExplicitWorkspaceFileDeliverables, requiredTextDownloadExtension } from "./agent-task-file-contract.js";
-import { requiresTaskWebEvidence, userResearchNodeRequiresWeb, WEB_EVIDENCE_TOOLS } from "./agent-task-web-contract.js";
+import { explicitContractArtifactFiles, hasWorkspaceFileDestination, inferExplicitWorkspaceFileDeliverables, missingRequiredWorkspaceInputs, requiredTextDownloadExtension } from "./agent-task-file-contract.js";
+import { isRequiredWebSource, requiresTaskWebEvidence, userResearchNodeRequiresWeb, WEB_EVIDENCE_TOOLS } from "./agent-task-web-contract.js";
 import { completionContractForReply, isNonBlockingObservationFailure, isWebInfrastructureFailure, isWebRecoveryBoundaryFailure } from "./conversation-provider.js";
 import { reportedResearchGap, missingSalaryEvidence } from "./web-research-evidence.js";
 import { projectConversationCompletionContext } from "./conversation-capability-projection.js";
 import { getConversationTurnLease, isConversationTurnLeaseActive } from "./conversation-turn-lease-store.js";
 import { validateDependencyResultBinding } from "./dependency-result-content.js";
-import { isConsumableAgentResult } from "./agent-result-contract.js";
+import { isConsumableAgentResult, partialResultPolicy } from "./agent-result-contract.js";
 import { isUpstreamSynthesis, isUpstreamResultConsumer, requiresUpstreamEvidence as taskRequiresUpstreamEvidence } from "./agent-task-execution-policy.js";
 import { sourceArtifactContractIssues } from "./agent-dependency-processing.js";
 import { resolvedToolResultPageFailureActionIds } from "./conversation-tool-result-reader.js";
-import { preparedArtifactAction } from "./conversation-artifact-recovery.js";
+import { isArtifactWorkerUnavailableAction, isArtifactWorkerUnavailableErrorCode, preparedArtifactAction } from "./conversation-artifact-recovery.js";
 import { WRITE_TOOLS, RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES, usableWebEvidence } from "./agent-dag-runtime-shared.js";
 import { allowedTools, onlyCitationCompletionIssues } from "./agent-dag-tool-policy.js";
 import { valueAtPath } from "./agent-dag-paths.js";
 import { dependencyBindingMigrationEnabled, jsonByteLength, dependencyFieldDigest } from "./agent-dag-binding-util.js";
 import type { AgentEvidenceMode } from "./agent-dag-acceptance.js";
 import { controlledLoopConfig } from "./agent-dag-usage-loop.js";
+import { populationDenominatorIssue } from "./population-research-quality.js";
+import { assessResearchFindings, isResearchReadTool, researchRequirements } from "./research-findings.js";
+import { isWebSearchLandingPage } from "./web-page-status.js";
+import { optionalWorkspaceInputPaths } from "./workspace-path-guard.js";
 
 export const CHILD_TURN_RELEASE_WAIT_MS = 30_000;
 
@@ -78,37 +84,6 @@ export function parseJsonObject(text: string): Record<string, unknown> | null {
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
     } catch {
       // Continue to the next structured candidate.
-    }
-  }
-  return null;
-}
-
-export function parseStrictJsonObject(text: string): Record<string, unknown> | null {
-  try {
-    const parsed = JSON.parse(text.trim()) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-  } catch {
-    return null;
-  }
-}
-
-export function parseTerminalJsonObject(text: string): Record<string, unknown> | null {
-  const candidate = text.trim().replace(/\s*```$/u, "").trimEnd();
-  if (!candidate.endsWith("}")) return null;
-  let depth = 0;
-  let quoted = false;
-  for (let index = candidate.length - 1; index >= 0; index -= 1) {
-    const character = candidate[index];
-    if (character === '"') {
-      let escapes = 0;
-      for (let previous = index - 1; previous >= 0 && candidate[previous] === "\\"; previous -= 1) escapes += 1;
-      if (escapes % 2 === 0) quoted = !quoted;
-    }
-    if (quoted) continue;
-    if (character === "}") depth += 1;
-    if (character === "{") {
-      depth -= 1;
-      if (depth === 0) return parseStrictJsonObject(candidate.slice(index));
     }
   }
   return null;
@@ -333,10 +308,15 @@ export interface NodeCompletionAssessment {
   recoverable_web_evidence_gap?: boolean;
   web_evidence_reason?: string;
   artifact_authorization?: { action_id: string; tool_name: string; error_code: string };
+  artifact_worker_unavailable?: { action_id: string; tool_name: string; error_code: string; prepared_saved: boolean };
   recoverable_observations?: RecoverableObservation[];
   checkpoint_resume_required?: boolean;
   acceptance?: ReturnType<typeof assessResearchAcceptance>;
+  research?: ReturnType<typeof assessResearchFindings>;
+  approved_research_gaps?: string[];
   recovery_strategy?: "change_source";
+  missing_optional_workspace_inputs?: Array<{ path: string; action_id: string }>;
+  missing_required_workspace_inputs?: string[];
 }
 
 /**
@@ -348,7 +328,9 @@ export interface NodeCompletionAssessment {
 export function completionGateExplanation(issues: string[], summary: string): string {
   const text = issues.join(" ");
   const failures = /returned (\d+) unresolved tool action failure/iu.exec(text);
-  const reason = failures
+  const reason = text.includes("browser_fake_ip_resolution_failed")
+    ? "Browser public DNS verification failed. Use a readable public source or retry after the network is restored."
+    : failures
     ? `${failures[1] === "1" ? "One tool call" : `${failures[1]} tool calls`} failed and ${failures[1] === "1" ? "was" : "were"} not recovered.`
     : /acceptance criteria are unmet/iu.test(text)
       ? "The report says required acceptance criteria are still unmet."
@@ -368,8 +350,9 @@ export function completionGateExplanation(issues: string[], summary: string): st
  * is not the same thing as a transient Provider interruption: retrying the
  * former without changing its inputs just repeats the same failure.
  */
-export function completionRecoveryReason(assessment: NodeCompletionAssessment): "evidence_incomplete" | "missing_web_tools" | "web_evidence_unusable" | "workspace_authorization" | "artifact_authorization" | "checkpoint_resume_required" | "agent_failure" {
+export function completionRecoveryReason(assessment: NodeCompletionAssessment): "evidence_incomplete" | "missing_web_tools" | "web_evidence_unusable" | "workspace_authorization" | "artifact_authorization" | "artifact_worker_unavailable" | "checkpoint_resume_required" | "agent_failure" {
   if (assessment.checkpoint_resume_required) return "checkpoint_resume_required";
+  if (assessment.artifact_worker_unavailable) return "artifact_worker_unavailable";
   if (assessment.artifact_authorization) return "artifact_authorization";
   if (assessment.web_tools_unavailable) return "missing_web_tools";
   if (assessment.web_evidence_unusable) return "web_evidence_unusable";
@@ -386,7 +369,28 @@ export function citationOnlyCompletionIssue(assessment: NodeCompletionAssessment
     && !assessment.failed;
 }
 
+/**
+ * True when usable source evidence is already captured and the ONLY remaining
+ * completion issues are research_findings field/format mismatches (date, quote,
+ * value, unit) on rows that have a readable receipt in the session. Allowing one
+ * automatic format-repair turn avoids escalating a typo straight to a Human Gate.
+ */
+export function researchFormatOnlyCompletionIssue(assessment: NodeCompletionAssessment): boolean {
+  if (assessment.blocked || assessment.failed || assessment.missing_artifacts.length > 0) return false;
+  if (assessment.web_tools_unavailable || assessment.web_evidence_unusable || assessment.checkpoint_resume_required) return false;
+  if (!assessment.research || !assessment.issues.length || !assessment.research.issues.length) return false;
+  const researchIssues = new Set(assessment.research.issues);
+  if (!assessment.issues.every((issue) => researchIssues.has(issue))) return false;
+  // Require at least one concrete field/format rejection (not an empty submission or missing required source).
+  return assessment.research.issues.some((issue) =>
+    /(?:observed_at|quote was not found|value did not match|value must be|missing the required unit|does not contain the required)/u.test(issue),
+  );
+}
+
 export function completionRecoveryPrompt(assessment: NodeCompletionAssessment, attempt: number): string {
+  if (assessment.missing_required_workspace_inputs?.length) {
+    return `These required workspace files have not been read successfully: ${assessment.missing_required_workspace_inputs.join(", ")}. Supply the files before retrying, or stop this workflow.`;
+  }
   if (assessment.checkpoint_resume_required) {
     return `This step's saved checkpoint requires your decision before it can continue. Verified progress and tool receipts are preserved; no further automatic attempt was dispatched. Retry to authorize continuing this step, keep the partial result, or stop. Remaining gaps: ${assessment.issues.join(" ").slice(0, 800)}`;
   }
@@ -396,6 +400,15 @@ export function completionRecoveryPrompt(assessment: NodeCompletionAssessment, a
   }
   const reason = completionRecoveryReason(assessment);
   const details = assessment.issues.join(" ").slice(0, 800);
+  if (reason === "artifact_worker_unavailable") {
+    const worker = assessment.artifact_worker_unavailable!;
+    const isDockerDown = worker.error_code === "artifact_worker_docker_unavailable";
+    const saved = worker.prepared_saved ? " The prepared report is saved." : "";
+    const resume = worker.prepared_saved ? "render the saved report without repeating research or synthesis" : "retry generating the file";
+    return isDockerDown
+      ? `File generation is waiting for Docker Desktop (${worker.error_code}).${saved} Start Docker Desktop and wait until its engine is ready, then continue to ${resume}.`
+      : `File generation is waiting for the Artifact Worker image (${worker.error_code}).${saved} Build or install the configured image, then continue to ${resume}.`;
+  }
   if (reason === "artifact_authorization") {
     return "File generation is waiting for Task Workspace or Desktop approval. The prepared report is saved. Review the authorization in My Mate Desktop, then continue to render the saved report without repeating research or synthesis.";
   }
@@ -404,7 +417,7 @@ export function completionRecoveryPrompt(assessment: NodeCompletionAssessment, a
   }
   if (reason === "web_evidence_unusable") {
     if (assessment.web_evidence_reason === "unverified_upstream_research") {
-      return "The report is saved, but upstream research has no verified Web sources. Enable Web tools for the research nodes and verify their findings before requesting final acceptance. Re-rendering the same PDF cannot repair missing research evidence.";
+      return `The report is saved, but some research steps still lack verified Web sources. ${details} Verify those sources before requesting final acceptance. Re-rendering the PDF will not supply the missing evidence.`;
     }
     return `This step was not completed because the Web evidence was not usable (attempt ${attempt}). Retry after changing the search or source, or keep the partial result and stop. Details: ${details}`;
   }
@@ -524,7 +537,7 @@ export function requiredWorkspaceFiles(task: AgentTaskRecord): string[] {
 
 export function explicitTaskFiles(task: AgentTaskRecord): string[] {
   return [...new Set([...explicitContractArtifactFiles(task.expected_output),
-    ...inferExplicitWorkspaceFileDeliverables(taskFileInstructions(task))])];
+    ...(task.expected_output.delivery_mode === "conversation" ? [] : inferExplicitWorkspaceFileDeliverables(taskFileInstructions(task)))])];
 }
 
 export function expectedTaskArtifacts(task: AgentTaskRecord): string[] {
@@ -537,6 +550,7 @@ export function expectedTaskArtifacts(task: AgentTaskRecord): string[] {
 }
 
 export function requiresValidatedDocumentArtifact(task: AgentTaskRecord): boolean {
+  if (task.expected_output.delivery_mode === "conversation") return false;
   const contextSkills = Array.isArray(task.context.allowed_skills)
     ? task.context.allowed_skills.filter((value): value is string => typeof value === "string")
     : [];
@@ -587,7 +601,8 @@ export function completionContextForAgentTask(
   return {
     ...context,
     source_user_request: dag.research_acceptance && !synthesis ? scopedResearchRequest(dag.research_acceptance, task.objective) : task.objective,
-    requires_web_evidence: userResearchNodeRequiresWeb(dag.research_acceptance?.source_request || dag.objective, node) || requiresTaskWebEvidence({
+    requires_web_evidence: researchRequirements(task.expected_output).some(item => item.required)
+      || userResearchNodeRequiresWeb(dag.research_acceptance?.source_request || dag.objective, node) || requiresTaskWebEvidence({
       objective: [task.title, task.objective, ...(task.acceptance_criteria || []), ...(task.verification_steps || [])].join("\n"),
       evidenceMode: node.metadata.evidence_mode,
       requiresLiveVerification: node.metadata.requires_live_verification === true,
@@ -725,7 +740,7 @@ export function normalizeObservationOnlyCompletionContract(
   const actions = [...conversationActionsAcross(sessionIds), ...upstreamWebActions];
   const failedActions = actions.filter((action) => failedActionIdSet.has(action.action_id));
   const resolvedReadFailureIds = resolvedToolResultPageFailureActionIds(actions);
-  if (failedActions.some((action) => action.tool_name === "web_fetch" && typeof action.arguments.url === "string"
+  if (failedActions.some((action) => ["web_fetch", "browser_navigate"].includes(action.tool_name) && typeof action.arguments.url === "string"
     && action.arguments.url.length > 0 && objective.includes(action.arguments.url))) return { contract, normalized: false };
   if (failedActions.length !== failedActionIdSet.size || !failedActions.every((action) =>
     resolvedReadFailureIds.has(action.action_id) || isNonBlockingObservationFailure(action.tool_name, action.error_code, action.result || undefined) ||
@@ -763,6 +778,214 @@ export function normalizeObservationOnlyCompletionContract(
   };
 }
 
+export function upstreamEvidenceGaps(dag: AgentDagRecord, node: AgentDagNode): { missing: string[]; unverified: AgentDagNode[] } {
+  const bindings = isPlainObject(node.metadata.dependency_result_bindings) ? node.metadata.dependency_result_bindings : {};
+  const missing: string[] = [];
+  const unverified: AgentDagNode[] = [];
+  for (const dependencyId of node.depends_on) {
+    const dependency = dag.nodes.find(candidate => candidate.node_id === dependencyId);
+    if (!dependency || !successfulDependencyStatus(dependency.status)) {
+      missing.push(dependencyId);
+      continue;
+    }
+    const binding = isPlainObject(bindings[dependencyId]) ? bindings[dependencyId] : null;
+    const results = listAgentResults(dependency.task_id);
+    const result = typeof binding?.result_id === "string"
+      ? results.find(candidate => candidate.result_id === binding.result_id)
+      : dependencyBindingMigrationEnabled(node) ? results.at(-1) : undefined;
+    if (!result || !isConsumableAgentResult(result, node)) {
+      missing.push(dependencyId);
+      continue;
+    }
+    try {
+      validateDependencyResultBinding({ binding: binding || { result_id: result.result_id }, result, expectedNode: dependency, expectedTaskId: dependency.task_id, context: "dependency" });
+    } catch {
+      missing.push(dependencyId);
+      continue;
+    }
+    const task = getAgentTask(dag.workspace_id, dependency.task_id);
+    if (!task || !completionContextForAgentTask(task, dag, dependency).requires_web_evidence) continue;
+    const refs = new Set(result.evidence_refs);
+    const sources = conversationActionsAcross(nodeExecutionSessionIds(dag, dependency))
+      .filter(action => action.workspace_id === dag.workspace_id && refs.has(action.action_id) && WEB_EVIDENCE_TOOLS.has(action.tool_name));
+    const acceptance = result.status === "partial" && dag.research_acceptance
+      ? assessResearchAcceptance(dag.research_acceptance, `${task.title}\n${task.objective}`, result.summary,
+        sources.filter(action => action.status === "succeeded")
+          .map(action => ({ tool_name: action.tool_name, is_error: false, content: action.result || {} })))
+      : null;
+    const contract = result.verification.evidence?.completion_contract;
+    const approvedGaps = result.status === "partial" && result.verification.status === "verified" &&
+      dependency.metadata.research_gaps_allowed === true && !dag.research_acceptance &&
+      isPlainObject(contract) && Array.isArray(contract.approved_research_gaps) && contract.approved_research_gaps.length > 0;
+    if ((!usableWebEvidence(sources).usable && !approvedGaps) || acceptance?.satisfied === false) {
+      missing.push(dependencyId);
+      unverified.push(dependency);
+    }
+  }
+  if ((node.join_policy === "quorum" || node.join_policy === "any") && missing.length) {
+    // A satisfied quorum/any join explicitly proceeds without unavailable
+    // branches; they are disclosed as coverage gaps, not missing evidence.
+    // Completed branches with unusable results still count as missing.
+    const satisfied = node.depends_on.length - missing.length;
+    if (satisfied >= requiredJoinQuorum(node)) {
+      const unavailable = new Set(missing.filter((dependencyId) => {
+        const dependency = dag.nodes.find((candidate) => candidate.node_id === dependencyId);
+        return !dependency || !successfulDependencyStatus(dependency.status);
+      }));
+      return { missing: missing.filter((dependencyId) => !unavailable.has(dependencyId)), unverified };
+    }
+  }
+  return { missing, unverified };
+}
+
+export interface UpstreamResearchNodeCoverage {
+  node_id: string;
+  name: string;
+  total: number;
+  verified: number;
+  gaps: number;
+  coverage_ratio: number;
+  usable_web_evidence: boolean;
+  zero_coverage: boolean;
+}
+
+export interface UpstreamResearchCoverageAssessment {
+  total_requirements: number;
+  verified_requirements: number;
+  coverage_ratio: number;
+  nodes: UpstreamResearchNodeCoverage[];
+  zero_coverage_nodes: AgentDagNode[];
+  incomplete_nodes: AgentDagNode[];
+  gate_required: boolean;
+  reason: string | null;
+}
+
+/**
+ * Evaluates verified research-checklist coverage across upstream dependencies
+ * before launching a downstream synthesis/integration node. A completely blind
+ * research node (0 verified out of declared requirements) or sub-50% aggregate
+ * multi-node coverage pauses cleanly for a human decision (retry only gap nodes
+ * vs. proceed with explicit gap disclosure) before spending synthesis tokens.
+ */
+export function assessUpstreamResearchCoverage(
+  dag: AgentDagRecord,
+  node: AgentDagNode,
+): UpstreamResearchCoverageAssessment {
+  const bindings = isPlainObject(node.metadata.dependency_result_bindings) ? node.metadata.dependency_result_bindings : {};
+  const nodes: UpstreamResearchNodeCoverage[] = [];
+  const zeroCoverageNodes: AgentDagNode[] = [];
+  const incompleteNodes: AgentDagNode[] = [];
+  let totalRequirements = 0;
+  let verifiedRequirements = 0;
+
+  for (const dependencyId of node.depends_on) {
+    const dependency = dag.nodes.find((candidate) => candidate.node_id === dependencyId);
+    if (!dependency || !successfulDependencyStatus(dependency.status)) continue;
+    const requirements = researchRequirements(dependency.output_contract);
+    if (!requirements.length) continue;
+
+    const binding = isPlainObject(bindings[dependencyId]) ? bindings[dependencyId] : null;
+    const results = listAgentResults(dependency.task_id);
+    const result = typeof binding?.result_id === "string"
+      ? results.find((candidate) => candidate.result_id === binding.result_id)
+      : dependencyBindingMigrationEnabled(node) ? results.at(-1) : undefined;
+    const contract = result?.verification.evidence?.completion_contract;
+    const contractFindings = isPlainObject(contract) && isPlainObject(contract.research) && Array.isArray(contract.research.findings)
+      ? contract.research.findings
+      : Array.isArray(dependency.metadata.research_findings)
+        ? dependency.metadata.research_findings
+        : [];
+    const verifiedIds = new Set(
+      contractFindings
+        .filter((row) => isPlainObject(row) && row.status === "verified" && typeof row.id === "string")
+        .map((row) => String(row.id)),
+    );
+    const refs = new Set(result?.evidence_refs || []);
+    const sources = conversationActionsAcross(nodeExecutionSessionIds(dag, dependency))
+      .filter((action) => action.workspace_id === dag.workspace_id && refs.has(action.action_id) && WEB_EVIDENCE_TOOLS.has(action.tool_name));
+    const usableEvidence = usableWebEvidence(sources).usable;
+    const verified = requirements.filter((req) => verifiedIds.has(req.id)).length;
+    const total = requirements.length;
+    const gaps = Math.max(0, total - verified);
+    const ratio = total > 0 ? Number((verified / total).toFixed(4)) : 1;
+    const zeroCoverage = total > 0 && verified === 0;
+
+    totalRequirements += total;
+    verifiedRequirements += verified;
+    nodes.push({
+      node_id: dependency.node_id,
+      name: dependency.name,
+      total,
+      verified,
+      gaps,
+      coverage_ratio: ratio,
+      usable_web_evidence: usableEvidence,
+      zero_coverage: zeroCoverage,
+    });
+    if (zeroCoverage) zeroCoverageNodes.push(dependency);
+    if (gaps > 0) incompleteNodes.push(dependency);
+  }
+
+  const coverageRatio = totalRequirements > 0 ? Number((verifiedRequirements / totalRequirements).toFixed(4)) : 1;
+  const accepted = node.metadata.upstream_coverage_gate_accepted === true;
+  const lowAggregate = nodes.length >= 2 && totalRequirements >= 4 && coverageRatio < 0.5;
+  const gateRequired = !accepted && (zeroCoverageNodes.length > 0 || lowAggregate);
+  const pct = Math.round(coverageRatio * 100);
+  const reason = !gateRequired
+    ? null
+    : zeroCoverageNodes.length > 0
+      ? `Upstream research coverage gate: ${verifiedRequirements}/${totalRequirements} indicators verified (${pct}%). Zero-coverage node(s): ${zeroCoverageNodes.map((item) => {
+          const stats = nodes.find((entry) => entry.node_id === item.node_id);
+          return `${item.name} (${stats?.verified ?? 0}/${stats?.total ?? 0})`;
+        }).join(", ")}.`
+      : `Upstream research coverage gate: only ${verifiedRequirements}/${totalRequirements} indicators verified (${pct}%) across ${nodes.length} research nodes.`;
+
+  return {
+    total_requirements: totalRequirements,
+    verified_requirements: verifiedRequirements,
+    coverage_ratio: coverageRatio,
+    nodes,
+    zero_coverage_nodes: zeroCoverageNodes,
+    incomplete_nodes: incompleteNodes,
+    gate_required: gateRequired,
+    reason,
+  };
+}
+
+function missingOptionalWorkspaceInputs(
+  input: { result: ConversationStreamTurnResult; summary: string; task: AgentTaskRecord; node?: AgentDagNode; dag?: AgentDagRecord },
+  contract: ReturnType<typeof completionContractForReply>,
+): NonNullable<NodeCompletionAssessment["missing_optional_workspace_inputs"]> {
+  const { node, dag, result, summary, task } = input;
+  if (!node || !dag || node.kind !== "agent_task" || node.role !== "worker" || node.reviewer_node_id ||
+    node.loop || node.rework || dag.policy.require_reviewer || !summary.trim() ||
+    dag.nodes.some((consumer) => consumer.depends_on.includes(node.node_id) && partialResultPolicy(consumer) === "forbid")) return [];
+  const optional = new Set(optionalWorkspaceInputPaths(node.metadata.optional_workspace_inputs));
+  const provider = result.providerEvidence;
+  if (!optional.size || contract.status !== "incomplete" || !/^The Provider returned \d+ unresolved tool action failure\(s\);/u.test(contract.reason) ||
+    provider?.finish_reason !== "stop" || provider.budget_limit_reached || provider.budget_limit_reason || provider.continuation_limit_reached ||
+    provider.tool_round_limit_reached || provider.repeated_tool_call_limit_reached || completionContextForAgentTask(task, dag, node).requires_web_evidence) return [];
+  const failedIds = new Set(contract.failed_action_ids);
+  if (!failedIds.size) return [];
+  const actions = listConversationActions(result.session.session_id).filter((action) => action.workspace_id === dag.workspace_id);
+  const misses = actions.filter((action) => failedIds.has(action.action_id)).flatMap((action) => {
+    const [file] = optionalWorkspaceInputPaths([action.arguments.path]);
+    return file && optional.has(file) && action.tool_name === "workspace_read_text" &&
+      action.status === "failed" && action.error_code === "workspace_path_not_found" && action.recovery_policy?.side_effects === "none"
+      ? [{ path: file, action_id: action.action_id }] : [];
+  });
+  if (misses.length !== failedIds.size) return [];
+  // Recheck the reply without these authorized missing-file observations. The
+  // rest of the DAG's acceptance checks run unchanged below.
+  const reassessed = completionContractForReply({
+    text: summary, userRequest: task.objective, finishReason: "stop", continuationLimitReached: false, toolRoundLimitReached: false,
+    toolResults: actions.filter((action) => contract.successful_action_ids.includes(action.action_id) && action.status === "succeeded")
+      .map((action) => ({ tool_call_id: action.tool_call_id, tool_name: action.tool_name, action_id: action.action_id,
+        is_error: false, content: action.result || {} })),
+  });
+  return reassessed.status === "satisfied" ? misses : [];
+}
+
 export function assessNodeCompletion(input: {
   result: ConversationStreamTurnResult;
   task: AgentTaskRecord;
@@ -773,6 +996,7 @@ export function assessNodeCompletion(input: {
   evidenceMode?: AgentEvidenceMode;
   node?: AgentDagNode;
   dag?: AgentDagRecord;
+  researchBudgetExhausted?: boolean;
 }): NodeCompletionAssessment {
   const rawCompletionContract = input.result.providerEvidence?.completion_contract || completionContractForReply({
     text: input.summary,
@@ -787,12 +1011,27 @@ export function assessNodeCompletion(input: {
   const normalizedCompletion = normalizeObservationOnlyCompletionContract(rawCompletionContract, input.sessionIds, input.summary, input.task.objective,
     input.dag && input.node ? completionContextForAgentTask(input.task, input.dag, input.node).requires_web_evidence === true : false,
     consumesUpstreamEvidence, upstreamWebActions, input.result.providerEvidence);
-  const completionContract = normalizedCompletion.contract;
+  const optionalMissing = missingOptionalWorkspaceInputs(input, normalizedCompletion.contract);
+  const completionContract = optionalMissing.length ? { ...normalizedCompletion.contract, status: "satisfied" as const } : normalizedCompletion.contract;
   const expectedArtifacts = expectedTaskArtifacts(input.task);
   const missingArtifacts = missingTaskArtifacts(input.task, input.artifacts);
-  const artifactAuthorization = completionContract?.status === "blocked" ||
-    getLatestTaskCheckpoint(input.result.session.session_id)?.reason === "waiting_approval"
-    ? preparedArtifactAction(input.result.session.session_id) : null;
+  const preparedArtifact = preparedArtifactAction(input.result.session.session_id);
+  const artifactWorkerUnavailableAction = preparedArtifact && isArtifactWorkerUnavailableAction(preparedArtifact)
+    ? preparedArtifact
+    : conversationActionsAcross(input.sessionIds).filter((action) =>
+        ["pdf_create", "document_create", "spreadsheet_create", "presentation_create"].includes(action.tool_name),
+      ).at(-1);
+  const artifactWorkerUnavailable = artifactWorkerUnavailableAction && isArtifactWorkerUnavailableAction(artifactWorkerUnavailableAction)
+    ? {
+        action_id: artifactWorkerUnavailableAction.action_id,
+        tool_name: artifactWorkerUnavailableAction.tool_name,
+        error_code: artifactWorkerUnavailableAction.error_code!,
+        prepared_saved: Boolean(preparedArtifact && preparedArtifact.action_id === artifactWorkerUnavailableAction.action_id),
+      }
+    : null;
+  const artifactAuthorization = !artifactWorkerUnavailable && (completionContract?.status === "blocked" ||
+    getLatestTaskCheckpoint(input.result.session.session_id)?.reason === "waiting_approval")
+    ? preparedArtifact : null;
   const effectiveTools = input.dag && input.node ? allowedTools(input.dag, input.task, input.node)
     : input.task.permission_ceiling.allowed_tools.filter((tool) => !input.task.binding_snapshot.tool_policy.denied_tools.includes(tool));
   const missingWorkspaceFiles = missingExplicitTaskFiles(input.task, input.artifacts)
@@ -806,11 +1045,23 @@ export function assessNodeCompletion(input: {
   const artifactWorkerFailed = requiresDocumentArtifact && artifactActions.some((action) => action.status === "failed");
   const issues: string[] = [];
   const qualityIssues: string[] = [];
+  const requiredFiles = input.node?.metadata.required_workspace_inputs;
+  const unreadRequired = Array.isArray(requiredFiles) && requiredFiles.length ? missingRequiredWorkspaceInputs(requiredFiles,
+    listConversationActions(input.result.session.session_id).filter(action => action.workspace_id === input.task.workspace_id)) : [];
+  if (unreadRequired.length) issues.push(`Required workspace files have no successful read receipt: ${unreadRequired.join(", ")}.`);
+  if (artifactWorkerUnavailable) {
+    issues.push(
+      artifactWorkerUnavailable.error_code === "artifact_worker_docker_unavailable"
+        ? `Artifact generation is waiting for Docker Desktop (${artifactWorkerUnavailable.error_code})${artifactWorkerUnavailable.prepared_saved ? "; its prepared content is saved" : ""}.`
+        : `Artifact generation is waiting for the Artifact Worker image (${artifactWorkerUnavailable.error_code})${artifactWorkerUnavailable.prepared_saved ? "; its prepared content is saved" : ""}.`,
+    );
+  }
   if (artifactAuthorization) issues.push(`Artifact generation is waiting for Desktop authorization (${artifactAuthorization.error_code}); its prepared content is saved.`);
   qualityIssues.push(...(completionContract.evidence_warnings || []));
   if (normalizedCompletion.normalized) {
     qualityIssues.push("Durable evidence reconciled the per-turn completion contract; original tool failures remain in the audit.");
   }
+  if (optionalMissing.length) qualityIssues.push(`Optional workspace inputs were absent: ${[...new Set(optionalMissing.map((miss) => miss.path))].join(", ")}.`);
   const semanticFailure = normalizeContractSchema(input.task.expected_output)
     ? semanticResultFailure(input.structuredOutput, input.summary) : null;
   let invalidBusinessDecision = false;
@@ -838,6 +1089,8 @@ export function assessNodeCompletion(input: {
   if (artifactWorkerFailed) issues.push("The DOCX Artifact Worker failed; retry only after the Artifact Worker is available and healthy.");
 
   const objective = `${input.task.title}\n${input.task.objective}\n${(input.task.acceptance_criteria || []).join("\n")}`;
+  const denominatorIssue = populationDenominatorIssue(objective, input.summary);
+  if (denominatorIssue) issues.push(denominatorIssue);
   const nodeMetadata = input.node?.metadata || {};
   const requiresUpstreamEvidence = input.node ? taskRequiresUpstreamEvidence(input.node) : false;
   const isJoinAggregator = input.node ? isUpstreamResultConsumer(input.node) : false;
@@ -851,8 +1104,48 @@ export function assessNodeCompletion(input: {
     requiresLiveVerification: explicitLiveVerification, isJoinAggregator,
     requestedTools: Array.isArray(input.task.context.requested_allowed_tools)
       ? input.task.context.requested_allowed_tools.filter((tool): tool is string => typeof tool === "string") : [] });
-  const researchGap = requiresWebEvidence ? reportedResearchGap(input.summary) : null;
+  const requirements = researchRequirements(input.task.expected_output);
+  const researchGap = requiresWebEvidence && !requirements.length ? reportedResearchGap(input.summary) : null;
   if (researchGap) issues.push(researchGap);
+  const ownActions = requirements.length ? conversationActionsAcross(input.sessionIds)
+    .filter(action => action.workspace_id === input.task.workspace_id) : [];
+  const research = requirements.length ? assessResearchFindings(requirements, parseTerminalJsonObject(input.summary)?.research_findings, ownActions,
+    input.node?.metadata.research_findings as ReturnType<typeof assessResearchFindings>["findings"] | undefined) : undefined;
+  const provider = input.result.providerEvidence;
+  const readWasAttempted = ownActions.some(action => isResearchReadTool(action.tool_name) &&
+    !isWebSearchLandingPage(action.result?.url ?? action.arguments.url) && (action.status === "succeeded" ||
+    action.status === "failed" && (isWebInfrastructureFailure({ tool_name: action.tool_name, is_error: true, content: { code: action.error_code } }) ||
+      /^(?:web_fetch_(?:access_denied|challenge|rate_limited|server_error|empty_content)|web_document_unreadable|web_response_too_large)$/u.test(action.error_code || ""))));
+  const unhandledActions = ownActions.some(action =>
+    ["prepared", "running", "unknown"].includes(action.status) || action.status === "failed" &&
+    // A rejected page reference supplies no evidence. Accepted rows still
+    // have to match a successful immutable Web source, including its quote.
+    !(action.tool_name === "tool_result_read" && /^(?:tool_result_digest_mismatch|tool_result_page_out_of_range|tool_result_page_too_large|tool_result_invalid_request)$/u.test(action.error_code || "")) &&
+    (!WEB_EVIDENCE_TOOLS.has(action.tool_name) || /^web_(?:url_|tls_|redirect_)/u.test(action.error_code || "") ||
+      !isWebRecoveryBoundaryFailure({ tool_name: action.tool_name, is_error: true, content: { code: action.error_code } }) &&
+      !isNonBlockingObservationFailure(action.tool_name, action.error_code, action.result || undefined)));
+  const approvalAllowsGaps = Boolean(research && input.node?.metadata.research_gaps_allowed === true &&
+    input.node.role === "worker" && !input.node.reviewer_node_id && !input.node.loop && !input.node.rework &&
+    input.dag && !input.dag.policy.require_reviewer && !input.dag.research_acceptance &&
+    !input.dag.nodes.some(consumer => consumer.depends_on.includes(input.node!.node_id) && partialResultPolicy(consumer) === "forbid") &&
+    !normalizeContractSchema(input.task.expected_output) &&
+    ![sourceUserRequest, objective].some(request => (request.match(/https?:\/\/[^\s<>"，。；]+/gu) || []).some(url => isRequiredWebSource(request, url))) &&
+    !unhandledActions && readWasAttempted && provider?.finish_reason === "stop" &&
+    !provider.budget_limit_reached && !provider.budget_limit_reason && !provider.continuation_limit_reached &&
+    !provider.repeated_tool_call_limit_reached && completionContract.status !== "blocked");
+  const gaps = research?.findings.filter(row => row.status !== "verified") || [];
+  const approvedGaps = approvalAllowsGaps && gaps.length > 0 &&
+    gaps.every(row => !row.required && (row.status !== "pending" || input.researchBudgetExhausted)) ? gaps.map(row => row.id) : [];
+  // An exhausted read loop can still deliver its validated ledger. Other
+  // failure modes, required evidence and artifact checks still apply below.
+  const ledgerClosed = approvalAllowsGaps && Boolean(research &&
+    (approvedGaps.length || !research.issues.length && research.findings.every(row => row.status === "verified")));
+  if (ledgerClosed && research) {
+    research.findings = research.findings.map(row => row.status === "pending"
+      ? { ...row, reason: "未取得与该指标、统计期和口径相符的可核验证据。" } : row);
+    qualityIssues.push(...research.issues);
+    if (approvedGaps.length) qualityIssues.push(`Approved research gaps: ${approvedGaps.join(", ")}.`);
+  } else if (research) issues.push(...research.issues);
   const evidenceSessionIds = input.dag && input.node ? evidenceSessionIdsForNode(input.dag, input.node) : input.sessionIds;
   const evidenceActions = input.dag && input.node
     ? [...conversationActionsAcross(input.sessionIds), ...pinnedUpstreamActions(input.dag, input.node)]
@@ -869,7 +1162,7 @@ export function assessNodeCompletion(input: {
     tool_name: action.tool_name, is_error: false, content: action.result || {},
   })), input.summary) : null;
   if (salaryGap) issues.push(salaryGap);
-  if (completionContract.status !== "satisfied" && !completionSupersededByArtifact) {
+  if (completionContract.status !== "satisfied" && !completionSupersededByArtifact && !ledgerClosed) {
     issues.push(completionContract.reason);
   }
   const webToolsUnavailable = requiresWebEvidence && !webActions.length && !effectiveTools.some((tool) => WEB_EVIDENCE_TOOLS.has(tool));
@@ -881,13 +1174,13 @@ export function assessNodeCompletion(input: {
   const recoverableWebEvidenceGap = requiresWebEvidence && completionContract.status === "incomplete" &&
     (Boolean(researchGap || salaryGap) || webEvidenceAssessment?.usable !== true) &&
     semanticFailure?.status !== "blocked" && semanticFailure?.status !== "failed" &&
-    !artifactAuthorization && !workspaceFilesUnavailable && !artifactCapabilityUnavailable && !artifactWorkerFailed &&
+    !artifactAuthorization && !artifactWorkerUnavailable && !workspaceFilesUnavailable && !artifactCapabilityUnavailable && !artifactWorkerFailed &&
     !invalidBusinessDecision && !webToolsUnavailable && !unverifiedUpstream.length;
   if (webToolsUnavailable) {
     issues.push("This step needs web evidence, but it runs without any web tool (web_search, web_fetch).");
   } else if (requiresWebEvidence) {
     const webEvidence = webEvidenceAssessment!;
-    if (!webEvidence.usable) {
+    if (!webEvidence.usable && !ledgerClosed) {
       const reason = webEvidence.reason === "login_or_challenge"
         ? "a login or challenge page was returned"
         : webEvidence.reason === "no_results"
@@ -896,7 +1189,7 @@ export function assessNodeCompletion(input: {
             ? "only search results were returned"
             : "no readable source content was recorded";
       issues.push(`The current node requires usable Web evidence, but ${reason}.`);
-    } else {
+    } else if (!ledgerClosed) {
       const citationChecks = input.sessionIds.flatMap((sessionId) => listSessionMessages(sessionId))
         .filter((message) => message.role === "orchestrator" && isPlainObject(message.content?.citation_check))
         .sort((left, right) => left.created_at.localeCompare(right.created_at))
@@ -917,44 +1210,11 @@ export function assessNodeCompletion(input: {
       }
     }
   } else if (isJoinAggregator && requiresUpstreamEvidence && input.node && input.dag) {
-    const missingUpstream = input.node.depends_on.filter((dependencyId) => {
-      const dependency = input.dag!.nodes.find((candidate) => candidate.node_id === dependencyId);
-      if (!dependency || !successfulDependencyStatus(dependency.status)) return true;
-      const bindings = isPlainObject(input.node!.metadata.dependency_result_bindings)
-        ? input.node!.metadata.dependency_result_bindings as Record<string, unknown>
-        : {};
-      const binding = isPlainObject(bindings[dependencyId]) ? bindings[dependencyId] as Record<string, unknown> : null;
-      const boundResultId = typeof binding?.result_id === "string" ? binding.result_id : null;
-      const results = listAgentResults(dependency.task_id);
-      const result = boundResultId
-        ? results.find((candidate) => candidate.result_id === boundResultId) || null
-        : dependencyBindingMigrationEnabled(input.node!)
-          ? results.at(-1) || null
-          : null;
-      if (!result || !isConsumableAgentResult(result, input.node!)) return true;
-      try {
-        validateDependencyResultBinding({
-          binding: binding || { result_id: result.result_id },
-          result,
-          expectedNode: dependency,
-          expectedTaskId: dependency.task_id,
-          context: "dependency",
-        });
-      } catch {
-        return true;
-      }
-      const dependencyTask = getAgentTask(input.dag!.workspace_id, dependency.task_id);
-      if (dependencyTask && completionContextForAgentTask(dependencyTask, input.dag!, dependency).requires_web_evidence) {
-        const refs = new Set(result.evidence_refs);
-        const sources = conversationActionsAcross(nodeExecutionSessionIds(input.dag!, dependency))
-          .filter(action => refs.has(action.action_id) && WEB_EVIDENCE_TOOLS.has(action.tool_name));
-        if (!usableWebEvidence(sources).usable) { unverifiedUpstream.push(dependencyId); return true; }
-      }
-      return false;
-    });
+    const { missing: missingUpstream, unverified } = upstreamEvidenceGaps(input.dag, input.node);
+    unverifiedUpstream.push(...unverified.map(dependency => dependency.name));
     if (missingUpstream.length) {
       issues.push(`Upstream evidence is missing for dependency node(s): ${missingUpstream.join(", ")}.`);
-      if (unverifiedUpstream.length) issues.push(`Research still needs verified Web sources: ${unverifiedUpstream.map(id => input.dag!.nodes.find(node => node.node_id === id)?.name || id).join(", ")}.`);
+      if (unverified.length) issues.push(`Research still needs verified Web sources: ${unverifiedUpstream.join(", ")}.`);
     }
   }
 
@@ -982,7 +1242,7 @@ export function assessNodeCompletion(input: {
     && !providerEvidence.repeated_tool_call_limit_reached
     && !providerEvidence.budget_limit_reached && !providerEvidence.budget_limit_reason;
   const recoverableObservations = completionContract.status === "incomplete" && (!semanticFailure || semanticFailure.status === "incomplete")
-    && !artifactAuthorization && !workspaceFilesUnavailable && !artifactCapabilityUnavailable && !artifactWorkerFailed
+    && !artifactAuthorization && !artifactWorkerUnavailable && !workspaceFilesUnavailable && !artifactCapabilityUnavailable && !artifactWorkerFailed
     && !invalidBusinessDecision && !unverifiedUpstream.length && !webToolsUnavailable
     && providerEvidence?.finish_reason !== "content_filter" && !providerEvidence?.budget_limit_reached
     && !providerEvidence?.budget_limit_reason && !providerEvidence?.tool_round_limit_reached
@@ -990,7 +1250,7 @@ export function assessNodeCompletion(input: {
     ? recoverableCompletionObservations(completionContract.failed_action_ids, conversationActionsAcross(input.sessionIds), effectiveTools)
     : [];
   const canChangeSource = Boolean(acceptance && !acceptance.satisfied) && !consumesUpstreamEvidence
-    && !semanticFailure && !artifactAuthorization && !workspaceFilesUnavailable && !artifactCapabilityUnavailable && !artifactWorkerFailed
+    && !semanticFailure && !artifactAuthorization && !artifactWorkerUnavailable && !workspaceFilesUnavailable && !artifactCapabilityUnavailable && !artifactWorkerFailed
     && !invalidBusinessDecision && !webToolsUnavailable && !unverifiedUpstream.length
     && completionContract.status !== "blocked" && !providerEvidence?.budget_limit_reached && !providerEvidence?.budget_limit_reason
     && !providerEvidence?.repeated_tool_call_limit_reached && providerEvidence?.finish_reason !== "content_filter"
@@ -998,17 +1258,29 @@ export function assessNodeCompletion(input: {
     && !conversationActionsAcross(input.sessionIds).some(action => ["running", "unknown"].includes(action.status) && action.recovery_policy?.side_effects !== "none");
   return {
     satisfied: issues.length === 0,
-    blocked: !canChangeSource && !recoverableObservations.length && (Boolean(artifactAuthorization) || Boolean(researchGap || salaryGap) || unverifiedUpstream.length > 0 || invalidBusinessDecision || workspaceFilesUnavailable || artifactCapabilityUnavailable || artifactWorkerFailed || (explicitLiveVerification && webInfrastructureUnavailable) ||
-      ((completionContract?.status === "blocked" || (completionContract?.status === "incomplete" && completionContract.auto_resume_eligible === false && !toolRoundBoundary)) && !completionSupersededByArtifact) || semanticFailure?.status === "blocked"),
+    blocked: unreadRequired.length > 0 || !canChangeSource && !recoverableObservations.length && (
+      Boolean(artifactAuthorization) || Boolean(artifactWorkerUnavailable) || Boolean(researchGap || salaryGap) || unverifiedUpstream.length > 0
+      || invalidBusinessDecision || workspaceFilesUnavailable || artifactCapabilityUnavailable || artifactWorkerFailed
+      || (explicitLiveVerification && webInfrastructureUnavailable && !ledgerClosed)
+      || ((completionContract?.status === "blocked" || (completionContract?.status === "incomplete"
+        && completionContract.auto_resume_eligible === false && !toolRoundBoundary))
+        && !completionSupersededByArtifact && !ledgerClosed)
+      || semanticFailure?.status === "blocked"
+    ),
     failed: semanticFailure?.status === "failed",
     issues,
     quality_issues: qualityIssues,
     expected_artifacts: expectedArtifacts,
     missing_artifacts: missingArtifacts,
+    ...(unreadRequired.length ? { missing_required_workspace_inputs: unreadRequired } : {}),
+    ...(!issues.length && optionalMissing.length ? { missing_optional_workspace_inputs: optionalMissing } : {}),
     ...(acceptance ? { acceptance } : {}),
+    ...(research ? { research } : {}),
+    ...(ledgerClosed ? { approved_research_gaps: approvedGaps } : {}),
     ...(canChangeSource ? { recovery_strategy: "change_source" as const } : {}),
     ...(recoverableObservations.length ? { recoverable_observations: recoverableObservations } : {}),
     ...(artifactAuthorization ? { artifact_authorization: { action_id: artifactAuthorization.action_id, tool_name: artifactAuthorization.tool_name, error_code: artifactAuthorization.error_code! } } : {}),
+    ...(artifactWorkerUnavailable ? { artifact_worker_unavailable: artifactWorkerUnavailable } : {}),
     ...(webToolsUnavailable ? { web_tools_unavailable: true } : {}),
     ...(recoverableWebEvidenceGap ? { recoverable_web_evidence_gap: true } : {}),
     ...(unverifiedUpstream.length ? { web_evidence_unusable: true, web_evidence_reason: "unverified_upstream_research" } : {}),
@@ -1105,9 +1377,12 @@ export function workspaceRuntimeFailureForSession(sessionId: string): WorkspaceR
   if (!failure) return null;
   const actions = listConversationActions(sessionId);
   const failedIndex = actions.findIndex((action) => action.action_id === failure.failed_action.action_id);
-  const runtimeRestored = actions.slice(failedIndex + 1).some((action) => action.tool_name === "workspace_run_command"
-    && typeof action.result?.exit_code === "number"
-    && !RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES.has(action.error_code || ""));
+  const isArtifactWorker = isArtifactWorkerUnavailableErrorCode(failure.failed_action.error_code);
+  const runtimeRestored = actions.slice(failedIndex + 1).some((action) => isArtifactWorker
+    ? action.tool_name === failure.failed_action.tool_name && action.status === "succeeded"
+    : action.tool_name === "workspace_run_command"
+      && typeof action.result?.exit_code === "number"
+      && !RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES.has(action.error_code || ""));
   return runtimeRestored ? null : failure;
 }
 

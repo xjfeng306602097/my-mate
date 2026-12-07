@@ -125,7 +125,11 @@ export function isExecutionAnchoredSessionStatus(status: SessionRecord["status"]
   ].includes(status);
 }
 
-export function getSessionRouteStaleState(sessionId: string, session: SessionRecord): {
+export function getSessionRouteStaleState(
+  sessionId: string,
+  session: SessionRecord,
+  preloadedMessages?: SessionMessageRecord[],
+): {
   planStale: boolean;
   staleReason: string | null;
 } {
@@ -142,7 +146,7 @@ export function getSessionRouteStaleState(sessionId: string, session: SessionRec
     };
   }
 
-  const latestRouteAnchor = getLatestMessageByKinds(sessionId, ["plan_options_card", "plan_card", "draft_card"]);
+  const latestRouteAnchor = getLatestMessageByKinds(sessionId, ["plan_options_card", "plan_card", "draft_card"], preloadedMessages);
   if (!latestRouteAnchor) {
     return {
       planStale,
@@ -207,7 +211,11 @@ export function resolvePlanningMessageOption(
   return null;
 }
 
-export function resolveSessionConfirmationTarget(sessionId: string, session: SessionRecord): {
+export function resolveSessionConfirmationTarget(
+  sessionId: string,
+  session: SessionRecord,
+  preloadedMessages?: SessionMessageRecord[],
+): {
   available: boolean;
   blocked: "no_plan" | "stale" | null;
   revision: number | null;
@@ -215,7 +223,7 @@ export function resolveSessionConfirmationTarget(sessionId: string, session: Ses
   planningMessage: SessionMessageRecord | null;
   alreadyConfirmed: boolean;
 } {
-  const latestPlanningMessage = getLatestMessageByKinds(sessionId, ["plan_options_card", "plan_card"]);
+  const latestPlanningMessage = getLatestMessageByKinds(sessionId, ["plan_options_card", "plan_card"], preloadedMessages);
   if (!latestPlanningMessage) {
     return {
       available: false,
@@ -261,16 +269,20 @@ export function resolveSessionConfirmationTarget(sessionId: string, session: Ses
   };
 }
 
-export function buildSessionWorkspaceState(sessionId: string, session: SessionRecord): Record<string, unknown> {
-  const latestPlanningMessage = getLatestMessageByKinds(sessionId, ["plan_options_card", "plan_card"]);
-  const latestDraftMessage = getLatestMessageByKinds(sessionId, ["draft_card"]);
-  const latestRunSummary = getLatestMessageByKinds(sessionId, ["summary_card"]);
-  const latestSubtask = getLatestMessageByKinds(sessionId, ["subtask_card"]);
+export function buildSessionWorkspaceState(
+  sessionId: string,
+  session: SessionRecord,
+  preloadedMessages?: SessionMessageRecord[],
+): Record<string, unknown> {
+  const threadMessages = preloadedMessages ?? buildSessionThreadMessages(sessionId);
+  const latestPlanningMessage = getLatestMessageByKinds(sessionId, ["plan_options_card", "plan_card"], threadMessages);
+  const latestDraftMessage = getLatestMessageByKinds(sessionId, ["draft_card"], threadMessages);
+  const latestRunSummary = getLatestMessageByKinds(sessionId, ["summary_card"], threadMessages);
+  const latestSubtask = getLatestMessageByKinds(sessionId, ["subtask_card"], threadMessages);
   const dagProposals = listSessionDagProposals(sessionId);
   const latestProposal = dagProposals[0] || null;
   // A replaced review draft remains in history, but cannot block the current plan.
   const latestReviewReadyProposal = latestProposal?.status === "review_ready" ? latestProposal : null;
-  const threadMessages = buildSessionThreadMessages(sessionId);
   const pendingApprovalCount = threadMessages.filter((message) => message.kind === "approval_card").length;
   const pendingHumanInputCount = threadMessages.filter((message) => message.kind === "human_input_card").length;
   const artifactCount = threadMessages.filter((message) => message.kind === "artifact_card").length;
@@ -287,7 +299,7 @@ export function buildSessionWorkspaceState(sessionId: string, session: SessionRe
   const latestIntervention = interventionMessages[interventionMessages.length - 1] || null;
   const latestDagPatch = dagPatchMessages[dagPatchMessages.length - 1] || null;
   const metadata = getSessionMetadataObject(session);
-  const { planStale, staleReason } = getSessionRouteStaleState(sessionId, session);
+  const { planStale, staleReason } = getSessionRouteStaleState(sessionId, session, threadMessages);
   const confirmedPlanningMessage =
     typeof session.confirmed_plan_revision === "number"
       ? getPlanningMessageByRevision(sessionId, session.confirmed_plan_revision)
@@ -357,7 +369,7 @@ export function buildSessionWorkspaceState(sessionId: string, session: SessionRe
     );
   const needsConfirmation = latestReviewReadyProposal !== null || needsPlanConfirmation;
   const needsReplan = planStale && (hasActiveDraft || hasActivePlan) && !isExecutionAnchoredSessionStatus(session.status);
-  const recommendedConfirmationTarget = resolveSessionConfirmationTarget(sessionId, session);
+  const recommendedConfirmationTarget = resolveSessionConfirmationTarget(sessionId, session, threadMessages);
   const nextRecommendedAction = (() => {
     if (pendingApprovalCount > 0) {
       return {
@@ -603,8 +615,9 @@ export function buildSessionWorkspaceState(sessionId: string, session: SessionRe
 export function getLatestMessageByKinds(
   sessionId: string,
   kinds: SessionMessageRecord["kind"][],
+  preloadedMessages?: SessionMessageRecord[],
 ): SessionMessageRecord | null {
-  const messages = buildSessionThreadMessages(sessionId);
+  const messages = preloadedMessages ?? buildSessionThreadMessages(sessionId);
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (kinds.includes(message.kind)) {
@@ -616,8 +629,8 @@ export function getLatestMessageByKinds(
 
 export function syncSessionWorkingState(sessionId: string, session: SessionRecord): void {
   syncConversationGreetingTitle(session);
-  const workspaceState = buildSessionWorkspaceState(sessionId, session);
   const threadMessages = buildSessionThreadMessages(sessionId);
+  const workspaceState = buildSessionWorkspaceState(sessionId, session, threadMessages);
   const missionProjection = buildMaterializedMissionProjection({
     session,
     messages: threadMessages,

@@ -89,6 +89,21 @@ export function listWebSources(rootSessionId: string, filter?: { nodeId?: string
     } catch { return []; }
   });
 }
+
+export function dependencyWebSources(rootSessionId: string | undefined, evidenceRefs: unknown) {
+  if (!rootSessionId || !Array.isArray(evidenceRefs)) return [];
+  const prefix = "web-source:";
+  const ids = evidenceRefs.filter((ref): ref is string => typeof ref === "string" && ref.startsWith(prefix)).map(ref => ref.slice(prefix.length));
+  if (!ids.length) return [];
+  const sources = new Map(listWebSources(rootSessionId).map(source => [source.source_id, source]));
+  return ids.flatMap(id => {
+    const source = sources.get(id);
+    if (!source) return [];
+    const { label, source_id, kind, url, title, retrieved_at, usability } = source;
+    return [{ label, source_id, kind, url, title, retrieved_at, usability }];
+  }).slice(0, 30);
+}
+
 export function getWebSource(rootSessionId: string, sourceId: string): WebSourceRecord | null {
   const storage = getJsonStorageBackend(); const file = sourcePath(rootSessionId, sourceId);
   return storage.exists(file) ? storage.readJson<WebSourceRecord>(file) : null;

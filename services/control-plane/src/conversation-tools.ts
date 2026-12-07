@@ -4,10 +4,21 @@ import { execFile } from "node:child_process";
 import { runWorkspaceShellClose, runWorkspaceShellExec } from "./workspace-shell-tools.js";
 import { HUMAN_DISCUSSION_TOOLS, waitForHumanInput } from "./human-input.js";
 import { createHash } from "node:crypto";
-import { normalizeWebFailureCode, WebNetworkError } from "./web-network.js";
-import { shareBlockedWebHost, sharedBlockedWebHost, shareWebHostServerError } from "./agent-dag-web-host-circuit.js";
+import { BROWSER_DNS_FAILURE, fakeIpRemediationHint, normalizeWebFailureCode, WebNetworkError } from "./web-network.js";
+import {
+  shareBlockedWebHost,
+  sharedBlockedWebHost,
+  shareFailedWebUrl,
+  sharedFailedWebUrl,
+  shareWebHostChallengeUrl,
+  shareWebHostServerError,
+  shareWebRelayRateLimit,
+} from "./agent-dag-web-host-circuit.js";
+import { normalizeRelayHostBucket } from "./web-relay-limiter.js";
 import { findWebEvidence } from "./web-capabilities.js";
 import { salaryPageEvidenceGap, salarySampleContractIssue } from "./web-research-evidence.js";
+import { populationDenominatorIssue } from "./population-research-quality.js";
+import { renderResearchReport } from "./research-findings.js";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -28,13 +39,14 @@ import {
   saveConversationAction,
 } from "./conversation-action-store.js";
 import { getActiveSessionWorkspaceBinding } from "./workspace-binding-store.js";
-import { resolveForRead } from "./workspace-path-guard.js";
+import { optionalWorkspaceInputPaths, resolveForRead } from "./workspace-path-guard.js";
 import { isSensitiveWorkspacePath } from "./workspace-scope-policy.js";
 import { assertCapabilityExecutionAuthorized, CapabilityToolError, getCapabilityRegistry, isCheckpointReusableReadOnlyTool } from "./capability-registry.js";
 export { isCheckpointReusableReadOnlyTool } from "./capability-registry.js";
 import { ArtifactWorkerError } from "./artifact-worker-runner.js";
 import { runSkillScript } from "./skill-script-runner.js";
-import { getProviderConnection, hasVerifiedProviderModel, listProviderConnections, providerConnectionStatus, providerModelVerification } from "./provider-connection-store.js";
+import { DESKTOP_CLAUDE_CONNECTION_ID, DESKTOP_CODEX_CONNECTION_ID, textHarness } from "./agent-execution-route.js";
+import { getProviderConnection, hasVerifiedProviderModel, listDelegationProviderConnections, providerConnectionStatus, providerModelVerification } from "./provider-connection-store.js";
 import {
   createUserSchedule,
   deleteUserSchedule,
@@ -108,13 +120,15 @@ import { buildPlannerNodeContract } from "./planner/node-contract.js";
 import { hasExplicitDagTopologyIntent } from "./dag-intent-topology.js";
 import { expectedContractArtifacts } from "./dag-state-contract.js";
 import { getSession, saveSession } from "./session-store.js";
-import { createSessionAttachment, saveSessionAttachment } from "./session-attachment-store.js";
+import { createSessionAttachment, listSessionAttachments, saveSessionAttachment } from "./session-attachment-store.js";
 import { createSessionMessage, listSessionMessages } from "./session-message-store.js";
 import { listConversationActions } from "./conversation-action-store.js";
+import { listRuntimeWorkspaceChangeSetsForSession } from "./runtime/workspace-change-set.js";
 import { redactSecrets } from "./relational/registry/repository.js";
 import { publicConversationAction } from "./conversation-action-presentation.js";
 import { runWorkspaceGit, WorkspaceGitError } from "./workspace-git.js";
 import { runWorkspaceGitWrite, type GitWriteTool } from "./workspace-git-write.js";
+import { runWorkspaceGitWorktree } from "./workspace-git-worktree.js";
 import { CodeToolError } from "./workspace-code-files.js";
 import { runCodeIntel } from "./workspace-code-intel.js";
 import { buildRepoMap } from "./workspace-repo-map.js";
@@ -125,8 +139,9 @@ import {
   getTaskExecutionRoutePreference,
 } from "./task-execution-route.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
-import { AgentTaskFileCapabilityError, effectiveAgentTaskTools, explicitContractArtifactFiles, explicitDagArtifactPaths, inferExplicitWorkspaceFileDeliverables, prepareAgentTaskFileContract } from "./agent-task-file-contract.js";
+import { AgentTaskFileCapabilityError, alignArtifactOutputNameToTaskContract, effectiveAgentTaskTools, explicitContractArtifactFiles, explicitDagArtifactPaths, inferExplicitWorkspaceFileDeliverables, prepareAgentTaskFileContract } from "./agent-task-file-contract.js";
 import { prefersOfflineWebEvidence, preserveUserResearchEvidence, requestsSimulatedEvidence, requiresTaskWebEvidence, taskWebCapabilityGap, webResearchPlanningWarning } from "./agent-task-web-contract.js";
+import { isUpstreamResultConsumer } from "./agent-task-execution-policy.js";
 import { isUnexecutedArtifactAction } from "./conversation-artifact-recovery.js";
 import { isPlainObject, nowIso } from "./utils.js";
 import {
@@ -138,17 +153,17 @@ import {
 } from "./workspace-scope-policy.js";
 import type { SubagentProvider } from "./subagent-provider.js";
 import { AgentDependencyResultReadError } from "./agent-dependency-result-reader.js";
-import { assembleDependencyText, DEPENDENCY_READ_SCHEMA, DEPENDENCY_REFERENCE_SCHEMA, readAgentDependencyResult } from "./agent-dependency-processing.js";
+import { assembleDependencyText, DEPENDENCY_READ_SCHEMA, DEPENDENCY_REFERENCE_SCHEMA, pinnedResearchFindings, readAgentDependencyResult } from "./agent-dependency-processing.js";
 import { assertDependencySelectionScope, CONTEXT_INHERITANCE_SCHEMA, DEPENDENCY_SELECTIONS_SCHEMA, dependencySelections, inheritedDependencySelections } from "./agent-dependency-contract.js";
 import { readAgentTaskContext } from "./agent-task-context.js";
 import { ConversationToolResultReadError, readConversationToolResultPage } from "./conversation-tool-result-reader.js";
 import { listDelegationCapabilities, resolveDelegationCapabilities, type DelegationCapabilitySelection } from "./delegation-capabilities.js";
 import { requiredSkillTools } from "./agent-capability-resolver.js";
-import { detectConversationFileDeliverableIntent, explicitlyForbidsFileCreation } from "./conversation-file-deliverable-intent.js";
+import { detectConversationFileDeliverableIntent, explicitlyForbidsFileCreation, requiresConversationOnlyDelivery } from "./conversation-file-deliverable-intent.js";
 import { listWebSources, registerWebSourcesFailOpen, rootSessionFor } from "./web-source-store.js";
 import { appendConversationEvent } from "./conversation-event-store.js";
 import { MODEL_REQUIREMENT_SCHEMA, normalizeModelRequirement, searchProviderModels } from "./provider-model-resolution.js";
-import { dependencyResultFieldDigest } from "./dependency-result-content.js";
+import { DEPENDENCY_SOURCE_READ_GUIDANCE, DEPENDENCY_WORKSPACE_RECEIPT_GUIDANCE, dependencyResultFieldDigest } from "./dependency-result-content.js";
 
 const require = createRequire(import.meta.url);
 type AjvLike = { compile(schema: AnySchema): ValidateFunction };
@@ -336,6 +351,18 @@ export function createConversationWebTurnState(maxCalls?: number, scopeKey?: str
   };
 }
 
+function recordBrowserDnsFailure(state: ConversationWebTurnState): void {
+  const failures = (state.infrastructure_failures.get(BROWSER_DNS_FAILURE) || 0) + 1;
+  state.infrastructure_failures.set(BROWSER_DNS_FAILURE, failures);
+  if (failures >= 2) state.exhausted_tools.add("browser_navigate");
+}
+
+export function browserNavigationPausedByDns(state: ConversationWebTurnState): boolean {
+  return (state.infrastructure_failures.get(BROWSER_DNS_FAILURE) || 0) >= 2;
+}
+
+export const BROWSER_DNS_RECOVERY_HINT = "Browser navigation is paused after repeated public DNS verification failures. Read a different public source with web_fetch, or report the missing evidence. Retry browser navigation after the network is restored.";
+
 export function restoreConversationWebTurnState(session: SessionRecord, actionIds: string[], state: ConversationWebTurnState): void {
   const checkpointActionIds = new Set(actionIds);
   const taskScoped = session.metadata?.subagent === true
@@ -346,7 +373,7 @@ export function restoreConversationWebTurnState(session: SessionRecord, actionId
   const task = taskScoped ? getAgentTask(session.workspace_id || "default", String(session.metadata.agent_task_id)) : null;
   const retriedAt = task ? getAgentDag(task.workspace_id, task.dag_id)?.nodes.find(node => node.task_id === task.task_id)?.metadata.retried_at : null;
   const taskScopedWebActions = taskScoped ? listConversationActions(session.session_id)
-    .filter(action => action.tool_name === "web_fetch" || action.tool_name === "web_search") : [];
+    .filter(action => ["web_fetch", "web_search", "browser_navigate"].includes(action.tool_name)) : [];
   const taskScopedWebActionIds = taskScopedWebActions
       .map(action => action.action_id)
   if (taskScoped) {
@@ -372,6 +399,8 @@ export function restoreConversationWebTurnState(session: SessionRecord, actionId
     const result = action.result || {};
     const code = normalizeWebFailureCode(action.error_code || result.code, result.message);
     const original = typeof result.original_action_id === "string" ? getConversationAction(session.session_id, result.original_action_id) : action;
+    if (action.status === "failed" && ["web_fetch_challenge", BROWSER_DNS_FAILURE].includes(code)
+      && original && Date.parse(original.created_at) < Date.parse(String(retriedAt || ""))) continue;
     if (retryRun?.session_id === session.session_id && retryRun.execution_origin === "retry" && webFetchNeedsDesktop(result) &&
       original && Date.parse(original.created_at) < Date.parse(String(retriedAt || ""))) continue;
     if (["web_research_budget_reached", "web_search_duplicate_skipped", "web_host_circuit_open"].includes(code) || result.checkpoint_cached_replay === true) continue;
@@ -385,10 +414,13 @@ export function restoreConversationWebTurnState(session: SessionRecord, actionId
       if (action.status === "succeeded") cacheWebFetchResult(state, action.arguments, result);
       else if (action.status === "failed") cacheWebFetchFailure(state, action.arguments, { ...result, code }, action.action_id);
       const target = normalizedWebTarget(action.arguments.url);
-      if (countAgainstCurrentBudget && target && action.status === "failed") recordWebHostFailure(state, target.hostname, code, undefined, true,
+      if (countAgainstCurrentBudget && target && action.status === "failed") recordWebHostFailure(state, target, code, undefined, true,
         code === "web_fetch_http_error" && result.http_status === 404);
     } else if (action.tool_name === "browser_navigate") {
-      if (result.skipped !== true) state.browser_navigation_calls += 1;
+      if (action.status === "failed" && code === BROWSER_DNS_FAILURE) {
+        recordBrowserDnsFailure(state);
+      }
+      if (checkpointActionIds.has(actionId) && result.skipped !== true) state.browser_navigation_calls += 1;
       const target = normalizedWebTarget(action.arguments.url);
       if (target) state.seen_browser_urls.add(target.url);
     }
@@ -428,10 +460,13 @@ const WEB_HOST_SERVER_ERROR_THRESHOLD = 2;
 const WEB_HOST_NOT_FOUND_THRESHOLD = 3;
 const WEB_NOT_FOUND_MESSAGE = "This URL does not exist (HTTP 404). Do not guess URL paths. Use URLs returned by web_search or links found on pages you already read.";
 
-function blockedWebHostReason(state: ConversationWebTurnState, hostname: string): { reason: string; shared: boolean } | undefined {
-  const local = state.blocked_hosts.get(hostname);
+const WEB_FETCH_ORIGIN_TRANSPORT_CODES = new Set(["web_request_failed", "web_request_timeout", "web_response_read_failed", "web_response_timeout"]);
+
+export function blockedWebHostReason(state: ConversationWebTurnState, target: { url: string; hostname: string }): { reason: string; shared: boolean } | undefined {
+  const keys = [target.hostname, new URL(target.url).origin];
+  const local = keys.map(key => state.blocked_hosts.get(key)).find(Boolean);
   if (local) return { reason: local, shared: false };
-  const shared = state.scope_key ? sharedBlockedWebHost(state.scope_key, hostname) : undefined;
+  const shared = state.scope_key ? keys.map(key => sharedBlockedWebHost(state.scope_key!, key)).find(Boolean) : undefined;
   return shared ? { reason: shared, shared: true } : undefined;
 }
 
@@ -441,7 +476,8 @@ function blockedWebHostReason(state: ConversationWebTurnState, hostname: string)
  * three in this Turn; that pause is not shared with other nodes, whose URLs
  * may be real.
  */
-function recordWebHostFailure(state: ConversationWebTurnState, hostname: string, code: string, reasonSuffix?: string, restoring = false, notFound = false): void {
+function recordWebHostFailure(state: ConversationWebTurnState, target: { url: string; hostname: string }, code: string, reasonSuffix?: string, restoring = false, notFound = false): void {
+  const { hostname } = target;
   if (notFound) {
     const count = (state.host_not_found.get(hostname) || 0) + 1;
     state.host_not_found.set(hostname, count);
@@ -451,6 +487,17 @@ function recordWebHostFailure(state: ConversationWebTurnState, hostname: string,
     return;
   }
   let block = WEB_FETCH_HOST_FAILURE_CODES.has(code);
+  const relayBucket = code === "web_fetch_rate_limited" ? normalizeRelayHostBucket(hostname) : null;
+  if (relayBucket) {
+    // Shared relay/archive hosts (r.jina.ai, web.archive.org) are paced by the
+    // token bucket. One transient 429 triggers backoff rather than poisoning the
+    // relay for every sibling DAG node; a second 429 opens the shared circuit.
+    const relayKey = `relay429:${relayBucket}`;
+    const local = (state.host_server_errors.get(relayKey) || 0) + 1;
+    state.host_server_errors.set(relayKey, local);
+    const count = state.scope_key && !restoring ? shareWebRelayRateLimit(state.scope_key, relayBucket) : local;
+    block = Math.max(local, count) >= WEB_HOST_SERVER_ERROR_THRESHOLD;
+  }
   if (!block && code === "web_fetch_server_error") {
     const local = (state.host_server_errors.get(hostname) || 0) + 1;
     state.host_server_errors.set(hostname, local);
@@ -459,8 +506,9 @@ function recordWebHostFailure(state: ConversationWebTurnState, hostname: string,
   }
   if (!block) return;
   const reason = reasonSuffix ? `${code}; ${reasonSuffix}` : code;
-  if (!state.blocked_hosts.has(hostname)) state.blocked_hosts.set(hostname, reason);
-  if (state.scope_key) shareBlockedWebHost(state.scope_key, hostname, reason);
+  const key = WEB_FETCH_ORIGIN_TRANSPORT_CODES.has(code) ? new URL(target.url).origin : hostname;
+  if (!state.blocked_hosts.has(key)) state.blocked_hosts.set(key, reason);
+  if (state.scope_key) shareBlockedWebHost(state.scope_key, key, reason);
 }
 
 const SPREADSHEET_SHEET_SCHEMA = {
@@ -929,6 +977,24 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "workspace_git_worktree",
+    description: "Manage isolated git worktrees for the authorized repository (list, create, status, remove, prune). Worktrees are created under a managed isolated directory so experimental edits never pollute the main working tree. Removing a dirty worktree requires force: true.",
+    input_schema: {
+      type: "object",
+      properties: {
+        command: { type: "string", enum: ["list", "create", "status", "remove", "prune"] },
+        name: { type: "string", minLength: 1, maxLength: 64 },
+        branch: { type: "string", minLength: 1, maxLength: 200 },
+        base_ref: { type: "string", minLength: 1, maxLength: 200 },
+        worktree_path: { type: "string", minLength: 1, maxLength: 4096 },
+        force: { type: "boolean" },
+        delete_branch: { type: "boolean" },
+      },
+      required: ["command"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "workspace_repo_map",
     description: "Token-bounded outline of the authorized Workspace, like a repo map: files ranked by how often their exported symbols are referenced elsewhere, each with top-level symbols (kind name(line)). Call this FIRST for orientation in an unfamiliar repository, before workspace_search or reading files. Pass focus (paths or terms) to bias the ranking and path to map a subtree. Covers TS/JS, Python, Go, Rust, Java, C#, Kotlin; skips node_modules, build output and vendored code.",
     input_schema: {
@@ -950,6 +1016,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
         operation: { type: "string", enum: ["diagnostics", "definition", "references", "hover"] },
         path: { type: "string", description: "Relative file path." },
         paths: { type: "array", items: { type: "string" }, maxItems: 10, description: "diagnostics only: several files." },
+        project_root: { type: "string", description: "Optional relative directory to index, containing every requested file. Use for packages in large workspaces." },
         line: { type: "integer", minimum: 1, description: "1-based line of the symbol." },
         column: { type: "integer", minimum: 1, description: "1-based column. Optional when symbol is given with line." },
         symbol: { type: "string", maxLength: 200, description: "Identifier to locate (on line, or first occurrence in the file)." },
@@ -1090,7 +1157,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "dag_propose",
-    description: "Create one editable execution plan, never start Agents. Required top-level fields: title, objective, idempotency_key; choose exactly one of template_id or nodes. Prefer a published Workflow after workflow_recommend. autonomy_mode, acceptance_criteria and verification_steps belong inside nodes, not at the top level. Use published agent_id from preloaded registry or agent_list; model_requirement selects the exact model independently. Explicitly select each node's required tools with allowed_tools or capabilities.tools, including [] for a node needing no tools. Omit tool selection only when the node intentionally needs the Agent's entire published tool policy: omission inherits workspace write/command tools too and can require Desktop workspace authorization. Live research on dynamic pages should select web_search, web_fetch, browser_navigate, browser_snapshot and browser_close when permitted; the latter three enable isolated browser fallback and require a connected Desktop executor. Web research and managed artifact creation should select Web, dependency-read and requested artifact tools as needed; they do not need workspace write or command tools merely to deliver a file. One logical Agent may run multiple independent nodes. Preserve each requested Agent count as separate nodes; never simulate a panel in one node. Business scoring/judging panel members use role=worker with their requested scoring output; role=reviewer is only a quality acceptance gate returning the mandatory verdict schema. Use output_contract only for an explicitly requested machine-readable interface; ordinary research can return natural reports with verifiable samples. Keep sample counts and source-body requirements in objective and acceptance_criteria. If a typed salary samples schema is needed, use company, position, city, salary_range, salary_unit, quote, source_url and access_date. Ordinary research and final synthesis both use role=worker; supervisor is a published Agent role, not a label for summarizing. A synthesis-only node uses execution_purpose=synthesis, depends_on, join_policy=all, requires_upstream_evidence=true, evidence_mode=mixed and agent_dependency_result_read. live_verified requires this node's own Web access. Preserve exact models and permission limits; provision only missing roles/capabilities. Do not add independent review or files unless requested. Return a reviewable Proposal and wait for user confirmation before execution.",
+    description: "Create one editable execution plan, never start Agents. Required top-level fields: title, objective, idempotency_key; choose exactly one of template_id or nodes. Prefer a published Workflow after workflow_recommend. autonomy_mode, acceptance_criteria and verification_steps belong inside nodes, not at the top level. Use published agent_id from preloaded registry or agent_list; model_requirement selects the exact model independently. Explicitly select each node's required tools with allowed_tools or capabilities.tools, including [] for a node needing no tools. Omit tool selection only when the node intentionally needs the Agent's entire published tool policy: omission inherits workspace write/command tools too and can require Desktop workspace authorization. Live research on dynamic pages should select web_search, web_fetch, browser_navigate, browser_snapshot and browser_close when permitted; the latter three enable isolated browser fallback and require a connected Desktop executor. Web research and managed artifact creation should select Web, dependency-read and requested artifact tools as needed; they do not need workspace write or command tools merely to deliver a file. One logical Agent may run multiple independent nodes. Preserve each requested Agent count as separate nodes; never simulate a panel in one node. Business scoring/judging panel members use role=worker with their requested scoring output; role=reviewer is only a quality acceptance gate returning the mandatory verdict schema. Use output_contract for an explicitly requested machine-readable interface or for requested source-backed indicators. For comparable indicators, declare output_contract.research_requirements on each collector: unique lowercase id, exact scope, one metric, period (latest when unspecified), and required boolean. If the user explicitly permits marking unavailable indicators, set required=false for those indicators and preserve any mandatory evidence. One brief item can describe a multi-category indicator using a single verbatim excerpt. A final research PDF must depend directly on the collector nodes as well as any review nodes, so it can render the pinned ledger. Keep sample counts and source-body requirements in objective and acceptance_criteria. If a typed salary samples schema is needed, use company, position, city, salary_range, salary_unit, quote, source_url and access_date. Ordinary research and final synthesis both use role=worker; supervisor is a published Agent role, not a label for summarizing. A synthesis-only node uses execution_purpose=synthesis, depends_on, join_policy=all, requires_upstream_evidence=true, evidence_mode=mixed and agent_dependency_result_read. live_verified requires this node's own Web access. Preserve exact models and permission limits; provision only missing roles/capabilities. Do not add independent review or files unless requested. Return a reviewable Proposal and wait for user confirmation before execution.",
     input_schema: {
       type: "object",
       properties: {
@@ -1206,6 +1273,14 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
                   expected_artifacts: { type: "array", items: { type: "string", minLength: 1 }, description: "Required artifact filenames or paths created by this node." },
                   expected_outputs: { type: "array", items: { type: "string", minLength: 1 }, description: "Legacy alias for required artifact files, not response sections. Use deliverable_labels for narrative deliverables." },
                   deliverable_labels: { type: "array", items: { type: "string", minLength: 1 }, description: "Narrative deliverable labels governed by acceptance_criteria; these do not require files or JSON fields. Use properties and required for typed output fields." },
+                  research_requirements: { type: "array", minItems: 1, maxItems: 40, description: "For requested source-backed metrics or comparable factual findings, list the approved evidence items here even without a source quota. Use one item per explicit scope, indicator and period; delegate each item once. Mark best-effort updated values required=false. Omit for open-ended investigation, brainstorming, or simulated evidence.", items: {
+                    type: "object", properties: { id: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,79}$" }, scope: { type: "string", minLength: 1, maxLength: 160 },
+                      metric: { type: "string", minLength: 1, maxLength: 160 }, period: { type: "string", minLength: 1, maxLength: 80, description: "Exact date label expected in the source, such as a year, or latest for the most recent dated observation found." },
+                      required: { type: "boolean" }, unit: { type: "string", minLength: 1, maxLength: 40 }, basis: { type: "string", minLength: 1, maxLength: 160 },
+                      source_label: { type: "string", minLength: 1, maxLength: 160, description: "Optional literal series or row label that the source excerpt must contain." } },
+                    required: ["id", "scope", "metric", "period", "required"], additionalProperties: false,
+                  } },
+                  research_source_indexes: { type: "array", maxItems: 8, items: { type: "string", minLength: 1, maxLength: 2048 }, description: "Verified publisher directory URLs from the request or prior tool receipts. Used for bounded recovery. Never guess URLs or add permissions." },
                   required_source_inclusions: { ...DEPENDENCY_SELECTIONS_SCHEMA, description: "For explicitly requested complete verbatim source inclusion, list direct dependency node_id, summary or typed_output field, and optional decoded text path. All full sources must appear unchanged together in one final downloadable text file. Excerpts do not satisfy this contract. Do not use for summary-only tasks." },
                 },
                 additionalProperties: true,
@@ -1221,6 +1296,8 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
               final_aggregate: { type: "boolean", description: "Explicitly select this node as the final user-facing deliverable owner, without another Main Agent summary. Normally omit: the Main Agent integrates worker replies once. Do not create an extra synthesis child merely for coordination." },
               evidence_mode: { type: "string", enum: ["simulated", "live_verified", "mixed"], description: "Per-node evidence policy. live_verified requires this node to retrieve usable Web sources. mixed is the normal mode for real local work, design, implementation, code review, and synthesis from actual upstream results. Offline work or documenting assumptions is not simulated work. simulated requires an explicit user request for simulation." },
               requires_live_verification: { type: "boolean", description: "Require this node's own live Web verification even in mixed mode. Omit or set false for synthesis-only nodes; retain true when independent verification was requested." },
+              optional_workspace_inputs: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 512 }, description: "Exact workspace-relative file paths this worker will read with workspace_read_text. Set only for files the user explicitly allows to be missing and still wants a partial handoff; list those paths only. For all other inputs omit this field. Approval authorizes recording an actual path-not-found as a partial result, not ignoring other errors." },
+              required_workspace_inputs: { type: "array", maxItems: 20, items: { type: "string", minLength: 1, maxLength: 512 }, description: "Exact mandatory workspace-relative paths this step must actually read using workspace_read_text. Completion requires a successful read receipt for every listed path. Do not list those paths as optional." },
               outcome_path: { type: ["string", "null"], maxLength: 320 },
             },
             required: ["node_id", "name", "kind", "objective", "depends_on"],
@@ -1279,10 +1356,21 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "subagent_followup",
-    description: "Send one targeted instruction to an unfinished Subagent at its next safe loop boundary. Recover a failed task without restarting completed siblings. Human Gates must be resolved first; frozen routes and permissions are preserved.",
+    description: "Send one targeted steering instruction (and optional structured context) to an unfinished Subagent. Use mode='next_round' (default) to inject at the next safe loop boundary, or mode='interrupt_now' to abort a running subagent's current call and immediately continue on the same conversation. Recover a failed or paused task without restarting completed siblings. Human Gates must be resolved first; frozen routes and permissions are preserved.",
     input_schema: { type: "object", properties: {
       dag_id: { type: "string", minLength: 1, maxLength: 200 }, task_id: { type: "string", minLength: 1, maxLength: 200 },
       instruction: { type: "string", minLength: 1, maxLength: 32000 }, idempotency_key: { type: "string", minLength: 1, maxLength: 320 },
+      mode: { type: "string", enum: ["next_round", "interrupt_now"] },
+      context: {
+        type: "object",
+        properties: {
+          focus_override: { type: "string", maxLength: 2000 },
+          notes: { type: "array", maxItems: 12, items: { type: "string", maxLength: 4000 } },
+          reference_urls: { type: "array", maxItems: 12, items: { type: "string", maxLength: 1000 } },
+          workspace_paths: { type: "array", maxItems: 16, items: { type: "string", maxLength: 500 } },
+        },
+        additionalProperties: false,
+      },
     }, required: ["dag_id", "task_id", "instruction", "idempotency_key"], additionalProperties: false },
   },
   {
@@ -1394,7 +1482,7 @@ const BUILT_IN_CONVERSATION_TOOL_DEFINITIONS = [
   },
   {
     name: "agent_dependency_result_read",
-    description: "Read authorized pinned direct upstream DAG results using result_id, field and content_ref digest (not result_digest). mode=complete returns exact full content and a full-field source_ref including the original tail; pass that reference directly to text_file_create.parts for full verbatim inclusion. It also accepts numbered_sections and excerpts so understanding, mechanical checks and references need only ONE request. mode=inspect returns the full-field reference without content; selectors are optional. For intentional excerpts use excerpts[].source_ref instead. 128 KiB total transport maximum; larger sources require explicit pages, never truncation. For structured typed_output select path=[exact decoded text property names]; digest verifies the entire field. numbered_sections checks literal numbering, not semantic coverage. Excerpt end_marker is excluded. Do not request include_content or reread full sources already present in frozen inherited_sources or tool history. mode=batch runs up to 8 page/complete/inspect requests. Legacy pages are fixed 16 KiB; follow has_more and continuation.arguments. tool_result_read does not advance dependency pages. No new permissions or authority.",
+    description: `Read authorized pinned direct upstream DAG results using result_id, field and content_ref digest (not result_digest). ${DEPENDENCY_SOURCE_READ_GUIDANCE} ${DEPENDENCY_WORKSPACE_RECEIPT_GUIDANCE} mode=complete returns exact full content and a full-field source_ref including the original tail; pass that reference directly to text_file_create.parts for full verbatim inclusion. It also accepts numbered_sections and excerpts so understanding, mechanical checks and references need only ONE request. mode=inspect returns the full-field reference without content; selectors are optional. For intentional excerpts use excerpts[].source_ref instead. 128 KiB total transport maximum; larger sources require explicit pages, never truncation. For structured typed_output select path=[exact decoded text property names]; digest verifies the entire field. numbered_sections checks literal numbering, not semantic coverage. Excerpt end_marker is excluded. Do not request include_content or reread full sources already present in frozen inherited_sources or tool history. mode=batch runs up to 8 page/complete/inspect requests. Legacy pages are fixed 16 KiB; follow has_more and continuation.arguments. tool_result_read does not advance dependency pages. No new permissions or authority.`,
     input_schema: DEPENDENCY_READ_SCHEMA,
   },
   {
@@ -1865,7 +1953,64 @@ function runWorkspaceCodeTool(session: SessionRecord, name: string, args: Record
 
 const GIT_WRITE_TOOLS: ReadonlySet<string> = new Set(["workspace_git_commit", "workspace_git_branch", "workspace_git_stash"]);
 
+/**
+ * Workspace paths an earlier, finished turn of this Task already read or
+ * delivered. The Task's accumulated goal still mentions them, but a follow-up
+ * Workflow must not be forced to re-read or re-create them unless the current
+ * request names them again.
+ */
+function settledWorkspacePathsBeforeTurn(session: SessionRecord, turnStartedAt: string | null, currentRequest: string): string[] {
+  if (!turnStartedAt) return [];
+  const boundary = Date.parse(turnStartedAt);
+  if (!Number.isFinite(boundary)) return [];
+  const paths = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value === "string" && value.trim()) paths.add(value.trim().replaceAll("\\", "/").replace(/^\.\//u, ""));
+  };
+  for (const action of listConversationActions(session.session_id)) {
+    if (action.status !== "succeeded" || Date.parse(action.created_at) >= boundary) continue;
+    if (action.tool_name === "workspace_read_text") add(action.arguments.path);
+    if (action.tool_name === "workspace_apply_operations" && Array.isArray(action.arguments.operations)) {
+      for (const operation of action.arguments.operations) {
+        if (isPlainObject(operation)) add(operation.path);
+      }
+    }
+  }
+  for (const changeSet of listRuntimeWorkspaceChangeSetsForSession(session.session_id, "applied")) {
+    if (Date.parse(changeSet.created_at) >= boundary) continue;
+    for (const change of changeSet.changes) add(change.relative_path);
+  }
+  const request = currentRequest.replaceAll("\\", "/").toLowerCase();
+  return [...paths].filter((value) => !request.includes(value.toLowerCase()));
+}
+const GIT_WORKTREE_READ_COMMANDS: ReadonlySet<string> = new Set(["list", "status"]);
+
+function isGitWorktreeWriteAction(toolName: string, args: Record<string, unknown>): boolean {
+  if (toolName !== "workspace_git_worktree") return false;
+  const command = typeof args.command === "string" ? args.command.trim() : "";
+  return !GIT_WORKTREE_READ_COMMANDS.has(command);
+}
+
+function scopeAllowsWholeRepoWrite(scopes: WorkspacePathScope[]): boolean {
+  return scopes.every((scope) => scope.write_globs?.includes("**/*") === true);
+}
+
+function scopeAllowsAnyWrite(scopes: WorkspacePathScope[]): boolean {
+  return scopes.every((scope) => Array.isArray(scope.write_globs) && scope.write_globs.length > 0);
+}
+
+function scopeAllowsAnyRead(scopes: WorkspacePathScope[]): boolean {
+  return scopes.every((scope) => Array.isArray(scope.read_globs) && scope.read_globs.length > 0);
+}
+
 async function runGitWriteTool(session: SessionRecord, tool: GitWriteTool, args: Record<string, unknown>, scopes: WorkspacePathScope[]): Promise<Record<string, unknown>> {
+  if (!scopeAllowsAnyWrite(scopes)) {
+    throw new ConversationToolError("workspace_scope_denied", `Agent Workspace write access is not allowed for ${tool}.`);
+  }
+  const binding = activeBinding(conversationWorkspaceSessionId(session));
+  if (binding.access !== "sandbox-write") {
+    throw new ConversationToolError("workspace_write_not_authorized", `Git write operations (${tool}) require an active sandbox-write Workspace binding.`);
+  }
   const pending = (conversationWorkspaceStatus(session).changes as unknown[] | undefined) || [];
   const transaction = getConversationCodingTransaction(conversationWorkspaceSessionId(session));
   if (pending.length && transaction && transaction.status !== "closed") {
@@ -1876,7 +2021,9 @@ async function runGitWriteTool(session: SessionRecord, tool: GitWriteTool, args:
     assertWorkspacePathAllowed(relative, "write", scopes);
     return relative;
   });
-  const binding = activeBinding(conversationWorkspaceSessionId(session));
+  if (paths.length === 0 && !scopeAllowsWholeRepoWrite(scopes)) {
+    throw new ConversationToolError("workspace_scope_denied", `Unscoped ${tool} requires unrestricted Workspace write access or explicit allowed paths.`);
+  }
   try {
     return await runWorkspaceGitWrite({ root: binding.root_path, tool, args, paths });
   } catch (error) {
@@ -1884,6 +2031,29 @@ async function runGitWriteTool(session: SessionRecord, tool: GitWriteTool, args:
     const detail = error as { killed?: boolean; stderr?: string; message?: string };
     throw new ConversationToolError(detail.killed ? "workspace_git_timeout" : "workspace_git_failed",
       String(detail.stderr || detail.message || "git failed").trim().slice(0, 500));
+  }
+}
+
+async function runGitWorktreeTool(session: SessionRecord, args: Record<string, unknown>, scopes: WorkspacePathScope[]): Promise<Record<string, unknown>> {
+  const isWrite = isGitWorktreeWriteAction("workspace_git_worktree", args);
+  if (isWrite) {
+    if (!scopeAllowsWholeRepoWrite(scopes)) {
+      throw new ConversationToolError("workspace_scope_denied", "Agent Workspace write access is not allowed for git worktree mutations.");
+    }
+  } else if (!scopeAllowsAnyRead(scopes)) {
+    throw new ConversationToolError("workspace_scope_denied", "Agent Workspace read access is not allowed for git worktree inspection.");
+  }
+  const binding = activeBinding(conversationWorkspaceSessionId(session));
+  if (isWrite && binding.access !== "sandbox-write") {
+    throw new ConversationToolError("workspace_write_not_authorized", "Git worktree modifications require an active sandbox-write Workspace binding.");
+  }
+  try {
+    return await runWorkspaceGitWorktree({ root: binding.root_path, args });
+  } catch (error) {
+    if (error instanceof WorkspaceGitError) throw new ConversationToolError(error.code, error.message);
+    const detail = error as { killed?: boolean; stderr?: string; message?: string };
+    throw new ConversationToolError(detail.killed ? "workspace_git_timeout" : "workspace_git_failed",
+      String(detail.stderr || detail.message || "git worktree failed").trim().slice(0, 500));
   }
 }
 
@@ -1963,7 +2133,7 @@ function readWorkspaceText(sessionId: string, args: Record<string, unknown>, sco
 function toolRiskLevel(toolName: string, workspaceId: string): ConversationActionRiskLevel {
   if (toolName === "request_human_input" || toolName === "human_review_decide") return "T0";
   if (toolName === "desktop_application_open") return "T2";
-  if (toolName === "workspace_apply_operations" || toolName === "workspace_apply_patch" || GIT_WRITE_TOOLS.has(toolName) || toolName === "workspace_run_command" || toolName === "workspace_shell_exec" || toolName === "workspace_shell_close" || toolName === "workspace_start_service" ||
+  if (toolName === "workspace_apply_operations" || toolName === "workspace_apply_patch" || GIT_WRITE_TOOLS.has(toolName) || toolName === "workspace_git_worktree" || toolName === "workspace_run_command" || toolName === "workspace_shell_exec" || toolName === "workspace_shell_close" || toolName === "workspace_start_service" ||
       toolName === "workspace_stop_service" || toolName === "presentation_create" ||
       toolName === "document_create" || toolName === "spreadsheet_create" || toolName === "pdf_create") return "T2";
   if (["subagent_list", "agent_task_context_read", "tool_search", "system_clock_read", "system_host_info", "system_hardware_info", "system_storage_info", "system_recycle_bin_inspect", "workspace_list", "workspace_read_text", "workspace_search", "workspace_glob", "workspace_status", "workspace_diff", "workspace_git", "workspace_repo_map", "workspace_code_intel", "workspace_service_status", "schedule_list", "agent_list", "agent_team_list", "agent_capabilities", "provider_model_search", "workflow_recommend", "dag_status", "web_sources_list", TASK_CHECKLIST_TOOL_NAME].includes(toolName)) return "T0";
@@ -2082,8 +2252,8 @@ function progressSummary(
           ? "Finding Workspace files"
         : toolName === "workspace_search"
           ? "Searching Workspace"
-          : GIT_WRITE_TOOLS.has(toolName)
-            ? "Running git write command"
+          : GIT_WRITE_TOOLS.has(toolName) || toolName === "workspace_git_worktree"
+            ? "Running git worktree or write command"
           : toolName === "workspace_apply_operations" || toolName === "workspace_apply_patch"
             ? "Editing sandbox Workspace"
       : toolName === "workspace_run_command"
@@ -2434,11 +2604,14 @@ function resolveDelegationBinding(input: {
 function assertDelegatedWebCapabilities(input: Parameters<typeof prepareAgentTaskFileContract>[0] & {
   workspaceId: string; evidenceMode?: unknown; requiresLiveVerification?: boolean; isJoinAggregator?: boolean;
 }): void {
-  const { effectiveTools } = prepareAgentTaskFileContract(input);
+  const availableTools = getConversationCapabilityToolNames(input.workspaceId);
+  const { executionTools } = prepareAgentTaskFileContract({ ...input, availableToolNames: availableTools });
+  // A live research node needs a concrete delegated Web capability. The file
+  // contract's validation defaults do not authorize Web access on a node.
   const gap = taskWebCapabilityGap({ ...input,
     objective: [input.name, input.objective, ...(input.acceptanceCriteria || [])].join("\n"),
-    requestedTools: input.allowedTools, effectiveTools,
-    availableTools: getConversationCapabilityToolNames(input.workspaceId),
+      requestedTools: input.allowedTools, effectiveTools: executionTools,
+    availableTools,
   });
   if (gap) throw new ConversationToolError("agent_capability_gap", gap);
 }
@@ -2901,7 +3074,10 @@ function assertDagDefinitionTaskCapabilities(definition: DagDefinition, workspac
         ...inheritedDependencySelections(node.metadata.context_inheritance)];
       assertDependencySelectionScope(selections, node.depends_on);
       if (selections.length && !effectiveTools.includes("agent_dependency_result_read")) {
-        throw new ConversationToolError("agent_capability_gap", `Node ${node.name} needs agent_dependency_result_read for its explicit dependency context contract.`);
+        const guidance = textHarness(binding)
+          ? "Keep depends_on and omit context_inheritance and required_source_inclusions. The native text route receives pinned upstream results inline, without a reader tool."
+          : "Select an Agent with the dependency reader.";
+        throw new ConversationToolError("agent_capability_gap", `Node ${node.name} needs agent_dependency_result_read for its explicit dependency context contract. ${guidance}`);
       }
       if (missingSkillTools.length) {
         throw new ConversationToolError(
@@ -2921,7 +3097,8 @@ function assertDagDefinitionTaskCapabilities(definition: DagDefinition, workspac
         verificationSteps: node.verification_steps,
         evidenceMode: node.metadata.evidence_mode,
         requiresLiveVerification: node.metadata.requires_live_verification === true,
-        isJoinAggregator: node.kind === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0,
+        isJoinAggregator: isUpstreamResultConsumer({ ...node, role: node.agent_selector?.role }) ||
+          node.kind === "agent_task" && node.join_policy === "all" && node.depends_on.length > 0,
       });
       bindings.set(node.node_id, binding);
     } catch (error) {
@@ -3006,16 +3183,17 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         assignable: readiness.state === "ready",
       }];
     });
-    const provider_choices = listProviderConnections("active").filter((connection) => (connection.workspace_id || "default") === workspaceId && hasVerifiedProviderModel(connection) && providerConnectionStatus(connection).credential_configured).map((connection) => ({
+    const provider_choices = listDelegationProviderConnections("active").filter((connection) => (connection.workspace_id || "default") === workspaceId && hasVerifiedProviderModel(connection) && providerConnectionStatus(connection).credential_configured).map((connection) => ({
       provider_connection_id: connection.connection_id,
       name: connection.name,
+      ...(connection.metadata.desktop_local === true ? { native_harness: connection.name, text_only: true } : {}),
       models: [...new Set([connection.default_model, ...connection.models].filter((model): model is string => typeof model === "string" && Boolean(model.trim())))].filter((model) => providerModelVerification(connection, model)?.status === "verified"),
     })).filter((connection) => connection.models.length > 0);
     return { ok: true, agents, count: agents.length, ready_count: agents.filter((agent) => agent.assignable).length, provider_choices };
   }
   if (toolName === "provider_model_search") {
     return { ok: true, ...searchProviderModels({
-      workspaceId,
+      workspaceId, includeDesktop: true,
       query: typeof args.query === "string" ? args.query : undefined,
       matchMode: args.match_mode as "exact" | "exact_or_alias" | "suggestions" | undefined,
       requiredCapabilities: args.required_capabilities as import("./types.js").ProviderModelCapability[] | undefined,
@@ -3216,6 +3394,8 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     try {
       const handle = toolName === "subagent_followup"
         ? await subagentProvider.followup({ workspaceId, dagId: dag.dag_id, taskId: task.task_id, instruction: String(args.instruction), idempotencyKey: String(args.idempotency_key),
+          ...(args.mode === "interrupt_now" || args.mode === "next_round" ? { mode: args.mode } : {}),
+          ...(isPlainObject(args.context) ? { context: args.context as Record<string, unknown> } : {}),
           // Taken from the server-created coordination session, never from
           // model arguments: steering guides unfinished work and does not
           // reopen a result that already satisfied its completion contract.
@@ -3296,7 +3476,12 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     const connection = providerConnectionId ? getProviderConnection(providerConnectionId) : null;
     if (providerConnectionId && (!connection || connection.status !== "active" || (connection.workspace_id || "default") !== workspaceId)) throw new ConversationToolError("agent_provider_unavailable", "Select an active Provider Connection from the current Workspace.");
     if (connection && (!hasVerifiedProviderModel(connection) || !providerConnectionStatus(connection).credential_configured || providerModelVerification(connection, model)?.status !== "verified")) throw new ConversationToolError("agent_provider_model_unverified", "The Provider Connection must have credentials and the exact model must be verified before assignment.");
-    const capabilityBinding = resolveDelegationBinding({ workspaceId, parentBinding: orchestratorBinding, selection: normalizedSelection, role, name });
+    const desktopText = providerConnectionId === DESKTOP_CLAUDE_CONNECTION_ID || providerConnectionId === DESKTOP_CODEX_CONNECTION_ID;
+    if (desktopText && (normalizedSelection.tools?.length || normalizedSelection.skills?.length || normalizedSelection.plugins?.length)) {
+      throw new ConversationToolError("desktop_agent_text_workflow_required", "Native desktop delegation accepts text only. Choose a tool-capable route for tools, Skills or plugins.");
+    }
+    const capabilityBinding = resolveDelegationBinding({ workspaceId, parentBinding: orchestratorBinding,
+      selection: desktopText ? { tools: [], skills: [], plugins: [] } : normalizedSelection, role, name });
     const published = upsertAgentDefinition({
       workspaceId,
       agentId: identity,
@@ -3312,7 +3497,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         capability_policy: { ...(capabilityBinding.capability_policy || { capability_tags: [], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] }), allow_delegation: false, delegation_tools: [] },
         tool_policy: { ...capabilityBinding.tool_policy },
         skill_policy: { ...capabilityBinding.skill_policy, dynamic_activation: false },
-        workspace_policy: { ...capabilityBinding.workspace_policy },
+        workspace_policy: desktopText ? { ...capabilityBinding.workspace_policy, read: false, write: false } : { ...capabilityBinding.workspace_policy },
         autonomy_ceiling: orchestratorBinding.autonomy_ceiling,
         metadata: { task_scoped: true, task_session_id: session.session_id },
       },
@@ -3329,6 +3514,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     const proposals = listSessionDagProposals(session.session_id);
     const sourceMessage = listSessionMessages(session.session_id).filter((message) => message.role === "user" && !message.content.steering_request_id).at(-1);
     const sourceText = typeof sourceMessage?.content.text === "string" ? sourceMessage.content.text : "";
+    const settledPaths = settledWorkspacePathsBeforeTurn(session, sourceMessage?.created_at || null, sourceText);
     const explicitRevision = /(?:^|[\n。！？;；])\s*(?:请(?:你)?\s*)?(?:修订|修改(?:当前|现有|这个|该)?(?:提案|计划)|调整(?:当前|现有|这个|该)(?:提案|计划)|(?:please\s+)?(?:revise|modify|update)\s+(?:the\s+)?(?:current|existing|this)\s+(?:proposal|plan))/iu.test(sourceText);
     const duplicate = proposals.find((proposal) => proposal.metadata.idempotency_key === idempotencyKey);
     if (duplicate) {
@@ -3445,7 +3631,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       });
       decision.required_capabilities = assignments.flatMap((assignment) => assignment.allowed_skills);
       const intentObjective = session.current_goal?.trim() || session.mission_spec_contract?.objective?.trim() || definition.objective;
-      const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition });
+      const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition, settledPaths });
       const proposal = createDagProposal({
         missionId: session.mission_spec_contract?.missionId || session.session_id,
         sessionId: session.session_id,
@@ -3492,6 +3678,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           content_digest: contentDigest,
           workflow_reused: true,
           intent_conformance: intentConformance,
+        intent_settled_paths: settledPaths,
           intent_conformance_evaluator_version: DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION,
           ...(providerSetup ? { provider_setup_required: true, provider_setup_error: providerSetup } : {}),
           ...(capabilityGap ? { capability_gap_required: true, capability_gap_error: capabilityGap } : {}),
@@ -3518,6 +3705,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
       };
     }
     const rawNodes = args.nodes as Array<Record<string, unknown>>;
+    const conversationOnlyDelivery = requiresConversationOnlyDelivery(sourceText || session.current_goal || "");
     const eligibleDefinitions = listAgentDefinitions(workspaceId)
       .filter((definition) => definition.status === "active" && isAgentAvailableForRealTask(definition) && (definition.metadata.task_scoped !== true || definition.metadata.task_session_id === session.session_id));
     const knownAgentIds = new Set(eligibleDefinitions.map((definition) => definition.agent_id));
@@ -3577,7 +3765,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           : "agent_task";
         const selectedRole = typeof node.role === "string" ? agentRole(node.role) : kind === "reviewer" ? "reviewer" : null;
         const objective = String(node.objective || node.name || "");
-        const requestedArtifactTools = requestedDagArtifactTools(session);
+        const requestedArtifactTools = conversationOnlyDelivery ? new Set<string>() : requestedDagArtifactTools(session);
         const allowedToolsExplicit = Object.prototype.hasOwnProperty.call(node, "allowed_tools");
         const declaredAllowedTools = Array.isArray(node.allowed_tools)
           ? node.allowed_tools.filter((item): item is string => typeof item === "string")
@@ -3592,7 +3780,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
             : orchestratorBinding.tool_policy.allowed_tools;
         const filteredAllowedTools = inheritedAllowedTools.filter((tool) => {
           const artifactExtension = DAG_ARTIFACT_TOOL_EXTENSIONS[tool];
-          return !artifactExtension || requestedArtifactTools.has(tool);
+          return (!artifactExtension && (tool !== "text_file_create" || !conversationOnlyDelivery)) || requestedArtifactTools.has(tool);
         });
         const artifactToolsFiltered = filteredAllowedTools.length !== inheritedAllowedTools.length;
         const allowedTools = allowedToolsExplicit || artifactToolsFiltered ? filteredAllowedTools : [];
@@ -3607,6 +3795,9 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         const outputContract = node.output_contract && typeof node.output_contract === "object" && !Array.isArray(node.output_contract)
           ? structuredClone(node.output_contract as Record<string, unknown>)
           : {};
+        // This is an owner delivery decision, never an inferred node preference.
+        delete outputContract.delivery_mode;
+        if (conversationOnlyDelivery) outputContract.delivery_mode = "conversation";
         if (Array.isArray(node.deliverable_labels)) {
           outputContract.deliverable_labels = [...new Set([
             ...(Array.isArray(outputContract.deliverable_labels) ? outputContract.deliverable_labels : []), ...node.deliverable_labels,
@@ -3628,7 +3819,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         const declaredArtifacts = Array.isArray(outputContract.expected_artifacts)
           ? outputContract.expected_artifacts.filter((item): item is string => typeof item === "string")
           : [];
-        const filteredArtifacts = declaredArtifacts.filter((artifact) => artifactContractAllowed(artifact, session));
+        const filteredArtifacts = conversationOnlyDelivery ? declaredArtifacts : declaredArtifacts.filter((artifact) => artifactContractAllowed(artifact, session));
         const artifactContractFiltered = filteredArtifacts.length !== declaredArtifacts.length;
         if (artifactContractFiltered) {
           if (filteredArtifacts.length) outputContract.expected_artifacts = filteredArtifacts;
@@ -3689,6 +3880,12 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
           metadata: {
             ...(resolved.model ? { requested_model: resolved.model } : {}),
             ...(node.context_inheritance !== undefined ? { context_inheritance: structuredClone(node.context_inheritance) } : {}),
+            ...(node.optional_workspace_inputs !== undefined ? {
+              optional_workspace_inputs: optionalWorkspaceInputPaths(node.optional_workspace_inputs).filter((file) => !isSensitiveWorkspacePath(file)),
+            } : {}),
+            ...(node.required_workspace_inputs !== undefined ? {
+              required_workspace_inputs: optionalWorkspaceInputPaths(node.required_workspace_inputs).filter((file) => !isSensitiveWorkspacePath(file)),
+            } : {}),
             // An omitted allowed_tools field inherits the selected Agent's
             // published policy at confirmation time. Preserve the distinction
             // from an explicit [] least-privilege restriction.
@@ -3754,6 +3951,9 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     const definition = preserveUserResearchEvidence(enrichDynamicDagContracts(repairedDefinition, String(args.objective)), userEvidenceRequest);
     for (const node of definition.nodes) {
       if (node.metadata.requires_live_verification !== true) continue;
+      if (node.metadata.research_gaps_allowed === true && !node.output_contract.research_requirements) {
+        throw new ConversationToolError("dag_definition_research_requirements", `Node ${node.node_id}: declare output_contract.research_requirements with one ID, scope, metric, period and required boolean per assigned indicator. Only mark indicators optional when the user accepts an explicit gap.`);
+      }
       const issue = salarySampleContractIssue(userEvidenceRequest, node.output_contract);
       if (issue) throw new ConversationToolError("dag_definition_salary_sample_schema", `Node ${node.node_id}: ${issue}`);
     }
@@ -3782,7 +3982,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
     decision.required_capabilities = definition.nodes.flatMap((node) => node.agent_selector?.capability_tags || []);
     decision.risk_level = args.risk_level === "high" || args.risk_level === "low" ? args.risk_level : "medium";
     const intentObjective = session.current_goal?.trim() || session.mission_spec_contract?.objective?.trim() || definition.objective;
-    const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition });
+    const intentConformance = evaluateExplicitDagIntentConformance({ objective: intentObjective, definition, settledPaths });
     if (intentConformance.status === "failed") assertDagDefinitionAgentAssignments(definition, workspaceId, session.session_id);
     // Invalid drafts stay reviewable but cannot execute; valid proposals pin the reviewed route.
     let providerSetup = null as { code: string; message: string } | null;
@@ -3801,6 +4001,21 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         }
       })()
       : new Map<string, ReturnType<typeof createAgentBindingSnapshot>>();
+    for (const node of definition.nodes) {
+      const ceiling = reviewedBindings.get(node.node_id)?.tool_policy.max_tool_rounds;
+      if (ceiling && node.max_tool_rounds && node.output_contract.research_requirements) {
+        node.max_tool_rounds = Math.min(node.max_tool_rounds, ceiling);
+      }
+    }
+    if (reviewedBindings.size && getSessionOrchestrationDecision(session).evidence?.signals.includes("explicit_cross_harness_execution")) {
+      const engines = new Set([...reviewedBindings.values()].map(binding => {
+        const connection = binding.provider_connection_id && getProviderConnection(binding.provider_connection_id);
+        return textHarness(binding) || (connection ? connection.agent_runtime : null);
+      }).filter(Boolean));
+      if (engines.size < 2) {
+        throw new ConversationToolError("cross_harness_routes_required", "Select at least two distinct execution engines, not two models from the same engine. Use the verified delegation_routes in context or agent_list. For a native text route, provision a pinned Agent with no tools or Skills before proposing the graph again.");
+      }
+    }
     const artifactRouteFiltered = definition.nodes.some((node) => node.metadata.artifact_route_filtered === true);
     const assignments = definition.nodes.filter((node) => node.agent_selector).map((node) => ({
       node_id: node.node_id,
@@ -3865,6 +4080,7 @@ async function agentOrchestrationToolResult(session: SessionRecord, toolName: st
         ...(Array.isArray(args.acceptance_scopes) ? { acceptance_scopes: args.acceptance_scopes.filter((item: unknown) => typeof item === "string").slice(0, 50) } : {}),
         ...(typeof args.acceptance_scope_dimension === "string" ? { acceptance_scope_dimension: args.acceptance_scope_dimension.slice(0, 40) } : {}),
         intent_conformance: intentConformance,
+        intent_settled_paths: settledPaths,
         intent_conformance_evaluator_version: DAG_INTENT_CONFORMANCE_EVALUATOR_VERSION,
         ...(providerSetup ? { provider_setup_required: true, provider_setup_error: providerSetup } : {}),
         ...(capabilityGap ? { capability_gap_required: true, capability_gap_error: capabilityGap } : {}),
@@ -4223,7 +4439,7 @@ function workspaceToolNeedsDesktopApproval(
     return !dagArtifactAuthorized && !artifactWorkspaceAuthorization(session);
   }
   if (toolName === "workspace_start_service" || toolName === "workspace_stop_service") return true;
-  if (toolName !== "workspace_apply_operations" && toolName !== "workspace_apply_patch" && !GIT_WRITE_TOOLS.has(toolName) && toolName !== "workspace_run_command" && toolName !== "workspace_shell_exec") return false;
+  if (toolName !== "workspace_apply_operations" && toolName !== "workspace_apply_patch" && !GIT_WRITE_TOOLS.has(toolName) && !isGitWorktreeWriteAction(toolName, args) && toolName !== "workspace_run_command" && toolName !== "workspace_shell_exec") return false;
   if ((toolName === "workspace_run_command" || toolName === "workspace_shell_exec") && args.network === "public") return true;
   const mode = session.metadata?.autonomy_mode;
   if (mode === "review_first") return true;
@@ -4300,6 +4516,28 @@ function cacheWebFetchFailure(state: ConversationWebTurnState, args: Record<stri
     ? "max_chars, format and find apply after download; changing them cannot reduce this HTTP response. Use a smaller resource or endpoint, or report the missing evidence."
     : "This URL did not provide source evidence. Use an authorized browser or a different source, or report the gap; changing find or max_chars will not help.";
   state.unavailable_pages.set(target.url, { ...structuredClone(result), original_action_id: result.original_action_id || actionId });
+  if (state.scope_key && !webFetchNeedsDesktop(result) && String(result.code) !== "web_fetch_required_evidence_missing") {
+    shareFailedWebUrl(state.scope_key, target.url, {
+      code: String(result.code),
+      ...(typeof result.http_status === "number" ? { http_status: result.http_status } : {}),
+      ...(typeof result.message === "string" ? { message: result.message.slice(0, 320) } : {}),
+      ...(typeof result.recovery_hint === "string" ? { recovery_hint: result.recovery_hint } : {}),
+      original_action_id: String(result.original_action_id || actionId),
+    });
+  }
+  const challengeOrBlocked = result.code === "web_fetch_challenge" || result.code === "web_fetch_access_denied";
+  if (challengeOrBlocked && !webFetchNeedsDesktop(result)) {
+    const localCount = [...state.unavailable_pages].filter(([url, failure]) =>
+      (failure.code === "web_fetch_challenge" || failure.code === "web_fetch_access_denied")
+      && !webFetchNeedsDesktop(failure) && normalizedWebTarget(url)?.hostname === target.hostname,
+    ).length;
+    const sharedCount = state.scope_key ? shareWebHostChallengeUrl(state.scope_key, target.hostname, target.url) : localCount;
+    if (Math.max(localCount, sharedCount) >= 2) {
+      const blockReason = "two distinct pages returned access challenges or denied access; choose another public source";
+      if (!state.blocked_hosts.has(target.hostname)) state.blocked_hosts.set(target.hostname, blockReason);
+      if (state.scope_key) shareBlockedWebHost(state.scope_key, target.hostname, blockReason);
+    }
+  }
   if (result.code === "web_fetch_required_evidence_missing" && state.scope_key && salarySourceExhausted(state, target.hostname)) {
     shareBlockedWebHost(state.scope_key, `salary:${target.hostname}`, "Two job details did not expose primary-body salary evidence; change source.");
   }
@@ -4397,6 +4635,7 @@ export async function executeConversationTool(input: {
     : "";
   const governedWorkspaceWorker = input.call.name === "workspace_apply_operations" ||
     GIT_WRITE_TOOLS.has(input.call.name) ||
+    isGitWorktreeWriteAction(input.call.name, input.call.arguments) ||
     input.call.name === "workspace_apply_patch" ||
     input.call.name === "workspace_run_command" ||
     input.call.name === "workspace_shell_exec" ||
@@ -4631,7 +4870,11 @@ export async function executeConversationTool(input: {
     if (input.call.name === "web_fetch" && webState) {
       const request = normalizedWebFetchRequest(input.call.arguments);
       const cached = cachedWebFetchView(webState, input.call.arguments);
-      const unavailable = request ? webState.unavailable_pages.get(request.target.url) : null;
+      const localUnavailable = request ? webState.unavailable_pages.get(request.target.url) : null;
+      const sharedUnavailable = !localUnavailable && request && webState.scope_key
+        ? sharedFailedWebUrl(webState.scope_key, request.target.url)
+        : null;
+      const unavailable = localUnavailable || (sharedUnavailable ? { ...sharedUnavailable, shared_cache_hit: true } : null);
       if (unavailable && (!cached || unavailable.code === "web_fetch_required_evidence_missing")) {
         markDuplicateWebRead(webState);
         const result: Record<string, unknown> = { ...structuredClone(unavailable), cache_hit: true, cached_failure: true, source_network_timings: unavailable.source_network_timings || unavailable.network_timings };
@@ -4663,7 +4906,7 @@ export async function executeConversationTool(input: {
           content: labeled,
         };
       }
-      const blocked = request ? blockedWebHostReason(webState, request.target.hostname) : undefined;
+      const blocked = request ? blockedWebHostReason(webState, request.target) : undefined;
       if (blocked) {
         throw new ConversationToolError(
           "web_host_circuit_open",
@@ -4688,6 +4931,9 @@ export async function executeConversationTool(input: {
     }
     if (input.call.name === "browser_navigate" && webState) {
       const target = normalizedWebTarget(input.call.arguments.url);
+      if (browserNavigationPausedByDns(webState)) {
+        throw new ConversationToolError("web_research_budget_reached", BROWSER_DNS_RECOVERY_HINT);
+      }
       if (target && webState.seen_browser_urls.has(target.url) && !input.internalBrowserFallback) {
         markDuplicateWebRead(webState);
         const result = {
@@ -4720,6 +4966,21 @@ export async function executeConversationTool(input: {
       webState.browser_navigation_calls += 1;
       if (webState.browser_navigation_calls >= webState.limits.browser) webState.exhausted_tools.add("browser_navigate");
       if (target) webState.seen_browser_urls.add(target.url);
+    }
+    let researchReportMarkdown: string | undefined;
+    if (typeof researchTaskId === "string" && ["document_create", "pdf_create"].includes(input.call.name)) {
+      const researchTask = getAgentTask(workspaceId, researchTaskId);
+      const markdown = String(input.call.arguments.content_markdown || "");
+      const denominatorIssue = researchTask && populationDenominatorIssue(
+        `${researchTask.title}\n${researchTask.objective}`, markdown);
+      if (denominatorIssue) throw new ConversationToolError("population_denominator_invalid", denominatorIssue);
+      if (researchTask?.assigned_agent_run_id && researchTask.assigned_agent_run_id === input.session.metadata?.parent_agent_run_id) {
+        const dag = getAgentDag(workspaceId, researchTask.dag_id);
+        const node = dag?.nodes.find(candidate => candidate.task_id === researchTaskId);
+        const rendered = renderResearchReport(markdown, dag && node ? pinnedResearchFindings(dag, node) : []);
+        if (rendered.issue) throw new ConversationToolError("research_report_invalid", rendered.issue);
+        researchReportMarkdown = rendered.markdown;
+      }
     }
     const dagArtifactGrant = confirmedDagArtifactAuthorization(input.session, input.call.name);
     if (governedWorkspaceWorker && !dagArtifactGrant) {
@@ -4993,12 +5254,22 @@ export async function executeConversationTool(input: {
       if (!input.createPresentationArtifact) {
         throw new ConversationToolError("presentation_worker_unavailable", "The sandboxed Presentation Worker is unavailable.");
       }
-      result = await input.createPresentationArtifact({
+      const contractTask = typeof researchTaskId === "string" ? getAgentTask(workspaceId, researchTaskId) : null;
+      const aligned = alignArtifactOutputNameToTaskContract({
+        toolName: input.call.name,
+        requestedOutputName: String(input.call.arguments.output_name || ""),
+        task: contractTask,
+        existingArtifactNames: listSessionAttachments(input.session.session_id).map((item) => item.name),
+      });
+      const created = await input.createPresentationArtifact({
         actionId: action.action_id,
-        outputName: String(input.call.arguments.output_name || ""),
+        outputName: aligned.outputName,
         title: String(input.call.arguments.title || ""),
         presentation: input.call.arguments.presentation as Record<string, unknown>,
       });
+      result = aligned.alignedFrom
+        ? { ...created, requested_output_name: aligned.alignedFrom, contract_aligned_output_name: aligned.outputName }
+        : created;
     }
     else if (input.call.name === "document_create" || input.call.name === "pdf_create") {
       const createArtifact = input.call.name === "document_create"
@@ -5007,28 +5278,49 @@ export async function executeConversationTool(input: {
       if (!createArtifact) {
         throw new ConversationToolError("artifact_worker_unavailable", "The sandboxed Artifact Worker is unavailable.");
       }
-      result = await createArtifact({
-        actionId: action.action_id,
-        outputName: String(input.call.arguments.output_name || ""),
-        title: String(input.call.arguments.title || ""),
-        contentMarkdown: String(input.call.arguments.content_markdown || ""),
+      const contractTask = typeof researchTaskId === "string" ? getAgentTask(workspaceId, researchTaskId) : null;
+      const aligned = alignArtifactOutputNameToTaskContract({
+        toolName: input.call.name,
+        requestedOutputName: String(input.call.arguments.output_name || ""),
+        task: contractTask,
+        existingArtifactNames: listSessionAttachments(input.session.session_id).map((item) => item.name),
       });
+      const created = await createArtifact({
+        actionId: action.action_id,
+        outputName: aligned.outputName,
+        title: String(input.call.arguments.title || ""),
+        contentMarkdown: researchReportMarkdown ?? String(input.call.arguments.content_markdown || ""),
+      });
+      result = aligned.alignedFrom
+        ? { ...created, requested_output_name: aligned.alignedFrom, contract_aligned_output_name: aligned.outputName }
+        : created;
     }
     else if (input.call.name === "spreadsheet_create") {
       if (!input.createSpreadsheetArtifact) {
         throw new ConversationToolError("artifact_worker_unavailable", "The sandboxed Artifact Worker is unavailable.");
       }
-      result = await input.createSpreadsheetArtifact({
+      const contractTask = typeof researchTaskId === "string" ? getAgentTask(workspaceId, researchTaskId) : null;
+      const aligned = alignArtifactOutputNameToTaskContract({
+        toolName: input.call.name,
+        requestedOutputName: String(input.call.arguments.output_name || ""),
+        task: contractTask,
+        existingArtifactNames: listSessionAttachments(input.session.session_id).map((item) => item.name),
+      });
+      const created = await input.createSpreadsheetArtifact({
         actionId: action.action_id,
-        outputName: String(input.call.arguments.output_name || ""),
+        outputName: aligned.outputName,
         title: String(input.call.arguments.title || ""),
         ...(input.call.arguments.sheets ? { sheets: input.call.arguments.sheets as Array<Record<string, unknown>> }
           : { sheet: input.call.arguments.sheet as Record<string, unknown> }),
       });
+      result = aligned.alignedFrom
+        ? { ...created, requested_output_name: aligned.alignedFrom, contract_aligned_output_name: aligned.outputName }
+        : created;
     }
     else if (input.call.name === "workspace_status") result = conversationWorkspaceStatus(input.session, workspaceScopes);
     else if (input.call.name === "workspace_diff") result = conversationWorkspaceDiff(input.session, input.call.arguments, workspaceScopes);
     else if (GIT_WRITE_TOOLS.has(input.call.name)) result = await runGitWriteTool(input.session, input.call.name as GitWriteTool, input.call.arguments, workspaceScopes);
+    else if (input.call.name === "workspace_git_worktree") result = await runGitWorktreeTool(input.session, input.call.arguments, workspaceScopes);
     else if (input.call.name === "workspace_git") result = await inspectWorkspaceGit(input.session, input.call.arguments, workspaceScopes);
     else if (input.call.name === "workspace_repo_map" || input.call.name === "workspace_code_intel") result = runWorkspaceCodeTool(input.session, input.call.name, input.call.arguments, workspaceScopes);
     else if (input.call.name.startsWith("schedule_")) result = scheduleToolResult(input.session, input.call.name, input.call.arguments);
@@ -5061,6 +5353,8 @@ export async function executeConversationTool(input: {
           `The Desktop did not return a verified ${capabilityExecutor} capability result.`,
         );
       }
+      if (input.call.name === "browser_navigate" && input.webTurnState && attested.status === "failed"
+        && (attested.error_code || attested.result.code) === BROWSER_DNS_FAILURE) recordBrowserDnsFailure(input.webTurnState);
       await emit(attested, attested.status === "failed" ? "failed" : "succeeded");
       return {
         tool_call_id: input.call.id,
@@ -5219,14 +5513,22 @@ export async function executeConversationTool(input: {
       error instanceof CapabilityToolError ||
       error instanceof ArtifactWorkerError ||
       error instanceof ConversationCodingError;
+    // Orchestration domain errors carry a stable code and an actionable
+    // message; the model must see them to correct its Proposal. Only codeless
+    // failures (programming errors) stay behind the generic message.
     const proposalValidationCode = input.call.name === "dag_propose" && error instanceof Error && "code" in error
-      && typeof error.code === "string" && /^(?:dag_definition_|agent_contract_)/u.test(error.code)
+      && typeof error.code === "string" && /^(?:dag_|agent_|proposal_|workflow_|model_|provider_|idempotency_)[a-z0-9_]+$/u.test(error.code)
       ? error.code : null;
     const code = normalizeWebFailureCode(exposedError ? error.code : proposalValidationCode || "tool_execution_failed", error instanceof Error ? error.message : "");
-    if (input.call.name === "workspace_run_command" && !exposedError) {
-      console.error("Unexpected Workspace command failure", {
+    if (input.call.name === "browser_navigate" && code === BROWSER_DNS_FAILURE && input.webTurnState) {
+      recordBrowserDnsFailure(input.webTurnState);
+    }
+    if (!exposedError && !proposalValidationCode) {
+      console.error("Unexpected Conversation tool failure", {
+        tool_name: input.call.name,
         action_id: action.action_id,
         error_code: error instanceof Error && "code" in error ? String(error.code) : null,
+        message: error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500),
         stack_locations: error instanceof Error ? error.stack?.split("\n").slice(1, 5) : [],
       });
     }
@@ -5248,14 +5550,16 @@ export async function executeConversationTool(input: {
     const missingBrowserTools = ["browser_navigate", "browser_snapshot", "browser_close"].filter((tool) =>
       !getCapabilityRegistry().hasTool(tool, workspaceId) || deniedTools.has(tool) || (callerTools && !callerTools.has(tool)) ||
       (taskTools ? !taskTools.has(tool) : bindingTools && !bindingTools.has(tool)));
+    const browserDnsPaused = input.webTurnState && browserNavigationPausedByDns(input.webTurnState);
     const browserBudgetAvailable = !input.webTurnState || (!input.webTurnState.budget_exhausted && input.webTurnState.browser_navigation_calls < input.webTurnState.limits.browser);
-    const browserFallbackReason = missingBrowserTools.length ? "tools_not_authorized" : !input.onDesktopCapability ? "desktop_executor_unavailable" : !browserBudgetAvailable ? "budget_exhausted" : null;
+    const browserFallbackReason = missingBrowserTools.length ? "tools_not_authorized" : !input.onDesktopCapability ? "desktop_executor_unavailable" : browserDnsPaused ? "dns_verification_failed" : !browserBudgetAvailable ? "budget_exhausted" : null;
     const browserFallback = target && WEB_FETCH_BROWSER_FALLBACK_CODES.has(code) && !input.internalBrowserFallback && browserFallbackReason ? {
       status: "unavailable", reason: browserFallbackReason, missing_tools: missingBrowserTools,
       recovery_hint: missingBrowserTools.length
         ? "Revise the unconfirmed plan to request browser_navigate, browser_snapshot and browser_close if permitted, then review it. Do not retry this source with the same restricted tools."
         : !input.onDesktopCapability ? "Connect My Mate Desktop's browser executor before explicitly retrying this saved task."
-          : "The browser budget is exhausted; use saved evidence or another authorized source. Do not retry the same page.",
+          : browserDnsPaused ? BROWSER_DNS_RECOVERY_HINT
+            : "The browser budget is exhausted; use saved evidence or another authorized source. Do not retry the same page.",
     } : null;
     const canUseBrowserFallback = input.call.name === "web_fetch" &&
       !input.internalBrowserFallback &&
@@ -5264,8 +5568,10 @@ export async function executeConversationTool(input: {
     if (canUseBrowserFallback && target) {
       return withBrowserFallbackSlot(`${workspaceId}:${input.session.session_id}`, input.signal, async () => {
       assertExecutionActive();
-      if (input.webTurnState && (input.webTurnState.budget_exhausted || input.webTurnState.browser_navigation_calls >= input.webTurnState.limits.browser)) {
-        const result = errorResult(code, "Direct read failed and the browser navigation budget is exhausted. Use the saved evidence or another source.");
+      if (input.webTurnState && (input.webTurnState.budget_exhausted || input.webTurnState.browser_navigation_calls >= input.webTurnState.limits.browser
+        || browserNavigationPausedByDns(input.webTurnState))) {
+        const result = errorResult(code, browserNavigationPausedByDns(input.webTurnState) ? BROWSER_DNS_RECOVERY_HINT
+          : "Direct read failed and the browser navigation budget is exhausted. Use the saved evidence or another source.");
         const completed = completeConversationAction({ action, result, errorCode: code });
         await emit(completed, "failed", "Browser navigation budget exhausted");
         return { tool_call_id: input.call.id, tool_name: input.call.name, action_id: action.action_id, is_error: true, content: result };
@@ -5445,7 +5751,7 @@ export async function executeConversationTool(input: {
       result.browser_fallback_error = fallbackError;
       result.browser_fallback = { status: "failed", code: fallbackError?.code || code };
       result.related_action_ids = relatedActionIds(browserResults);
-      if (input.webTurnState && !webFetchNeedsDesktop(result)) recordWebHostFailure(input.webTurnState, target.hostname, code, "isolated browser fallback failed");
+      if (input.webTurnState && !webFetchNeedsDesktop(result)) recordWebHostFailure(input.webTurnState, target, code, "isolated browser fallback failed");
       assertExecutionActive();
       if (input.webTurnState) cacheWebFetchFailure(input.webTurnState, input.call.arguments, result, action.action_id);
       const completed = completeConversationAction({ action, result, errorCode: code });
@@ -5460,13 +5766,18 @@ export async function executeConversationTool(input: {
       });
     }
     const notFound = input.call.name === "web_fetch" && code === "web_fetch_http_error" && /HTTP 404(?![0-9])/u.test(message);
-    if (target && input.webTurnState && !webFetchNeedsDesktop({ browser_fallback: browserFallback })) recordWebHostFailure(input.webTurnState, target.hostname, code, undefined, false, notFound);
+    if (target && input.webTurnState && !webFetchNeedsDesktop({ browser_fallback: browserFallback })) recordWebHostFailure(input.webTurnState, target, code, undefined, false, notFound);
+    const fakeIpDiagnosis = input.call.name === "web_fetch" &&
+      (code === "web_fake_ip_resolution_failed" || networkTimings?.fake_ip_detected === true)
+      ? fakeIpRemediationHint(target?.hostname)
+      : null;
     const result = {
       ...incompleteSource,
       ...errorResult(code, notFound ? WEB_NOT_FOUND_MESSAGE : message),
       ...(browserFallback ? { browser_fallback: browserFallback } : {}),
       ...(notFound ? { http_status: 404 } : {}),
       ...(networkTimings ? { network_timings: networkTimings } : {}),
+      ...(fakeIpDiagnosis ? { network_diagnosis: fakeIpDiagnosis } : {}),
       ...(input.call.name === "dag_propose" && error instanceof Error && "validation_issues" in error && Array.isArray(error.validation_issues)
         ? { validation_issues: error.validation_issues.slice(0, 16), validation_issue_count: error.validation_issues.length } : {}),
       ...(error instanceof AgentTaskFileCapabilityError ? error.details : {}),

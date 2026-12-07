@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createAppRenderHarness, createStudioState } from "./helpers/app-render-harness.mjs";
+import { verifiedConversationTargets } from "../src/setup-connection-model.js";
 
 import {
   AGENT_SKILL_PAGE_SIZE,
@@ -15,12 +17,49 @@ import {
   applyAgentCapabilityPreset,
   applyAgentSkillMode,
   buildAgentSkillSelectionModel,
+  configureDeepSeekHarness,
   filterAgentSkillOptions,
   unknownDeniedSkillIds,
 } from "../src/agent-editor-model.js";
 
 const studioRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repositoryRoot = path.resolve(studioRoot, "..", "..");
+
+test("selecting DSH pins a verified text connection and disables inherited capabilities", () => {
+  const connection = (id, protocol, verification) => ({
+    connection_id: id, protocol, status: "active", verification: { status: verification }, default_model: id,
+  });
+  const draft = { connectionId: "old", model: "old", allowedTools: "exec", lockedSkills: ["research"], workspaceRead: true,
+    workspaceWrite: true, allowDelegation: true, allowModelEscalation: true, sandbox: "local", fallbackModels: "other" };
+  const connections = [connection("old", "anthropic-messages", "verified"), connection("unverified", "openai-compatible", "failed"),
+    connection("analysis", "openai-compatible", "verified")];
+  const selected = configureDeepSeekHarness(draft, connections);
+  assert.deepEqual([selected.connectionId, selected.model, selected.routingMode, selected.executor, selected.sandbox],
+    ["analysis", "analysis", "pinned", "deepseek-harness", "docker"]);
+  assert.deepEqual([selected.workspaceRead, selected.workspaceWrite, selected.allowDelegation, selected.allowModelEscalation],
+    [false, false, false, false]);
+  assert.deepEqual([selected.allowedTools, selected.lockedSkills, selected.dynamicSkillActivation, selected.fallbackModels], ["", [], false, ""]);
+  assert.equal(configureDeepSeekHarness(draft, connections.slice(0, 2)).connectionId, "");
+  const multi = { ...connections[2], models: ["unverified", "verified"], default_model: "unverified",
+    verification: { status: "failed", model: "unverified" }, model_verifications: [{ status: "verified", model: "verified" }] };
+  assert.equal(configureDeepSeekHarness(draft, [multi]).model, "verified");
+});
+
+test("Agent Editor offers signed-in Desktop executors without adding them to registered Connections", () => {
+  const connection = (id) => ({ connection_id: id, status: "active",
+    default_model: `${id}-default`, verification: { status: "verified" }, metadata: { desktop_local: true } });
+  const state = createStudioState({ providerConnections: [], desktop: {
+    localCodexConnection: connection("_desktop-local-codex"), localClaudeConnection: connection("_desktop-local-claude"),
+    localAgents: [{ id: "codex", status: "signed_in" }, { id: "claude", status: "needs_sign_in" }],
+  } });
+  const { fns } = createAppRenderHarness({ functions: ["agentEditorConnections"], state, globals: { verifiedConversationTargets } });
+  assert.deepEqual(Array.from(fns.agentEditorConnections(), (item) => item.connection_id), ["_desktop-local-codex"]);
+  assert.deepEqual(state.providerConnections, []);
+  state.desktop.localAgents[1].status = "signed_in";
+  assert.deepEqual(Array.from(fns.agentEditorConnections(), (item) => item.connection_id), ["_desktop-local-codex", "_desktop-local-claude"]);
+  state.desktop.localAgentsError = true;
+  assert.deepEqual(Array.from(fns.agentEditorConnections()), []);
+});
 
 test("Skill usage modes map to the runtime policy without hiding deny rules", () => {
   const base = {

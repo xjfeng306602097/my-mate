@@ -1,6 +1,7 @@
 // Dynamic fan-out materialization.
 import { appendAgentMessage, getAgentTask, saveAgentDag, saveAgentTask } from "./agent-orchestration-store.js";
 import { listAgentRuns } from "./agent-runtime-store.js";
+import { expandedFanoutQuorum } from "./agent-dag-quorum-policy.js";
 import { getSession } from "./session-store.js";
 import type { AgentDagNode, AgentDagRecord, AgentRunRecord, AgentTaskRecord } from "./types.js";
 import { nowIso } from "./utils.js";
@@ -211,9 +212,15 @@ export function materializeAgentDagFanout(input: {
       generatedNodeCount += 1;
     }
     for (const candidate of downstream) {
+      const previousDependencyCount = candidate.depends_on.length;
       candidate.depends_on = [...new Set(candidate.depends_on.flatMap((dependency) => dependency === root.node_id ? materializedNodeIds : [dependency]))];
       if (candidate.join_policy === "quorum" && candidate.join_quorum) {
-        candidate.join_quorum = Math.min(candidate.depends_on.length, Math.max(candidate.join_quorum, materializedNodeIds.length));
+        candidate.join_quorum = expandedFanoutQuorum({
+          previousDependencyCount,
+          previousQuorum: candidate.join_quorum,
+          expandedDependencyCount: candidate.depends_on.length,
+          materializedBranchCount: materializedNodeIds.length,
+        });
       }
     }
   }
@@ -269,11 +276,15 @@ export function fanoutConcurrency(node: AgentDagNode): { sourceNodeId: string; l
 }
 
 export function latestMainAgentRun(dag: AgentDagRecord): AgentRunRecord | null {
+  // The supervising root run is identified by its explicit marker; the
+  // orchestrator role is kept for records created before the marker existed.
+  // Matching on role alone left root runs of non-orchestrator bindings open
+  // forever (terminal_active_attempt) and created a new one on every resume.
   return listAgentRuns(dag.workspace_id).find((run) =>
     run.session_id === dag.session_id &&
     run.workflow_run_id === dag.dag_id &&
     run.node_run_id === null &&
-    run.binding_snapshot.agent_role === "orchestrator",
+    (run.metadata.root_orchestrator === true || run.binding_snapshot.agent_role === "orchestrator"),
   ) || null;
 }
 

@@ -348,6 +348,10 @@ export interface ConversationStreamTurnResult {
   assistantMessage: SessionMessageRecord;
   toolRoundsUsed?: number;
   providerEvidence?: ConversationProviderEvidence;
+  checkpointStatus?: import("../types.js").TaskCheckpointRecord["status"];
+  turnFailed?: boolean;
+  terminalErrorCode?: string | null;
+  terminalErrorMessage?: string | null;
 }
 
 export function dagProposalStateSignature(sessionId: string): string {

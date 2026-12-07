@@ -1,7 +1,41 @@
 import { renderAgentRunLiveStatus } from "./agent-run-live-status.js";
+import {
+  DEFAULT_PROVIDER_MAX_INPUT_TOKENS,
+  DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS,
+  DEFAULT_CONTEXT_COMPRESSION_THRESHOLD_PERCENT,
+  DEFAULT_MAX_CONTINUATION_ROUNDS,
+  DEFAULT_MAX_TOOL_ROUNDS,
+  PROVIDER_CREDENTIAL_ENVS,
+  PROVIDER_DEFAULTS,
+  PROVIDER_PROTOCOLS,
+  PROVIDER_PRESETS,
+  AGENT_RUNTIMES,
+  providerRuntimeLabel,
+  renderProviderRuntimeOptions as renderProviderRuntimeOptionsView,
+  credentialEnvLabel,
+  isLocalNoAuthPreset,
+  presetRequiresEndpoint,
+  detectProviderPreset,
+  applyProviderPresetPatch,
+  buildProviderConnectionPayloadModel,
+  renderProviderPresetOptions,
+} from "./provider-presets-model.js";
+import { renderProviderConnectionRemovalView } from "./provider-removal-view.js";
+import { renderSkillManagerView } from "./skill-manager-view.js";
+import { renderSettingsPanelView } from "./settings-panel-view.js";
+import {
+  buildCommandPaletteItemsModel,
+  filterCommandPaletteItems,
+  getCommandPaletteSelectedIndex as resolveCommandPaletteSelectedIndex,
+} from "./command-palette-model.js";
+import { renderExecutionQueuePanelView } from "./execution-queue-view.js";
 import { submitSubagentInstruction } from "./subagent-instruction-client.js";
+import { isSteerableDelegation } from "./subagent-steering-client.js";
+import { createSubagentSteeringController } from "./subagent-steering-controller.js";
+import { renderMainComposerSteeringBar } from "./subagent-steering-view.js";
 import { renderAgentDefinitionEditor as renderAgentDefinitionEditorView } from "./agent-editor-view.js";
 import { buildExecutionDeliverables } from "./execution-deliverables-model.js";
+import { renderResearchCoverage } from "./research-evidence-view.js";
 import { refreshMemoryWorkspace, saveMemoryRecord, changeMemoryRecordStatus, setMemoryManagementPanel } from "./memory-workspace-actions.js";
 import { captureWorkflowGateDraft, readWorkflowGateResponse, renderWorkflowGate, workflowRunStatus } from "./workflow-gate-view.js";
 import { handleComposerMenuKey } from "./composer-menu-keyboard.js";
@@ -15,7 +49,19 @@ import { installHumanLoopPanel } from "./human-loop-panel.js";
 import { steeringTarget, queueControlError, queueAfterSyncError, updateConversationSendButtons, createQueuedConversationMessage, sendQueueControl, synchronizeQueue, settleQueuedSend } from "./conversation-queue-client.js";
 import { compactArtifactDiffLines, renderArtifactText, renderArtifactTable, emptyArtifactPreview } from "./artifact-preview-model.js";
 import { createMcpSettingsActions, renderAutomationSettings } from "./mcp-settings-actions.js";
+import { createDesktopPluginManager } from "./desktop-plugin-manager.js";
+import { createRemoteSkillCatalogManager } from "./remote-skill-catalog.js";
 import { installRemoteAccessSettings, renderRemoteAccessSettings } from "./remote-access-settings.js";
+import { installImChannelsSettings, renderImChannelsSettingsCard } from "./im-settings-panel.js";
+import { installComputerUseSettings, renderComputerUseSettingsCard } from "./computer-use-settings-card.js";
+import { installWorkspaceTerminalPanel } from "./workspace-terminal-panel.js";
+import {
+  createCodingToolbarState,
+  decorateMessageWithWorktreeDirective,
+  installStudioCodingToolbar,
+  renderTaskWorkspaceCodingStrip,
+} from "./studio-coding-toolbar.js";
+import { createDiffCommentState, installDiffLineCommentHandlers } from "./diff-line-comments.js";
 import { buildDagLayout } from "./dag-layout.js";
 import { buildWorkflowReworkLayout, renderWorkflowReworkEdges, renderWorkflowReworkLegend, workflowReworkPolicy } from "./workflow-rework-view.js";
 import { renderWorkflowProgressPanel } from "./workflow-progress-view.js";
@@ -24,7 +70,7 @@ import { applyModelRouteSelection, assignmentModelRoute, renderModelChoice, step
 import { conversationWorkflowNavigationModel, renderConversationWorkflowPicker, renderSessionWorkflowHistory, workflowInspectionWorkspace } from "./session-workflow-history.js";
 import { buildRuntimeGraphModel, findRuntimeNeighbor } from "./runtime-graph-model.js";
 import { renderRuntimeGraphView } from "./runtime-graph-view.js";
-import { cleanupRescanRequest, deriveTaskGuidance, hasPendingDispatchReceiptGate, taskGuidanceDirective } from "./task-guidance-model.js";
+import { cleanupRescanRequest, deriveTaskGuidance, hasPendingDispatchReceiptGate, selectConversationBlockerTarget, taskGuidanceDirective } from "./task-guidance-model.js";
 import { createTaskActivityController } from "./task-activity-controller.js";
 import { emptyTaskWorkflowInspection } from "./task-activity-store.js";
 import { createTaskActivityView } from "./task-activity-view.js";
@@ -37,6 +83,31 @@ import { createWorkspaceFilePreviewController } from "./workspace-file-preview-c
 import { renderTaskFilesEntry, renderWorkspaceSnapshotAction } from "./task-files-view.js";
 import { emptyWorkspaceReviewState } from "./workspace-review-store.js";
 import { createWorkspaceReviewView } from "./workspace-review-view.js";
+import {
+  readDiffViewModePreference,
+  readDiffWrapPreference,
+  writeDiffViewModePreference,
+  writeDiffWrapPreference,
+} from "./diff-syntax-highlighter.js";
+import {
+  applyHarnessLocaleToDom,
+  getHarnessLocale,
+  renderLocaleToggleButton,
+  setHarnessLocale,
+  toggleHarnessLocale,
+} from "./harness-i18n.js";
+import { enhanceConversationCodeBlocks } from "./harness-code-blocks.js";
+import { enhanceCustomSelects } from "./harness-select.js";
+import {
+  cycleColorSchemePreference,
+  renderSidebarThemeSwitcher,
+  setColorSchemePreference,
+  syncThemeSwitcherDom,
+} from "./harness-theme-controller.js";
+import {
+  renderLiveAgentSwimlaneStrip,
+  renderTopbarHarnessControls,
+} from "./harness-workbench-view.js";
 import { createTaskComposerController } from "./task-composer-controller.js";
 import { createTaskComposerView, filterTaskExecutionRouteChoices as filterTaskExecutionRouteChoicesDom } from "./task-composer-view.js";
 import { buildTaskExecutionRouteRequest } from "./task-composer-model.js";
@@ -145,6 +216,9 @@ import {
   applyAgentCapabilityBatchToDraft,
   applyAgentCapabilityPreset,
   applyAgentSkillMode,
+  configureDeepSeekHarness,
+  deepSeekHarnessConnections,
+  filterAgentSkillOptions,
   unknownDeniedSkillIds,
 } from "./agent-editor-model.js";
 import {
@@ -152,6 +226,7 @@ import {
   buildSubAgentConversationPresentation,
   parseAgentStructuredResult,
   visibleAgentResultEntries,
+  subAgentResultPreview,
 } from "./agent-conversation-presenter.js";
 import {
   agentActivityDisplayStatus,
@@ -200,6 +275,7 @@ import {
 import { agentActivityStopNote, conversationEvidenceWarningPresentation, renderConversationCompletionMarkup, recoveryGateGroups, renderAutomaticRetryNote, renderProposalWarningsMarkup, renderRecoveryGateGroupMarkup, renderRecoveryGateMarkup, renderTaskDagControl } from "./task-recovery-view.js";
 import { markdownPreviewText, nextStepToggleChoice, renderNextStepSection, taskNeedsUserAction } from "./task-panel-view.js";
 import { buildTaskProgressFloatModel, renderTaskProgressFloat, setProgressFloatPreference } from "./task-progress-float.js";
+import { conversationHandoff } from "./conversation-handoff-model.js";
 import {
   createFeedbackCenter,
   dismissFeedback,
@@ -296,6 +372,23 @@ const taskActivityView = createTaskActivityView({
   taskStatusLabel,
 });
 
+const subagentSteeringController = createSubagentSteeringController({
+  request,
+  getState: () => state,
+  getWorkspaceDetail: () => agentInspectionWorkspace(),
+  refreshWorkspace: async () => {
+    const sessionId = state.workspaceDetail?.session?.session_id || state.selectedSessionId || "";
+    if (sessionId) await loadSessionWorkspace(sessionId, false);
+  },
+  render,
+  renderTaskWorkspaceSurface,
+  isActionLoading,
+  setActionLoading,
+  workspaceMentionFiles,
+  clearWorkspaceMentions: () => resetWorkspaceMentionComposer(),
+  saveTaskComposerContinuity,
+});
+
 const agentInspectionView = createAgentInspectionView({
   escapeHtml,
   formatWorkspaceTimestamp,
@@ -307,6 +400,8 @@ const agentInspectionView = createAgentInspectionView({
   isActionLoading,
   getPlanning: () => state.planning,
   getGateDrafts: () => state.agentOrchestration?.gateDrafts || {},
+  getSteeringDraft: (taskId) => subagentSteeringController.getDrawerDraft(taskId),
+  getSteeringFeedback: (taskId) => subagentSteeringController.getDrawerFeedback(taskId),
 });
 
 const workspaceReviewView = createWorkspaceReviewView({
@@ -315,6 +410,8 @@ const workspaceReviewView = createWorkspaceReviewView({
   renderArtifactTablePreview,
   isActionLoading,
   isChangeSetUpdating: (changeSet) => Boolean(changeSet?.session_id && state.conversationStream && !state.conversationStream.completed && state.conversationStream.sessionId === changeSet.session_id),
+  getDiffViewMode: () => state.ui.diffViewMode || "unified",
+  getDiffWrap: () => Boolean(state.ui.diffWrap),
 });
 
 const NODE_TYPES = [
@@ -369,100 +466,9 @@ const DEFAULT_POLICY = {
 };
 
 const DEFAULT_REGISTRY_METADATA = {};
-const DEFAULT_PROVIDER_MAX_INPUT_TOKENS = 524288;
-const DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS = 65536;
-const DEFAULT_CONTEXT_COMPRESSION_THRESHOLD_PERCENT = 75;
-const DEFAULT_MAX_CONTINUATION_ROUNDS = 8;
-const DEFAULT_MAX_TOOL_ROUNDS = 32;
-const PROVIDER_CREDENTIAL_ENVS = {
-  codex: ["OPENAI_API_KEY", "CODEX_API_KEY"],
-  "claude-sdk": ["ANTHROPIC_API_KEY"],
-  glm: ["GLM_API_KEY", "ZAI_API_KEY", "ZHIPU_API_KEY"],
-  kimi: ["KIMI_API_KEY", "MOONSHOT_API_KEY"],
-};
-const PROVIDER_DEFAULTS = {
-  codex: {
-    label: "OpenAI Codex",
-    provider: "openai",
-    credentialEnv: "OPENAI_API_KEY",
-    modelPlaceholder: "gpt-5.3-codex",
-    endpointPlaceholder: "Default OpenAI endpoint",
-  },
-  "claude-sdk": {
-    label: "Anthropic Claude",
-    provider: "anthropic",
-    credentialEnv: "ANTHROPIC_API_KEY",
-    modelPlaceholder: "claude-sonnet-4-5",
-    endpointPlaceholder: "Default Anthropic endpoint",
-  },
-  glm: {
-    label: "GLM 5.2",
-    provider: "anthropic-compatible",
-    credentialEnv: "GLM_API_KEY",
-    modelPlaceholder: "glm-5.2",
-    endpointPlaceholder: "https://provider.example/anthropic",
-  },
-  kimi: {
-    label: "Kimi",
-    provider: "moonshot",
-    credentialEnv: "KIMI_API_KEY",
-    modelPlaceholder: "kimi-k3",
-    endpointPlaceholder: "https://api.moonshot.cn/v1",
-  },
-};
-const AGENT_RUNTIMES = Object.keys(PROVIDER_CREDENTIAL_ENVS);
-const PROVIDER_PROTOCOLS = {
-  "codex-appserver": "Codex App Server",
-  "anthropic-messages": "Anthropic Messages",
-  "openai-compatible": "OpenAI compatible",
-  "openai-responses": "OpenAI Responses",
-};
-const PROVIDER_PRESETS = {
-  openai: { label: "OpenAI", runtime: "codex", protocol: "codex-appserver", provider: "openai", model: "gpt-5.3-codex" },
-  anthropic: { label: "Anthropic", runtime: "claude-sdk", protocol: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5" },
-  glm: { label: "GLM", runtime: "glm", protocol: "anthropic-messages", provider: "anthropic-compatible", model: "glm-5.2" },
-  kimi: {
-    label: "Kimi K3 API",
-    runtime: "kimi",
-    protocol: "openai-compatible",
-    provider: "moonshot",
-    baseUrl: "https://api.moonshot.cn/v1",
-    model: "kimi-k3",
-  },
-  "kimi-coding": {
-    label: "Kimi Coding",
-    runtime: "kimi",
-    protocol: "openai-compatible",
-    provider: "moonshot-coding",
-    baseUrl: "https://api.kimi.com/coding/v1",
-    model: "k3",
-  },
-  custom: { label: "Custom", runtime: "codex", protocol: "openai-compatible", provider: "custom", model: "" },
-};
-
-function providerRuntimeLabel(runtime) {
-  return PROVIDER_DEFAULTS[runtime]?.label || runtime;
-}
 
 function renderProviderRuntimeOptions(selectedRuntime) {
-  return AGENT_RUNTIMES.map(
-    (runtime) => `<option value="${runtime}" ${selectedRuntime === runtime ? "selected" : ""}>${escapeHtml(providerRuntimeLabel(runtime))}</option>`,
-  ).join("");
-}
-
-const CREDENTIAL_ENV_LABELS = {
-  OPENAI_API_KEY: "OpenAI API key",
-  CODEX_API_KEY: "Codex API key",
-  ANTHROPIC_API_KEY: "Anthropic API key",
-  GLM_API_KEY: "GLM API key",
-  ZAI_API_KEY: "Z.AI API key",
-  ZHIPU_API_KEY: "Zhipu API key",
-  KIMI_API_KEY: "Kimi API key",
-  MOONSHOT_API_KEY: "Moonshot API key",
-};
-
-function credentialEnvLabel(name) {
-  return `${CREDENTIAL_ENV_LABELS[name] || "Credential"} / ${name}`;
+  return renderProviderRuntimeOptionsView(selectedRuntime, escapeHtml);
 }
 const DEFAULT_SKILL_SCHEMA = { type: "object" };
 const DEFAULT_SKILL_OUTPUT_CONTRACT = {};
@@ -476,6 +482,21 @@ const STUDIO_WORKSPACE_TREE_STORAGE = "my-mate.studio.workspace-tree-groups";
 const SESSION_WORKSPACE_CACHE_TTL_MS = 120_000;
 const desktopHost = globalThis.myMateDesktop || null;
 installRemoteAccessSettings(desktopHost);
+let diffCommentsState = createDiffCommentState();
+let codingToolbarState = createCodingToolbarState();
+let workspaceTerminalPanel = null;
+let imChannelsSettings = null;
+let computerUseSettings = null;
+function injectStudioComposerFeedback(feedback) {
+  if (!feedback) return;
+  const existing = String(state.planner?.intent || "").trim();
+  state.planner.intent = existing ? `${existing}\n\n${feedback}` : feedback;
+  state.workspaceReview.preview.open = false;
+  state.ui.taskWorkspaceChangeOpen = false;
+  state.activeNav = "orchestrator";
+  state.notice = "Added review feedback to the task composer.";
+  render();
+}
 // Conversation step verbs follow the user's own language. The rest of Studio
 // stays English for now, but a Chinese user must not read "Clicked @e7".
 const STUDIO_TIMELINE_LOCALE = typeof navigator !== "undefined" && /^zh/i.test(navigator.language || "") ? "zh" : "en";
@@ -572,6 +593,7 @@ function emptyAgentDefinitionDraft() {
     responsibility: "Own the delegated outcome and return evidence that it meets the acceptance criteria.",
     role: "worker",
     systemPrompt: "You are a reliable task agent. Complete the assigned objective, use only the capabilities available to you, and return verified results.",
+    executor: "default",
     routingMode: "inherit",
     connectionId: "",
     model: "",
@@ -654,6 +676,7 @@ function agentDefinitionDraftFromRecords(definition, version) {
     continuationRounds: version?.context_policy?.max_continuation_rounds ?? draft.continuationRounds,
     sandbox: version?.runtime_policy?.sandbox || draft.sandbox,
     timeoutSeconds: version?.runtime_policy?.timeout_seconds ?? draft.timeoutSeconds,
+    executor: version?.runtime_policy?.executor || "default",
     autonomyMode: version?.autonomy_ceiling || draft.autonomyMode,
     workspaceRead: version?.workspace_policy?.read !== false,
     workspaceWrite: version?.workspace_policy?.write === true,
@@ -898,6 +921,11 @@ const state = {
     services: [],
     runtimeStatus: null,
     runtimeBusy: false,
+    localAgents: null,
+    localCodexConnection: null,
+    localClaudeConnection: null,
+    localAgentsLoading: false,
+    localAgentsError: false,
     workspace: null,
     projects: [],
     listing: null,
@@ -1047,6 +1075,7 @@ const state = {
     conversationActionDetailsExpanded: {},
     conversationTurnExpanded: {},
     conversationStepExpanded: {},
+    conversationStepErrorExpanded: {},
     agentActivityExpanded: {},
     taskGuideGroupsExpanded: {},
     taskProgressTouched: false,
@@ -1056,6 +1085,8 @@ const state = {
     taskRailCollapsed: false,
     taskRailWidth: 420,
     taskRailExpanded: false,
+    diffViewMode: readDiffViewModePreference(),
+    diffWrap: readDiffWrapPreference(),
     studioSidebarWidth: clampStudioSidebarWidth(savedStudioSidebarWidth(), globalThis.innerWidth),
     taskContextExpanded: false,
     taskRuntimeExpanded: false,
@@ -1148,6 +1179,8 @@ installNoticeRouting(state, (...args) => pushStudioFeedback(...args));
 let pendingCommandPaletteFocus = null;
 let pendingSetupReturnFocus = null;
 let pendingWorkspaceFocus = null;
+let pendingBlockerTarget = null;
+let blockerFocusRestore = null;
 let pendingSessionInventoryScroll = false;
 let pendingWorkspaceFeedEntryKey = null;
 let taskWorkflowInspectionTrigger = null;
@@ -1739,9 +1772,7 @@ function emptyProcedureSkillDraft() {
 }
 
 function editorFromProviderConnection(connection) {
-  const preset = Object.entries(PROVIDER_PRESETS).find(([, item]) =>
-    item.runtime === connection.agent_runtime && item.provider === connection.provider
-  )?.[0] || "custom";
+  const preset = detectProviderPreset(connection);
   return {
     mode: "edit",
     connectionId: connection.connection_id,
@@ -2038,16 +2069,18 @@ function getProposalNodeDraft(node, index, overrides = state.planner.proposalOve
     override.outputContractText !== undefined
       ? override.outputContractText
       : prettyJson(config.output_contract || node.output_contract || {});
+  const agentId = override.agentId ?? (node.agent_selector?.agent_id || node.agent_id || node.agent_profile || "");
+  const pinnedRoute = (state.workspaceDetail?.conversation_actions || []).findLast((action) =>
+    action.tool_name === "agent_provision" && action.status === "succeeded" && action.result?.agent_id === agentId,
+  )?.result;
   return {
     key,
     id: key,
     name: node.name || node.node_name || key,
     type: node.kind || node.type || "agent_task",
     objectiveText: proposalStepObjective(node, config),
-    agentId:
-      override.agentId !== undefined
-        ? override.agentId
-        : node.agent_selector?.agent_id || node.agent_id || node.agent_profile || "",
+    agentId,
+    pinnedRoute,
     skillsText:
       override.skillsText !== undefined
         ? override.skillsText
@@ -3770,6 +3803,7 @@ function prepareWorkspaceSessionChange(nextSessionId) {
   if (file) file.open = true;
   state.browserPreview.menuOpen = false;
   workspaceReviewController.resetForTaskSwitch();
+  if (typeof subagentSteeringController !== "undefined") subagentSteeringController.resetForTaskSwitch();
   state.ui.workboardQuery = "";
   state.ui.workboardPage = 1;
 }
@@ -5656,128 +5690,18 @@ function renderExecutionInterventionComposer(detail) {
 }
 
 function renderExecutionQueuePanel(detail) {
-  const approvals = Array.isArray(detail?.pending_approvals) ? detail.pending_approvals : [];
-  const humanInputs = Array.isArray(detail?.pending_human_inputs)
-    ? detail.pending_human_inputs
-    : [];
-  const interventions = Array.isArray(detail?.interventions) ? detail.interventions : [];
-  const dagPatches = Array.isArray(detail?.dag_patches) ? detail.dag_patches : [];
-  const items = getExecutionQueueItems(detail);
-  const workspace = detail?.workspace_state || {};
-  const latestSubtask = workspace.latest_subtask || null;
-
-  return `
-    <section class="subpanel execution-queue-panel" data-workspace-focus="execution-queue">
-      <div class="subpanel-header">
-        <strong>Interventions & Gates</strong>
-        <span class="badge ${items.length ? "warn" : "neutral"}">${escapeHtml(String(items.length))}</span>
-      </div>
-      ${
-        latestSubtask
-          ? `
-            <div class="execution-queue-highlight">
-              <strong>${escapeHtml(latestSubtask.node_name || "Latest subtask")}</strong>
-              <span class="badge ${statusTone(latestSubtask.status || "pending")}">${escapeHtml(latestSubtask.status || "pending")}</span>
-              <small>${escapeHtml(latestSubtask.progress_message || "No progress detail yet.")}</small>
-            </div>
-          `
-          : ""
-      }
-      <div class="execution-queue-list">
-        ${approvals
-          .map((approval) => {
-            const approveLoading = isActionLoading("approval-approve", approval.approval_id);
-            const rejectLoading = isActionLoading("approval-reject", approval.approval_id);
-            return `
-              <div class="execution-queue-item">
-                <div class="execution-ledger-head">
-                  <strong>${escapeHtml(approval.summary || approval.approval_id || "Approval required")}</strong>
-                  <span class="badge ${statusTone(approval.status || "waiting_human")}">${escapeHtml(approval.status || "pending")}</span>
-                </div>
-                <p>${escapeHtml(approval.kind || "Human review")}</p>
-                <div class="orchestrator-actions execution-inline-actions">
-                  <button class="secondary" data-action="approve-approval" data-approval-id="${escapeHtml(approval.approval_id)}" ${approveLoading ? "disabled" : ""}>${approveLoading ? "Saving..." : approval.reconciliation_type ? "Allow retry" : "Approve"}</button>
-                  <button class="secondary danger-action" data-action="reject-approval" data-approval-id="${escapeHtml(approval.approval_id)}" ${rejectLoading ? "disabled" : ""}>${rejectLoading ? "Saving..." : approval.reconciliation_type ? "Record failure" : "Reject"}</button>
-                </div>
-              </div>
-            `;
-          })
-          .join("")}
-        ${humanInputs
-          .map((input) => {
-            const submitLoading = isActionLoading("human-input-submit", input.input_request_id);
-            return `
-              <div class="execution-queue-item">
-                <div class="execution-ledger-head">
-                  <strong>${escapeHtml(input.summary || input.input_request_id || "Human input required")}</strong>
-                  <span class="badge ${statusTone(input.status || "waiting_human")}">${escapeHtml(input.status || "pending")}</span>
-                </div>
-                <p>${escapeHtml(input.node_name || "Submit structured input to resume the waiting node.")}</p>
-                ${renderHumanInputSchemaForm(input)}
-                <div class="orchestrator-actions execution-inline-actions">
-                  <button class="secondary" data-action="submit-human-input" data-input-request-id="${escapeHtml(input.input_request_id)}" ${submitLoading ? "disabled" : ""}>${submitLoading ? "Submitting..." : "Submit input"}</button>
-                </div>
-              </div>
-            `;
-          })
-          .join("")}
-        ${dagPatches
-          .map((patch) => {
-            const confirmLoading = isActionLoading("patch-confirm", patch.patch_id);
-            const rejectLoading = isActionLoading("patch-reject", patch.patch_id);
-            const canConfirm =
-              patch.status !== "applied" &&
-              patch.status !== "applied_with_errors" &&
-              patch.status !== "rejected" &&
-              patch.status !== "unsupported" &&
-              patch.apply_supported;
-            const canReject =
-              patch.status !== "applied" &&
-              patch.status !== "applied_with_errors" &&
-              patch.status !== "rejected" &&
-              patch.status !== "unsupported";
-            return `
-              <div class="execution-queue-item">
-                <div class="execution-ledger-head">
-                  <strong>${escapeHtml(patch.summary || patch.patch_id || "Runtime patch")}</strong>
-                  <span class="badge ${statusTone(patch.status || "pending")}">${escapeHtml(patch.status || "proposed")}</span>
-                </div>
-                <p>${escapeHtml(patch.reason || "Patch proposal generated from a runtime intervention.")}</p>
-                ${renderPatchReviewSummary(patch)}
-                ${renderPatchOperationReview(patch)}
-                ${renderPatchOutcomeReview(patch)}
-                ${renderPatchTopologyComparison(patch)}
-                ${renderPatchGraphPreview(patch)}
-                <div class="orchestrator-actions execution-inline-actions">
-                  <button class="secondary" data-action="confirm-patch" data-patch-id="${escapeHtml(patch.patch_id)}" ${confirmLoading || !canConfirm ? "disabled" : ""}>${confirmLoading ? "Applying..." : "Confirm patch"}</button>
-                  <button class="secondary danger-action" data-action="reject-patch" data-patch-id="${escapeHtml(patch.patch_id)}" ${rejectLoading || !canReject ? "disabled" : ""}>${rejectLoading ? "Rejecting..." : "Reject patch"}</button>
-                </div>
-              </div>
-            `;
-          })
-          .join("")}
-        ${interventions
-          .map(
-            (intervention) => `
-              <div class="execution-queue-item">
-                <div class="execution-ledger-head">
-                  <strong>${escapeHtml(intervention.summary || intervention.intervention_id || "Intervention")}</strong>
-                  <span class="badge ${statusTone(intervention.status || "pending")}">${escapeHtml(intervention.status || "recorded")}</span>
-                </div>
-                <p>${escapeHtml(intervention.interpreted_intent || intervention.content || "Runtime guidance was recorded for the orchestrator.")}</p>
-                <small>${escapeHtml(intervention.kind || "guidance")}</small>
-              </div>
-            `,
-          )
-          .join("")}
-        ${
-          !approvals.length && !humanInputs.length && !dagPatches.length && !interventions.length && !items.length
-            ? '<p class="muted">No approvals, human inputs, interventions, or runtime patches are waiting.</p>'
-            : ""
-        }
-      </div>
-    </section>
-  `;
+  return renderExecutionQueuePanelView(detail, {
+    getExecutionQueueItems,
+    escapeHtml,
+    statusTone,
+    isActionLoading,
+    renderHumanInputSchemaForm,
+    renderPatchReviewSummary,
+    renderPatchOperationReview,
+    renderPatchOutcomeReview,
+    renderPatchTopologyComparison,
+    renderPatchGraphPreview,
+  });
 }
 
 function renderExecutionCockpit(detail) {
@@ -7359,7 +7283,7 @@ async function handleConversationSocketEvent(event, sourceSessionId = conversati
     return;
   }
   if (payload.type === "conversation.workspace_updated") {
-    scheduleConversationWorkspaceRefresh(eventSessionId);
+    scheduleConversationWorkspaceRefresh(eventSessionId, payload.proposal_status === "review_ready");
     return;
   }
   const pending = conversationSocketRequests.get(typeof payload.request_id === "string" ? payload.request_id : "");
@@ -7876,6 +7800,7 @@ function getWorkspaceRenderSignature(detail) {
     })),
     workflow_runs_summary: detail.workflow_runs_summary || null,
     agent_dag_retry: detail.agent_dag_retry || null,
+    agent_dag_partial_repair: detail.agent_dag_partial_repair || null,
     agent_dag_artifacts: detail.agent_dag_artifacts || [],
     agent_delegations: detail.agent_delegations || [],
     task_guide: detail.task_guide || [],
@@ -7987,6 +7912,7 @@ function applyWorkspaceSnapshot(snapshot) {
     workflow_runs: snapshot.workflow_runs ?? (preserveSessionState ? state.workspaceDetail?.workflow_runs || [] : []),
     workflow_runs_summary: snapshot.workflow_runs_summary ?? (preserveSessionState ? state.workspaceDetail?.workflow_runs_summary || null : null),
     agent_dag_retry: snapshot.agent_dag_retry === undefined && preserveSessionState ? state.workspaceDetail?.agent_dag_retry || null : snapshot.agent_dag_retry || null,
+    agent_dag_partial_repair: snapshot.agent_dag_partial_repair || null,
     agent_dag_gates: snapshot.agent_dag_gates ?? (preserveSessionState ? state.workspaceDetail?.agent_dag_gates || [] : []),
     agent_dag_artifacts: snapshot.agent_dag_artifacts ?? (preserveSessionState ? state.workspaceDetail?.agent_dag_artifacts || [] : []),
     agent_delegations: mergeAgentDelegationSnapshots(
@@ -8562,69 +8488,11 @@ function buildDraftPayload(editor = state.editor) {
 }
 
 function buildProviderConnectionPayload(editor = state.registryEditor.connection) {
-  const metadata = parseJsonObject(editor.metadataText);
-  if (!metadata.ok) return { ok: false, message: `Provider metadata: ${metadata.message}` };
-  const searchError = nativeWebSearchSettingsError(metadata.value, editor.protocol, editor.baseUrl);
-  if (searchError) return { ok: false, message: searchError };
-  if (!editor.name.trim()) return { ok: false, message: "Provider Connection name is required." };
-  if (!AGENT_RUNTIMES.includes(editor.agentRuntime)) {
-    return { ok: false, message: "Select a supported Agent Runtime." };
-  }
-  if (!PROVIDER_PROTOCOLS[editor.protocol]) {
-    return { ok: false, message: "Select a supported provider protocol." };
-  }
-  const models = [...new Set((editor.models || []).map((item) => item.trim()).filter(Boolean))];
-  if (!models.length) return { ok: false, message: "Add at least one model." };
-  const defaultModel = models.includes(editor.defaultModel) ? editor.defaultModel : models[0];
-  if (!(PROVIDER_CREDENTIAL_ENVS[editor.agentRuntime] || []).includes(editor.credentialEnv)) {
-    return { ok: false, message: "Select a credential environment variable allowed for this runtime." };
-  }
-  if (!Number.isInteger(editor.maxInputTokens) || editor.maxInputTokens < 4096 || editor.maxInputTokens > 1048576) {
-    return { ok: false, message: "Maximum input tokens must be an integer between 4,096 and 1,048,576." };
-  }
-  if (!Number.isInteger(editor.maxOutputTokens) || editor.maxOutputTokens < 1024 || editor.maxOutputTokens > 131072) {
-    return { ok: false, message: "Maximum output tokens must be an integer between 1,024 and 131,072." };
-  }
-  if (!Number.isInteger(editor.contextCompressionThresholdPercent) || editor.contextCompressionThresholdPercent < 50 || editor.contextCompressionThresholdPercent > 95) {
-    return { ok: false, message: "Compression threshold must be an integer between 50 and 95 percent." };
-  }
-  if (!Number.isInteger(editor.maxContinuationRounds) || editor.maxContinuationRounds < 0 || editor.maxContinuationRounds > 32) {
-    return { ok: false, message: "Continuation rounds must be an integer between 0 and 32." };
-  }
-  if (!Number.isInteger(editor.maxToolRounds) || editor.maxToolRounds < 1 || editor.maxToolRounds > 128) {
-    return { ok: false, message: "Tool rounds must be an integer between 1 and 128." };
-  }
-  if ((editor.agentRuntime === "glm" || editor.agentRuntime === "kimi" || editor.preset === "custom") && !editor.baseUrl.trim()) {
-    return { ok: false, message: "This provider requires an endpoint." };
-  }
-  if (editor.credentialSource === "managed" && !editor.credentialConfigured && !editor.apiKey.trim()) {
-    return { ok: false, message: "API key is required." };
-  }
-
-  return {
-    ok: true,
-    payload: {
-      connection_id: editor.connectionId.trim() || slugify(editor.name),
-      name: editor.name.trim(),
-      agent_runtime: editor.agentRuntime,
-      provider: editor.provider.trim() || PROVIDER_DEFAULTS[editor.agentRuntime]?.provider || editor.agentRuntime,
-      protocol: editor.protocol,
-      base_url: editor.baseUrl.trim() || null,
-      models,
-      default_model: defaultModel || null,
-      max_input_tokens: editor.maxInputTokens,
-      max_output_tokens: editor.maxOutputTokens,
-      context_compression_enabled: editor.contextCompressionEnabled,
-      context_compression_threshold_percent: editor.contextCompressionThresholdPercent,
-      max_continuation_rounds: editor.maxContinuationRounds,
-      max_tool_rounds: editor.maxToolRounds,
-      credential_source: editor.credentialSource,
-      credential_env: editor.credentialEnv,
-      ...(editor.apiKey.trim() ? { api_key: editor.apiKey.trim() } : {}),
-      status: editor.status === "disabled" ? "disabled" : "active",
-      metadata: metadata.value,
-    },
-  };
+  return buildProviderConnectionPayloadModel(editor, {
+    parseJsonObject,
+    nativeWebSearchSettingsError,
+    slugify,
+  });
 }
 
 function buildMcpServerPayload(editor = state.registryEditor.mcpServer) {
@@ -8789,6 +8657,12 @@ function visibleProviderConnections() {
   return state.providerConnections.filter((connection) => showsRecord(isTestFixtureConnection, connection));
 }
 
+function agentEditorConnections(executor) {
+  const local = getConversationTargets().filter(({ connection }) => connection.metadata?.desktop_local === true);
+  const connections = [...state.providerConnections, ...local.map(({ connection }) => connection)];
+  return executor === "deepseek-harness" ? deepSeekHarnessConnections(connections) : connections;
+}
+
 function visibleActiveAgents() {
   return state.agentDefinitions.filter((agent) => agent.status === "active" && showsRecord(isTestFixtureAgent, agent));
 }
@@ -8847,7 +8721,7 @@ function openStudioSetup(tab = "model", shouldRender = true, refreshRegistry = t
 function maybeOpenStudioSetup() {
   if (state.setup.initialized) return;
   state.setup.initialized = true;
-  if (!state.providerConnections.length && !state.setup.dismissed) {
+  if (!state.providerConnections.length && !state.desktop.localCodexConnection && !state.desktop.localClaudeConnection && !state.setup.dismissed) {
     openStudioSetup("model", false, false);
   }
 }
@@ -8875,6 +8749,8 @@ async function loadRegistry(shouldRender = true) {
       desktopHost?.mcp?.control?.({ action: "status" }).catch(() => null) || Promise.resolve(null),
     ]);
     state.providerConnections = connections.items || [];
+    state.desktop.localCodexConnection = desktopHost ? connections.desktop_local_codex || null : null;
+    state.desktop.localClaudeConnection = desktopHost ? connections.desktop_local_claude || null : null;
     state.agentDefinitions = agents.items || [];
     state.agentVersions = agents.versions || [];
     state.agentDeployments = agents.deployments || [];
@@ -9145,7 +9021,7 @@ async function createAgentFromEditor() {
           skill_policy: agentSkillPolicy(draft),
           memory_policy: { enabled: draft.memoryEnabled, automatic_recall: draft.automaticRecall, write_mode: draft.memoryWriteMode },
           context_policy: { compression_enabled: draft.compressionEnabled, compression_threshold_percent: Number(draft.compressionThreshold), max_continuation_rounds: Number(draft.continuationRounds) },
-          runtime_policy: { runtime: "native", sandbox: draft.sandbox, timeout_seconds: Number(draft.timeoutSeconds) },
+          runtime_policy: { runtime: "native", executor: draft.executor || "default", sandbox: draft.sandbox, timeout_seconds: Number(draft.timeoutSeconds) },
           workspace_policy: { read: draft.workspaceRead, write: draft.workspaceWrite, allowed_project_ids: [], read_globs: parseCsv(draft.workspaceReadGlobs), write_globs: parseCsv(draft.workspaceWriteGlobs), deny_globs: parseCsv(draft.workspaceDenyGlobs) },
           autonomy_ceiling: draft.autonomyMode,
         },
@@ -9172,7 +9048,7 @@ async function createAgentFromEditor() {
         skill_policy: agentSkillPolicy(draft),
         memory_policy: { enabled: draft.memoryEnabled, automatic_recall: draft.automaticRecall, write_mode: draft.memoryWriteMode },
         context_policy: { compression_enabled: draft.compressionEnabled, compression_threshold_percent: Number(draft.compressionThreshold), max_continuation_rounds: Number(draft.continuationRounds) },
-        runtime_policy: { runtime: "native", sandbox: draft.sandbox, timeout_seconds: Number(draft.timeoutSeconds) },
+        runtime_policy: { runtime: "native", executor: draft.executor || "default", sandbox: draft.sandbox, timeout_seconds: Number(draft.timeoutSeconds) },
         workspace_policy: { read: draft.workspaceRead, write: draft.workspaceWrite, allowed_project_ids: [], read_globs: parseCsv(draft.workspaceReadGlobs), write_globs: parseCsv(draft.workspaceWriteGlobs), deny_globs: parseCsv(draft.workspaceDenyGlobs) },
         autonomy_ceiling: draft.autonomyMode,
       },
@@ -9437,6 +9313,66 @@ async function applyAgentDagAction(dagId, action) {
     state.agentOrchestration.saving = false;
     render();
   }
+}
+
+async function continuePartialTaskAgentDag(dagId) {
+  const detail = state.workspaceDetail;
+  const sessionId = detail?.session?.session_id;
+  if (!sessionId || detail?.agent_dag?.dag_id !== dagId || !detail.agent_dag_partial_repair) return;
+  const action = "task-agent-dag-partial-repair";
+  if (isActionLoading(action, dagId)) return;
+  setActionLoading(action, dagId, true);
+  state.error = null;
+  render();
+  try {
+    await request(`/api/agent-dags/${encodeURIComponent(dagId)}/continue-partial`, { method: "POST", body: "{}" });
+    state.notice = "Updating the partial delivery. The previous report remains in the conversation.";
+    await loadSessionWorkspace(sessionId, false, { requiresSelectedSession: true, forceFresh: true });
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    setActionLoading(action, dagId, false);
+    render();
+  }
+}
+
+async function publishReviewedTaskPullRequest() {
+  const preview = state.workspaceReview.preview;
+  const changeSetId = preview?.changeSetId;
+  const reviewDigest = preview?.detail?.review_digest;
+  const capabilityId = state.desktop.workspace?.capabilityId;
+  const sessionId = state.selectedSessionId;
+  if (!changeSetId || !reviewDigest || !capabilityId || !desktopHost?.workspace?.publishPullRequest ||
+    isActionLoading("task-pull-request", changeSetId)) return;
+  setActionLoading("task-pull-request", changeSetId, true);
+  state.error = null;
+  render();
+  try {
+    const result = await desktopHost.workspace.publishPullRequest({ capabilityId, changeSetId, reviewDigest });
+    if (result?.cancelled !== true) {
+      if (state.selectedSessionId === sessionId) {
+        workspaceReviewController.closeDiffPreview({ shouldRender: false });
+        await loadSessionWorkspace(sessionId, false, { requiresSelectedSession: true, forceFresh: true });
+      }
+      state.notice = "Pull request created. Open it from Task outputs.";
+    }
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    setActionLoading("task-pull-request", changeSetId, false);
+    render();
+  }
+}
+
+function taskPullRequestReviewCommands(changeSet) {
+  if (!changeSet?.node_run_id) return [];
+  return (state.workspaceDetail?.conversation_actions || [])
+    .filter(action => action.tool_name === "workspace_run_command" && action.result?.transaction_id === changeSet.node_run_id)
+    .slice(-8)
+    .map(action => ({
+      label: typeof action.result?.command === "string" ? action.result.command.split(/\s+/u).at(0) || "Workspace command" : "Workspace command",
+      status: Number.isInteger(action.result?.exit_code) ? `Exit code ${action.result.exit_code}` : action.status,
+    }));
 }
 
 async function retryTaskAgentDag() {
@@ -10436,6 +10372,12 @@ async function hydrateSessionWorkspaceSecondary({
   shouldRender,
   retryMissingProposal,
 }) {
+  const proposalHydration = loadSessionDagProposals(sessionId, false, loadSeq, { signal, retryWhenEmpty: retryMissingProposal })
+    .then((proposal) => {
+      if (proposal && !signal.aborted && loadSeq === workspaceLoadSeq && getWorkspaceSessionId(state.workspaceDetail) === sessionId) {
+        renderTaskWorkspaceSurface();
+      }
+    });
   const [routeCompare, runtimeTrace, runtimeScorecards, runtimeEvaluations, _dagProposals, memoryRecommendations, memoryOverlays, memoryContexts] = await Promise.all([
     request(`/api/sessions/${encodeURIComponent(sessionId)}/compare`, { signal }).catch(() => null),
     activeRunId
@@ -10447,7 +10389,7 @@ async function hydrateSessionWorkspaceSecondary({
     activeRunId
       ? request(`/api/runs/${encodeURIComponent(activeRunId)}/evaluations`, { signal }).catch(() => ({ items: [] }))
       : Promise.resolve({ items: [] }),
-    loadSessionDagProposals(sessionId, false, loadSeq, { signal, retryWhenEmpty: retryMissingProposal }),
+    proposalHydration,
     request(`/api/sessions/${encodeURIComponent(sessionId)}/memory-recommendations`, { signal }).catch(() => null),
     request(`/api/sessions/${encodeURIComponent(sessionId)}/memory-overlay`, { signal }).catch(() => null),
     request(`/api/sessions/${encodeURIComponent(sessionId)}/memory-contexts`, { signal }).catch(() => null),
@@ -10964,19 +10906,25 @@ const taskComposerController = createTaskComposerController({
 
 async function loadWorkspaceData(nextSelectedId = state.selectedId) {
   const initialSessionId = state.selectedSessionId;
+  const bootSelectionGeneration = workspaceSelectionGeneration;
   const startBaseLoads = () => {
     const loads = [
       loadTemplates(nextSelectedId),
       loadRegistry(false),
       loadGovernance(false),
       loadRuntimeSummary(false),
-      loadDashboardSummary(false),
       loadInbox(false),
       loadMemorySettings(false),
       // The Task tree is the primary Desktop navigation surface. Render it as
       // soon as its own request settles instead of waiting on unrelated data.
       loadWorkspaceTaskInventory(true),
     ];
+    // Dashboard summary performs a multi-second analytics aggregation across
+    // historical runs; defer it until the user actually opens Dashboard/System
+    // so Tasks boot and clicking into a session stay responsive.
+    if (["dashboard", "operations"].includes(state.activeNav)) {
+      loads.push(loadDashboardSummary(false));
+    }
     if (state.activeNav === "memory") loads.push(loadMemoryStatus(false));
     if (state.activeNav === "scheduled") loads.push(loadSchedules(false));
     return loads;
@@ -10998,12 +10946,19 @@ async function loadWorkspaceData(nextSelectedId = state.selectedId) {
   }
 
   const baseLoads = startBaseLoads();
-  await Promise.all([
-    ...baseLoads,
+  await Promise.all(baseLoads);
+  // Hydrate secondary inventory lists in the background after the primary
+  // task tree is interactive so clicking a session is never queued behind them.
+  void Promise.all([
     loadMissions(false),
     loadSessions(false),
-  ]);
-  if (state.selectedSessionId) {
+  ]).then(() => render());
+  if (
+    state.selectedSessionId &&
+    workspaceSelectionGeneration === bootSelectionGeneration &&
+    getWorkspaceSessionId(state.workspaceDetail) !== state.selectedSessionId &&
+    state.workspaceLoadingSessionId !== state.selectedSessionId
+  ) {
     await loadSessionWorkspace(state.selectedSessionId, false);
   }
   queueRestoredWorkspaceFocusFromLocation();
@@ -12216,6 +12171,7 @@ function setDesktopWorkspace(workspace) {
 
 async function initializeDesktopHost() {
   if (!desktopHost) return;
+  void refreshDesktopLocalAgents();
   desktopHost.preview?.onEvent?.((payload) => {
     const result = payload?.state;
     if (!result || result.preview_session_id !== state.browserPreview.previewSessionId) return;
@@ -12270,6 +12226,21 @@ async function initializeDesktopHost() {
   } finally {
     state.desktop.loading = false;
     render();
+  }
+}
+
+async function refreshDesktopLocalAgents() {
+  if (!desktopHost?.discoverLocalAgents || state.desktop.localAgentsLoading) return;
+  state.desktop.localAgentsLoading = true;
+  state.desktop.localAgentsError = false;
+  if (state.activeNav === "registry") render();
+  try {
+    state.desktop.localAgents = await desktopHost.discoverLocalAgents();
+  } catch {
+    state.desktop.localAgentsError = true;
+  } finally {
+    state.desktop.localAgentsLoading = false;
+    if (state.activeNav === "registry" || state.desktop.localCodexConnection || state.desktop.localClaudeConnection) render();
   }
 }
 
@@ -13345,13 +13316,25 @@ async function sendOrchestratorMessage(mode = "follow_up") {
   const childSession = state.workspaceDetail?.session;
   if (childSession?.metadata?.subagent === true && typeof childSession.metadata.agent_dag_id === "string" && typeof childSession.metadata.agent_task_id === "string") {
     await submitSubagentInstruction(state, childSession, content, { request, workspaceMentionFiles,
+      clearWorkspaceMentions: () => resetWorkspaceMentionComposer(),
       isActionLoading, setActionLoading, renderTaskWorkspaceSurface, saveTaskComposerContinuity });
+    return;
+  }
+
+  if (typeof subagentSteeringController !== "undefined" && await subagentSteeringController.submitFromMainComposer(content)) {
     return;
   }
 
   const conversationTarget = getSelectedConversationTarget();
   if (!conversationTarget) {
     state.planner.error = "Choose or verify a conversation model in Settings first.";
+    render();
+    return;
+  }
+  const desktopCodex = conversationTarget.connection.metadata?.desktop_local === true;
+  if (desktopCodex && (state.pendingConversationFiles?.length || workspaceMentionFiles().length ||
+    state.planner.templateLocked || ["workflow", "template"].includes(state.planner.executionRouteMode))) {
+    state.planner.error = "Local Codex accepts text in Direct mode. Choose Direct and send without files, or select a tool-capable model.";
     render();
     return;
   }
@@ -13362,7 +13345,7 @@ async function sendOrchestratorMessage(mode = "follow_up") {
       renderTaskWorkspaceSurface();
       return;
     }
-    enqueueConversationMessage(content, steeringTarget(activeConversationForSelectedSession(), conversationTarget, mode), mode);
+    enqueueConversationMessage(decorateMessageWithWorktreeDirective(content, codingToolbarState), steeringTarget(activeConversationForSelectedSession(), conversationTarget, mode), mode);
     state.planner.intent = "";
     saveTaskComposerContinuity();
     renderTaskWorkspaceSurface();
@@ -13449,10 +13432,11 @@ async function sendOrchestratorMessage(mode = "follow_up") {
   // Sent text must not come back via the snapshot or a late "change" (U-14).
   for (const field of globalThis.document?.querySelectorAll?.('textarea[data-field="planner.intent"]') || []) field.value = "";
   saveTaskComposerContinuity(sessionId || "");
+  const outgoingContent = decorateMessageWithWorktreeDirective(content, codingToolbarState);
   state.conversationStream = {
     requestId,
     sessionId: sessionId || "",
-    userText: content,
+    userText: outgoingContent,
     text: "",
     providerConnectionId: conversationTarget.connection.connection_id,
     model: conversationTarget.model,
@@ -13469,14 +13453,14 @@ async function sendOrchestratorMessage(mode = "follow_up") {
   try {
     if (!sessionId) {
       const payload = {
-        initial_message: content,
+        initial_message: outgoingContent,
         created_by: "studio-orchestrator",
         provider_connection_id: conversationTarget.connection.connection_id,
         model: conversationTarget.model,
         defer_conversation_reply: true,
         autonomy_mode: state.product.autonomyMode,
         execution_route: taskExecutionRouteRequest(
-          selectedTemplateId ? "template" : state.planner.executionRouteMode || "auto",
+          desktopCodex ? "direct" : selectedTemplateId ? "template" : state.planner.executionRouteMode || "auto",
           selectedTemplateId || null,
           selectedTemplateId || state.planner.executionRouteMode === "workflow" ? "user" : "default",
         ),
@@ -13565,7 +13549,7 @@ async function sendOrchestratorMessage(mode = "follow_up") {
     // before the user has reviewed it. Later conversation turns still run.
     if (!preparedTemplateProposal) await sendConversationSocketTurn(sessionId, {
       request_id: requestId,
-      ...(resumeLatestUser ? { resume_latest_user: true } : { content }),
+      ...(resumeLatestUser ? { resume_latest_user: true } : { content: outgoingContent }),
       provider_connection_id: conversationTarget.connection.connection_id,
       model: conversationTarget.model,
     }, {
@@ -13786,6 +13770,22 @@ async function reviewTaskConversation() {
   }
   state.ui.taskConversationExpanded = true;
   pendingWorkspaceFocus = "task-conversation";
+  pendingBlockerTarget = null;
+  const detail = state.workspaceDetail;
+  const sessionId = detail?.session?.session_id || state.selectedSessionId || "";
+  const stream = state.conversationStream?.sessionId === sessionId ? state.conversationStream : null;
+  const projection = conversationTimelineProjection({
+    messages: getVisibleOrchestratorMessages(detail?.messages || []),
+    conversationActions: detail?.conversation_actions || [],
+    stream,
+  });
+  const target = selectConversationBlockerTarget([...projection.orphanTurns, ...projection.turns, projection.liveTurn].filter(Boolean));
+  if (target) {
+    state.ui.conversationTurnExpanded[target.turnKey] = true;
+    pendingBlockerTarget = target;
+  } else if (selectConversationBlockerTarget([], { notice: !!document.querySelector("aside.conversation-completion-notice") })) {
+    pendingBlockerTarget = { type: "notice" };
+  }
   render();
 }
 
@@ -14084,7 +14084,7 @@ function getTaskInventoryLabels(mission) {
     receiptGate,
     awaitingReply: mission?.metadata?.awaiting_user_reply === true || mission?.awaiting_user_reply === true,
     changesReady: mission?.workspace_change_review_pending === true || mission?.metadata?.latest_orchestrator_intent === "workspace_change_review",
-  }, state.workspaceDetail));
+  }, state.workspaceDetail), state.workspaceDetail?.session?.session_id === mission?.session_id ? state.workspaceDetail : mission);
   const statusPresentation = status.key === "paused"
     ? { running: false, tone: status.tone }
     : inventoryStatusPresentation(status.key === "in_progress" ? "running" : persistedStatus, mission?.session_id, status.tone);
@@ -14107,7 +14107,7 @@ function getSessionInventoryLabels(session) {
     receiptGate,
     awaitingReply: session?.metadata?.awaiting_user_reply === true,
     changesReady: session?.workspace_change_review_pending === true || session?.metadata?.latest_orchestrator_intent === "workspace_change_review",
-  }, state.workspaceDetail));
+  }, state.workspaceDetail), state.workspaceDetail?.session?.session_id === session.session_id ? state.workspaceDetail : session);
   const subtitle = session.archived ? `Archived / ${status.label}` : status.label;
   const statusPresentation = status.key === "paused"
     ? { running: false, tone: status.tone }
@@ -14117,6 +14117,17 @@ function getSessionInventoryLabels(session) {
 
 function getActiveSessionInventoryItems() {
   return state.activeNav === "sessions" ? state.sessions : state.missions;
+}
+
+function tasksNeedingAttention(items) {
+  return items.filter(item => !item.archived && !item.hidden &&
+    ["needs_decision", "waiting_reply", "changes_ready", "partial_delivery", "paused"].includes(getTaskInventoryLabels(item).statusKey));
+}
+
+function renderSidebarTaskAttention(items) {
+  const tasks = tasksNeedingAttention(items);
+  if (!tasks.length) return "";
+  return `<section class="workspace-tree-project" aria-label="Tasks needing attention"><div class="workspace-unassigned-heading"><strong>Needs attention</strong><small>${tasks.length}</small></div><div class="workspace-task-children">${tasks.slice(0, 5).map(renderWorkspaceTaskItem).join("")}</div></section>`;
 }
 
 function switchDesktopNav(nav) {
@@ -14324,188 +14335,119 @@ function commandSearchText(item) {
 }
 
 function buildCommandPaletteItems() {
-  const selected = getSelectedSessionInventoryItem();
-  const selectedLabels = selected?.mission_projection || selected?.mission_snapshot || selected?.mission_spec
-    ? getMissionInventoryLabels(selected)
-    : selected
-      ? getSessionInventoryLabels(selected)
-      : null;
-  const items = [
-    {
-      key: "nav:orchestrator",
-      group: "Navigate",
-      title: "Go to Orchestrator",
-      subtitle: "Chat-first mission steering",
-      keywords: ["studio v2", "orchestrator", "dag", "subagent", "model"],
-      run: () => switchDesktopNav("orchestrator"),
+  return buildCommandPaletteItemsModel({
+    state,
+    getSelectedSessionInventoryItem,
+    getMissionInventoryLabels,
+    getSessionInventoryLabels,
+    switchDesktopNav,
+    loadRuntimeSummary,
+    loadDashboardSummary,
+    loadRegistry,
+    loadWorkspaceData,
+    openWorkspaceFocusPanel,
+    openSessionFromCommand,
+    openTaskActivityRail,
+    focusTaskGate: () => {
+      openTaskActivityRail("task");
+      pendingWorkspaceFocus = "task-gate";
+      applyPendingWorkspaceFocus();
     },
-    {
-      key: "nav:missions",
-      group: "Navigate",
-      title: "Go to Missions",
-      subtitle: "Mission workspace inventory",
-      keywords: ["workspace", "mission"],
-      run: () => switchDesktopNav("missions"),
-    },
-    {
-      key: "nav:sessions",
-      group: "Navigate",
-      title: "Go to Sessions",
-      subtitle: "Session inventory and archived work",
-      keywords: ["session", "inventory"],
-      run: () => switchDesktopNav("sessions"),
-    },
-    {
-      key: "nav:dashboard",
-      group: "Navigate",
-      title: "Go to Dashboard",
-      subtitle: "Unified runtime dashboard and operator backlog",
-      keywords: ["dashboard", "observability", "runtime", "backlog", "health"],
-      run: async () => {
-        state.activeNav = "dashboard";
-        await Promise.all([loadRuntimeSummary(false), loadDashboardSummary(false)]);
-        render();
+    extraItems: [
+      {
+        key: "workspace:terminal",
+        group: "Workspace",
+        title: "Toggle Workspace Terminal",
+        subtitle: "Open interactive sandboxed terminal for the active task (Ctrl/Cmd+J)",
+        keywords: ["terminal", "shell", "console", "bash", "cli", "ctrl+j"],
+        run: () => workspaceTerminalPanel?.toggle?.(),
       },
-    },
-    {
-      key: "nav:templates",
-      group: "Navigate",
-      title: "Go to Templates",
-      subtitle: "Template authoring workspace",
-      keywords: ["template", "dag", "planner"],
-      run: () => switchDesktopNav("templates"),
-    },
-    {
-      key: "nav:agents",
-      group: "Navigate",
-      title: "Go to Subagents",
-      subtitle: "Hosted subagent bindings and runtime intent",
-      keywords: ["agent", "subagent", "workflow", "delegation"],
-      run: async () => {
-        state.activeNav = "agents";
-        await loadRuntimeSummary(false);
-        render();
+      {
+        key: "workspace:toggle-rail",
+        group: "Workspace",
+        title: "Toggle Task Activity Panel",
+        subtitle: "Expand or collapse the right-side Task inspector rail (Ctrl/Cmd+.)",
+        keywords: ["panel", "rail", "inspector", "activity", "steps", "outputs"],
+        run: () => {
+          if (taskRailIsCollapsed(state.workspaceDetail)) openTaskActivityRail(state.ui.taskRailTab || "task");
+          else minimizeTaskActivityRail();
+        },
       },
-    },
-    {
-      key: "nav:registry",
-      group: "Navigate",
-      title: "Go to Registry",
-      subtitle: "Agent profiles and skills",
-      keywords: ["skill", "profile"],
-      run: async () => {
-        state.activeNav = "registry";
-        await loadRegistry(false);
-        render();
+      {
+        key: "appearance:dark",
+        group: "Appearance",
+        title: "Theme: Switch to Dark Mode",
+        subtitle: "Carbon Dark engineering palette",
+        keywords: ["theme", "dark", "night", "appearance", "color"],
+        run: () => {
+          setColorSchemePreference("dark");
+          syncThemeSwitcherDom();
+        },
       },
-    },
-    {
-      key: "nav:settings",
-      group: "Navigate",
-      title: "Go to Settings",
-      subtitle: "Runtime and planner ownership",
-      keywords: ["runtime", "planner"],
-      run: async () => {
-        state.activeNav = "settings";
-        await loadRuntimeSummary(false);
-        render();
+      {
+        key: "appearance:light",
+        group: "Appearance",
+        title: "Theme: Switch to Light Mode",
+        subtitle: "Crisp Paper Light palette",
+        keywords: ["theme", "light", "day", "appearance", "color"],
+        run: () => {
+          setColorSchemePreference("light");
+          syncThemeSwitcherDom();
+        },
       },
-    },
-    {
-      key: "workspace:compare",
-      group: "Workspace",
-      title: "Open Plan Compare",
-      subtitle: selectedLabels ? selectedLabels.title : "Select a mission or session first",
-      keywords: ["diff", "compare", "route", "version"],
-      run: () => openWorkspaceFocusPanel("compare"),
-    },
-    {
-      key: "workspace:graph",
-      group: "Workspace",
-      title: "Open Runtime Graph",
-      subtitle: selectedLabels ? selectedLabels.title : "Select a mission or session first",
-      keywords: ["graph", "runtime", "run"],
-      run: () => openWorkspaceFocusPanel("graph"),
-    },
-    {
-      key: "refresh:workspace",
-      group: "Refresh",
-      title: "Refresh Workspace",
-      subtitle: "Templates, registry, missions, sessions, runtime",
-      keywords: ["sync", "reload"],
-      run: async () => {
-        await loadWorkspaceData();
-        state.notice = "Workspace refreshed.";
-        render();
+      {
+        key: "appearance:system",
+        group: "Appearance",
+        title: "Theme: Follow System Appearance",
+        subtitle: "Automatically match OS light/dark setting (Ctrl/Cmd+Shift+L)",
+        keywords: ["theme", "system", "auto", "appearance", "color"],
+        run: () => {
+          setColorSchemePreference("system");
+          syncThemeSwitcherDom();
+        },
       },
-    },
-    {
-      key: "refresh:runtime",
-      group: "Refresh",
-      title: "Refresh Runtime",
-      subtitle: "Runtime health and agent hosting summary",
-      keywords: ["agents", "health", "reload"],
-      run: async () => {
-        await loadRuntimeSummary(false);
-        state.notice = "Runtime summary refreshed.";
-        render();
+      {
+        key: "appearance:locale",
+        group: "Appearance",
+        title: "Language: Switch Chinese / English (切换中英文)",
+        subtitle: "Toggle interface language between Simplified Chinese and English",
+        keywords: ["language", "locale", "chinese", "english", "zh", "en", "中文", "英文", "语言"],
+        run: () => {
+          toggleHarnessLocale();
+          render();
+        },
       },
-    },
-    {
-      key: "refresh:dashboard",
-      group: "Refresh",
-      title: "Refresh Dashboard",
-      subtitle: "Dashboard summary and runtime posture",
-      keywords: ["dashboard", "summary", "reload"],
-      run: async () => {
-        await Promise.all([loadRuntimeSummary(false), loadDashboardSummary(false)]);
-        state.notice = "Dashboard refreshed.";
-        render();
+      {
+        key: "settings:im-channels",
+        group: "Settings",
+        title: "Manage IM Channels (Feishu / WeCom)",
+        subtitle: "Configure Feishu and WeCom bot pairing and approval cards",
+        keywords: ["im", "feishu", "wecom", "lark", "wechat", "chat"],
+        run: () => {
+          imChannelsSettings?.open?.();
+        },
       },
-    },
-  ];
-
-  for (const mission of state.missions) {
-    const labels = getMissionInventoryLabels(mission);
-    items.push({
-      key: `mission:${mission.session_id}`,
-      group: "Mission",
-      title: labels.title,
-      subtitle: labels.subtitle,
-      keywords: [mission.session_id, mission.status, mission.title],
-      run: () => openSessionFromCommand("missions", mission.session_id),
-    });
-  }
-
-  for (const session of state.sessions) {
-    const labels = getSessionInventoryLabels(session);
-    items.push({
-      key: `session:${session.session_id}`,
-      group: "Session",
-      title: labels.title,
-      subtitle: labels.subtitle,
-      keywords: [session.session_id, session.status, session.workspace_state?.stage],
-      run: () => openSessionFromCommand("sessions", session.session_id),
-    });
-  }
-
-  return items;
-}
-
-function getFilteredCommandPaletteItems() {
-  const query = state.commandPaletteQuery.trim().toLowerCase();
-  const items = buildCommandPaletteItems();
-  if (!query) return items;
-  const terms = query.split(/\s+/g).filter(Boolean);
-  return items.filter((item) => {
-    const text = commandSearchText(item);
-    return terms.every((term) => text.includes(term));
+      {
+        key: "settings:computer-use",
+        group: "Settings",
+        title: "Manage Computer Use (Native)",
+        subtitle: "Configure Zero-Python agent-desktop consent, readiness, and session locks",
+        keywords: ["computer", "use", "desktop", "agent-desktop", "gui", "automation"],
+        run: () => {
+          computerUseSettings?.open?.();
+        },
+      },
+    ],
+    render,
   });
 }
 
+function getFilteredCommandPaletteItems() {
+  return filterCommandPaletteItems(buildCommandPaletteItems(), state.commandPaletteQuery, commandSearchText);
+}
+
 function getCommandPaletteSelectedIndex(items) {
-  if (!items.length) return 0;
-  return Math.min(Math.max(state.commandPaletteIndex, 0), items.length - 1);
+  return resolveCommandPaletteSelectedIndex(items, state.commandPaletteIndex);
 }
 
 function moveCommandPaletteSelection(offset) {
@@ -14711,7 +14653,41 @@ function applyPendingWorkspaceFocus() {
   if (!pendingWorkspaceFocus) return;
   const focus = pendingWorkspaceFocus;
   pendingWorkspaceFocus = null;
+  const blocker = focus === "task-conversation" ? pendingBlockerTarget : null;
+  pendingBlockerTarget = null;
   window.setTimeout(() => {
+    if (blocker?.type === "notice") {
+      const notice = [...document.querySelectorAll("aside.conversation-completion-notice")].pop();
+      if (notice) {
+        notice.setAttribute("tabindex", "-1");
+        notice.scrollIntoView({ block: "center", behavior: "instant" });
+        notice.focus({ preventScroll: true });
+        notice.classList.add("workspace-focus-highlight");
+        window.setTimeout(() => notice.classList.remove("workspace-focus-highlight"), 1200);
+        return;
+      }
+    }
+    if (blocker?.type === "failed-turn") {
+      const escape = (value) => CSS.escape(String(value));
+      const turnEl = document.querySelector(`details[data-conversation-turn-key="${escape(blocker.turnKey)}"]`);
+      const stepEl = blocker.stepKeys
+        .map((key) => document.querySelector(`details[data-conversation-step-key="${escape(key)}"]`))
+        .find(Boolean);
+      const anchor = stepEl?.closest("article.conversation-turn-step") || stepEl || turnEl;
+      if (turnEl && anchor) {
+        if (!turnEl.open) turnEl.open = true;
+
+        // A step with a long error can exceed the viewport: show its start rather than its middle.
+        anchor.scrollIntoView({ block: anchor.getBoundingClientRect().height > window.innerHeight * 0.8 ? "start" : "center", behavior: "instant" });
+        const focusTarget = stepEl?.querySelector("summary") || turnEl.querySelector("summary");
+        focusTarget?.focus({ preventScroll: true });
+        // Live polling can redraw the conversation; restore focus if it fell to <body>.
+        blockerFocusRestore = { turnKey: blocker.turnKey, stepKey: stepEl?.dataset.conversationStepKey || "", until: Date.now() + 4000 };
+        anchor.classList.add("workspace-focus-highlight");
+        window.setTimeout(() => anchor.classList.remove("workspace-focus-highlight"), 1200);
+        return;
+      }
+    }
     // "Review plan" lands on the approve control (U-10).
     const approve = focus === "task-plan"
       ? [...document.querySelectorAll('[data-action="confirm-dag-proposal"]')].find((element) => element.offsetParent)
@@ -14799,6 +14775,18 @@ function applyPendingRuntimeNodeFocus() {
   }, 0);
 }
 
+function restoreBlockerFocus() {
+  const restore = blockerFocusRestore;
+  if (!restore) return;
+  if (Date.now() > restore.until || (document.activeElement && document.activeElement !== document.body)) {
+    if (Date.now() > restore.until) blockerFocusRestore = null;
+    return;
+  }
+  const stepEl = restore.stepKey ? document.querySelector(`details[data-conversation-step-key="${CSS.escape(restore.stepKey)}"]`) : null;
+  const turnEl = document.querySelector(`details[data-conversation-turn-key="${CSS.escape(restore.turnKey)}"]`);
+  (stepEl?.querySelector("summary") || turnEl?.querySelector("summary"))?.focus({ preventScroll: true });
+}
+
 function afterRender() {
   // Follows (or releases) the running Sub Agent response for the open task.
   subAgentRunStream.sync();
@@ -14807,6 +14795,7 @@ function afterRender() {
   }
   applyPendingCommandPaletteFocus();
   applyPendingWorkspaceFocus();
+  restoreBlockerFocus();
   applyPendingWorkspaceFeedEntryHighlight();
   applyPendingAuthoringGraphFocus();
   keepAuthoringGraphSelectionVisible();
@@ -14828,6 +14817,15 @@ function afterRender() {
   }
   hydrateStructuredGenuiBlocks();
   void hydrateArtifactMermaidDiagrams();
+  if (typeof enhanceConversationCodeBlocks === "function") {
+    enhanceConversationCodeBlocks(document, { locale: typeof getHarnessLocale === "function" ? getHarnessLocale() : "en" });
+  }
+  if (typeof applyHarnessLocaleToDom === "function") {
+    applyHarnessLocaleToDom(document, typeof getHarnessLocale === "function" ? getHarnessLocale() : "en");
+  }
+  if (typeof enhanceCustomSelects === "function") {
+    enhanceCustomSelects(document);
+  }
   syncTaskActivityLayout({ observe: true });
   void syncEmbeddedPreviewSurface();
 }
@@ -16522,7 +16520,9 @@ function renderDesktopNav() {
 }
 
 function renderDesktopSidebarFooter() {
-  return `<div class="desktop-nav-footer"><button class="desktop-nav-item desktop-nav-settings ${state.activeNav === "settings" ? "selected" : ""}" type="button" data-action="switch-nav" data-nav="settings"><strong>Settings</strong></button></div>`;
+  const themeSwitcher = typeof renderSidebarThemeSwitcher === "function" ? renderSidebarThemeSwitcher() : "";
+  const localeBtn = typeof renderLocaleToggleButton === "function" ? renderLocaleToggleButton() : "";
+  return `<div class="desktop-nav-footer">${themeSwitcher}<div class="desktop-nav-footer-row"><button class="desktop-nav-item desktop-nav-settings ${state.activeNav === "settings" ? "selected" : ""}" type="button" data-action="switch-nav" data-nav="settings"><strong>Settings</strong></button>${localeBtn}</div></div>`;
 }
 
 function dashboardToneBadgeClass(tone) {
@@ -17527,8 +17527,14 @@ function renderMcpServerModal() {
 
 function renderProviderConnectionManager() {
   const connections = visibleProviderConnections();
+  const agentStatus = { signed_in: "Signed in", needs_sign_in: "Sign-in required", not_installed: "Not detected", unverified: "Sign-in unverified" };
+  const localAgents = desktopHost?.discoverLocalAgents ? `<section class="provider-connection-manager" aria-label="Local agents">
+    <div class="registry-manager-header"><div><h4>Local agents</h4><p>${state.desktop.localAgentsError ? "Could not check installations." : state.desktop.localAgentsLoading ? "Checking this computer…" : "Installations and sign-in on this computer"}</p></div><button class="secondary compact-button" data-action="refresh-local-agents" ${state.desktop.localAgentsLoading ? "disabled" : ""}>Refresh</button></div>
+    ${(state.desktop.localAgents || []).map(agent => `<div class="registry-manager-header"><div><strong>${agent.id === "codex" ? "Codex" : "Claude Code"}</strong>${agent.executable ? `<p>${escapeHtml([agent.version, agent.executable].filter(Boolean).join(" · "))}</p>` : ""}</div><span class="badge ${agent.status === "signed_in" ? "success" : "neutral"}">${escapeHtml(agentStatus[agent.status] || agentStatus.unverified)}</span></div>`).join("")}
+  </section>` : "";
   return `
     <div class="provider-connection-manager">
+      ${localAgents}
       <div class="registry-manager-header">
         <div>
           <h4>Provider Connections</h4>
@@ -17575,96 +17581,12 @@ function renderProviderConnectionManager() {
   `;
 }
 
-function providerReferenceKindLabel(kind) {
-  return {
-    agent: "Agent",
-    session: "Task",
-    schedule: "Schedule",
-    workflow_template: "Workflow",
-    agent_run: "Agent run",
-    agent_dag: "DAG run",
-    workflow_run: "Workflow run",
-  }[kind] || kind;
-}
-
 function renderProviderConnectionRemoval() {
-  const lifecycle = state.providerConnectionLifecycle;
-  const sourceId = state.registryEditor.connection.connectionId;
-  if (!lifecycle.open) return "";
-  const persisted = state.providerConnections.find((connection) => connection.connection_id === sourceId);
-  if ((persisted?.status || state.registryEditor.connection.status) !== "disabled") {
-    return `
-      <section class="provider-removal-panel" aria-live="polite">
-        <div class="provider-removal-heading">
-          <div><strong>Delete connection</strong><span>Disable this Connection before references can be reviewed and permanent deletion can be enabled.</span></div>
-          <span class="badge warn">Disable required</span>
-        </div>
-        <div class="provider-delete-ready">
-          <span><strong>Your configuration is still protected</strong><small>Disabling prevents future executions from selecting this Connection. Existing running work is not deleted and may still need to finish or be stopped.</small></span>
-          <button class="secondary danger-action" data-action="disable-provider-connection" ${state.registryDisabling ? "disabled" : ""}>${state.registryDisabling ? "Disabling..." : "Disable and review references"}</button>
-        </div>
-      </section>
-    `;
-  }
-  if (lifecycle.loading) {
-    return `<section class="provider-removal-panel" aria-live="polite"><div class="provider-removal-heading"><div><strong>Checking references</strong><span>Finding Agents, tasks, schedules, workflows, and running executions.</span></div><span class="badge neutral">Scanning</span></div></section>`;
-  }
-  const report = lifecycle.report;
-  if (!report) {
-    return `<section class="provider-removal-panel"><div class="provider-removal-heading"><div><strong>Connection removal</strong><span>${escapeHtml(lifecycle.error || "Reference information is unavailable.")}</span></div><button class="secondary compact-button" data-action="inspect-provider-connection-references">Retry</button></div></section>`;
-  }
-  const replacements = replacementProviderConnections(sourceId);
-  const target = replacements.find((item) => item.connection_id === lifecycle.targetConnectionId) || null;
-  const references = report.references || [];
-  const blockers = references.filter((item) => item.blocking);
-  const migratable = references.filter((item) => item.migratable);
-  const referenceRows = references.length
-    ? references.map((item) => `
-        <div class="provider-reference-row ${item.blocking ? "blocking" : "migratable"}">
-          <span class="badge ${item.blocking ? "danger" : "neutral"}">${escapeHtml(providerReferenceKindLabel(item.kind))}</span>
-          <span><strong>${escapeHtml(item.label)}</strong><small>${escapeHtml(item.detail)}</small></span>
-          <small>${escapeHtml(item.status)}</small>
-        </div>
-      `).join("")
-    : `<div class="provider-reference-empty"><strong>No active references</strong><span>Historical run snapshots remain readable and do not block deletion.</span></div>`;
-  const migrationControls = migratable.length && !blockers.length
-    ? `<div class="provider-migration-controls">
-        <label>Replacement Connection
-          <select data-field="connectionRemoval.targetConnectionId">
-            <option value="">Select connection</option>
-            ${replacements.map((connection) => `<option value="${escapeHtml(connection.connection_id)}" ${connection.connection_id === lifecycle.targetConnectionId ? "selected" : ""}>${escapeHtml(connection.name)}</option>`).join("")}
-          </select>
-        </label>
-        <label>Model
-          <select data-field="connectionRemoval.targetModel" ${target ? "" : "disabled"}>
-            ${(target?.models || []).map((model) => `<option value="${escapeHtml(model)}" ${model === lifecycle.targetModel ? "selected" : ""}>${escapeHtml(model)}</option>`).join("") || '<option value="">Select connection first</option>'}
-          </select>
-        </label>
-        <button class="primary" data-action="migrate-provider-connection-references" ${!target || !lifecycle.targetModel || lifecycle.migrating ? "disabled" : ""}>${lifecycle.migrating ? "Migrating..." : `Migrate ${migratable.length} reference${migratable.length === 1 ? "" : "s"}`}</button>
-      </div>`
-    : "";
-  const blockerMessage = blockers.length
-    ? `<div class="alert danger">${blockers.length} running execution${blockers.length === 1 ? " is" : "s are"} still using this Connection. Finish or cancel them before migration.</div>`
-    : "";
-  const deleteControls = report.can_delete
-    ? lifecycle.confirmDelete
-      ? `<div class="provider-delete-confirm"><span><strong>Delete permanently?</strong><small>The encrypted managed credential will also be removed. Historical evidence remains available.</small></span><button class="secondary" data-action="cancel-delete-provider-connection">Cancel</button><button class="secondary danger-action" data-action="confirm-delete-provider-connection" ${lifecycle.deleting ? "disabled" : ""}>${lifecycle.deleting ? "Deleting..." : "Delete permanently"}</button></div>`
-      : `<div class="provider-delete-ready"><span><strong>Ready to delete</strong><small>No future execution depends on this Connection.</small></span><button class="secondary danger-action" data-action="prepare-delete-provider-connection">Delete connection</button></div>`
-    : "";
-  return `
-    <section class="provider-removal-panel" aria-live="polite">
-      <div class="provider-removal-heading">
-        <div><strong>Connection removal</strong><span>${report.blocking_count} blocking / ${report.migratable_count} migratable / ${report.historical_count} historical</span></div>
-        <button class="secondary compact-button" data-action="inspect-provider-connection-references">Refresh</button>
-      </div>
-      ${lifecycle.error ? `<div class="alert danger">${escapeHtml(lifecycle.error)}</div>` : ""}
-      ${blockerMessage}
-      <div class="provider-reference-list">${referenceRows}</div>
-      ${migrationControls}
-      ${!replacements.length && migratable.length && !blockers.length ? '<div class="alert warn">Create and verify another Connection before migrating these references.</div>' : ""}
-      ${deleteControls}
-    </section>
-  `;
+  return renderProviderConnectionRemovalView({
+    state,
+    replacementProviderConnections,
+    escapeHtml,
+  });
 }
 
 function renderProviderProbeTimings(verification) {
@@ -17689,12 +17611,15 @@ function renderProviderConnectionModal() {
   const credentialOptions = PROVIDER_CREDENTIAL_ENVS[editor.agentRuntime] || [];
   const runtimeDefaults = PROVIDER_DEFAULTS[editor.agentRuntime] || {};
   const presetDefaults = PROVIDER_PRESETS[editor.preset] || PROVIDER_PRESETS.custom;
+  const localNoAuth = isLocalNoAuthPreset(editor.preset, editor.baseUrl);
   const credentialStatus = editor.credentialSource === "environment"
     ? editor.credentialConfigured ? "Environment key detected" : "Environment key not detected"
     : editor.credentialStatus === "unavailable"
       ? "Saved API key cannot be decrypted; enter it again"
-      : editor.credentialConfigured ? "API key saved" : "API key required";
-  const endpointRequired = editor.agentRuntime === "glm" || editor.agentRuntime === "kimi" || editor.preset === "custom";
+      : editor.credentialConfigured
+        ? "API key saved"
+        : localNoAuth ? "Local endpoint (API key optional)" : "API key required";
+  const endpointRequired = presetRequiresEndpoint(editor);
   const savedConnection = state.providerConnections.find(
     (connection) => connection.connection_id === editor.connectionId,
   );
@@ -17720,13 +17645,13 @@ function renderProviderConnectionModal() {
             <label class="span-2">Name<input value="${escapeHtml(editor.name)}" data-field="connection.name" placeholder="Production models" /></label>
             <label>Provider
               <select data-field="connection.preset">
-                ${Object.entries(PROVIDER_PRESETS).map(([id, preset]) => `<option value="${id}" ${editor.preset === id ? "selected" : ""}>${escapeHtml(preset.label)}</option>`).join("")}
+                ${renderProviderPresetOptions(editor.preset, escapeHtml)}
               </select>
             </label>
             <label>Endpoint${endpointRequired ? "" : " (optional)"}<input value="${escapeHtml(editor.baseUrl)}" data-field="connection.baseUrl" placeholder="${escapeHtml(presetDefaults.baseUrl || runtimeDefaults.endpointPlaceholder || "https://provider.example/v1")}" /></label>
             ${editor.credentialSource === "managed" ? `
-              <label class="span-2">API key
-                <input type="password" value="${escapeHtml(editor.apiKey)}" data-field="connection.apiKey" placeholder="${editor.credentialConfigured ? "Saved key (leave blank to keep)" : "Enter API key"}" autocomplete="new-password" />
+              <label class="span-2">API key${localNoAuth ? " (optional for local)" : ""}
+                <input type="password" value="${escapeHtml(editor.apiKey)}" data-field="connection.apiKey" placeholder="${editor.credentialConfigured ? "Saved key (leave blank to keep)" : localNoAuth ? "Leave blank for local endpoint" : "Enter API key"}" autocomplete="new-password" />
               </label>
             ` : ""}
           </div>
@@ -17852,11 +17777,16 @@ function renderStudioSetupModal() {
   const workspaceReady = !state.desktop.available || !!state.desktop.workspace;
   const canFinish = verification?.status === "verified" && environmentChecked && (hostCheck?.status === "pass" || dockerAppReady) && workspaceReady;
   const selectedModel = editor.defaultModel || editor.models?.[0] || "";
+  const localNoAuth = isLocalNoAuthPreset(editor.preset);
   const credentialLabel = verification?.status === "verified"
     ? "Verified"
     : verification?.status === "failed"
       ? "Verification failed"
-      : editor.credentialConfigured ? "Configured" : "Credential required";
+      : editor.credentialConfigured
+        ? "Configured"
+        : localNoAuth
+          ? "No key needed"
+          : "Credential required";
   return `
     <div class="setup-modal-backdrop">
       <section class="setup-modal" role="dialog" aria-modal="true" aria-label="My Mate setup">
@@ -17884,7 +17814,7 @@ function renderStudioSetupModal() {
             <section id="setup-panel-model" role="tabpanel" aria-labelledby="setup-tab-model">
             <div class="setup-section-heading">
               <div><h4>Model connection</h4><p>Provider, model, and credential are enough for normal setup.</p></div>
-              <span class="badge ${verification?.status === "verified" ? "success" : verification?.status === "failed" ? "danger" : "warn"}">${credentialLabel}</span>
+              <span class="badge ${verification?.status === "verified" ? "success" : verification?.status === "failed" ? "danger" : localNoAuth ? "info" : "warn"}">${credentialLabel}</span>
             </div>
             ${activeConnections.length ? `
               <div class="setup-connection-picker">
@@ -17904,18 +17834,18 @@ function renderStudioSetupModal() {
             <div class="setup-model-grid">
               <label>Provider
                 <select data-field="connection.preset">
-                  ${Object.entries(PROVIDER_PRESETS).map(([id, item]) => `<option value="${id}" ${editor.preset === id ? "selected" : ""}>${escapeHtml(item.label)}</option>`).join("")}
+                  ${renderProviderPresetOptions(editor.preset, escapeHtml)}
                 </select>
               </label>
               <label>Model
                 <input value="${escapeHtml(selectedModel)}" data-field="setup.model" placeholder="${escapeHtml(defaults.modelPlaceholder || "model id")}" />
               </label>
-              <label class="span-2">Endpoint${editor.agentRuntime === "glm" || editor.agentRuntime === "kimi" || editor.preset === "custom" ? "" : " (optional)"}
+              <label class="span-2">Endpoint${presetRequiresEndpoint(editor) ? "" : " (optional)"}
                 <input value="${escapeHtml(editor.baseUrl)}" data-field="connection.baseUrl" placeholder="${escapeHtml(preset.baseUrl || defaults.endpointPlaceholder || "https://provider.example/v1")}" />
               </label>
               ${editor.credentialSource === "managed" ? `
-                <label class="span-2">API key
-                  <input type="password" value="${escapeHtml(editor.apiKey)}" data-field="connection.apiKey" placeholder="${editor.credentialConfigured ? "Saved key (leave blank to keep)" : "Enter API key"}" autocomplete="new-password" />
+                <label class="span-2">API key${isLocalNoAuthPreset(editor.preset, editor.baseUrl) ? " (optional for local)" : ""}
+                  <input type="password" value="${escapeHtml(editor.apiKey)}" data-field="connection.apiKey" placeholder="${editor.credentialConfigured ? "Saved key (leave blank to keep)" : isLocalNoAuthPreset(editor.preset, editor.baseUrl) ? "Leave blank for Ollama / LM Studio" : "Enter API key"}" autocomplete="new-password" />
                 </label>
               ` : ""}
             </div>
@@ -18222,151 +18152,15 @@ async function createProcedureSkill() {
   }
 }
 
+const desktopPlugins = createDesktopPluginManager({
+  bridge: () => desktopHost?.plugins, escapeHtml, render, workspaceId: () => state.security.workspaceId || "default",
+});
+const remoteSkillCatalog = createRemoteSkillCatalogManager({
+  request, escapeHtml, render, refreshRegistry: () => loadRegistry(false), workspaceId: () => state.security.workspaceId || "default",
+});
+
 function renderSkillManager() {
-  const editor = state.registryEditor.skill;
-  const selectedId = editor.skillId;
-  const selectedPackage = state.skillHost.packages.find((item) => item.skill_id === state.skillHost.selectedId) || null;
-  const packageDetail = state.skillHost.detail?.status?.skill_id === selectedPackage?.skill_id ? state.skillHost.detail : null;
-  return `
-    <div class="registry-manager-column">
-      <section class="skill-host-manager">
-        <div class="registry-manager-header">
-          <div><h4>Executable Skill Host</h4><p>${state.skillHost.packages.length} package(s) / ${state.skillHost.invocations.length} invocation(s)</p></div>
-          <div class="registry-manager-header-actions">
-            <button class="secondary compact-button" data-action="open-procedure-skill" ${state.skillHost.loading ? "disabled" : ""}>Create procedure</button>
-            <button class="mini-button" data-action="reload-skill-packages" ${state.skillHost.loading ? "disabled" : ""}>Reload</button>
-          </div>
-        </div>
-        ${state.skillHost.procedureOpen ? `
-          <section class="procedure-skill-editor" aria-labelledby="procedure-skill-title">
-            <header class="procedure-skill-editor-header">
-              <div>
-                <h5 id="procedure-skill-title">${state.skillHost.procedureDraft.sourceSessionId ? "Save Task as a reusable procedure" : "Create a Procedure Skill"}</h5>
-                <p>Capture one Agent's repeatable method. Workflows remain the place for multi-Agent routing, conditions, loops, and approvals.</p>
-              </div>
-              <button class="icon-button" type="button" data-action="close-procedure-skill" title="Close" aria-label="Close Procedure Skill editor">&times;</button>
-            </header>
-            ${state.skillHost.procedureError ? `<div class="alert danger inline-alert" role="alert">${escapeHtml(state.skillHost.procedureError)}</div>` : ""}
-            <div class="procedure-skill-grid">
-              <label>Name<input value="${escapeHtml(state.skillHost.procedureDraft.name)}" data-field="skillHost.procedure.name" placeholder="Release readiness check" /></label>
-              <label>ID<input value="${escapeHtml(state.skillHost.procedureDraft.id)}" data-field="skillHost.procedure.id" placeholder="release-readiness-check" /></label>
-              <label class="span-2">Description<textarea rows="2" data-field="skillHost.procedure.description" placeholder="When and why this procedure should be used.">${escapeHtml(state.skillHost.procedureDraft.description)}</textarea></label>
-              <label class="span-2">Procedure instructions<textarea rows="9" data-field="skillHost.procedure.instructions" placeholder="Write the ordered method, guardrails, and validation steps.">${escapeHtml(state.skillHost.procedureDraft.instructions)}</textarea></label>
-              <label>Required inputs<textarea rows="4" data-field="skillHost.procedure.inputsText" placeholder="One input per line">${escapeHtml(state.skillHost.procedureDraft.inputsText)}</textarea></label>
-              <label>Expected outputs<textarea rows="4" data-field="skillHost.procedure.outputsText" placeholder="One output per line">${escapeHtml(state.skillHost.procedureDraft.outputsText)}</textarea></label>
-              <label class="span-2">Activation phrases<input value="${escapeHtml(state.skillHost.procedureDraft.activationKeywords)}" data-field="skillHost.procedure.activationKeywords" placeholder="Comma-separated phrases users may say" /></label>
-              <fieldset class="procedure-skill-activation span-2">
-                <legend>Activation</legend>
-                <label><input type="radio" name="procedure-activation" value="explicit_only" data-field="skillHost.procedure.activationPolicy" ${state.skillHost.procedureDraft.activationPolicy === "explicit_only" ? "checked" : ""} /> <span><strong>Explicit only</strong><small>Use only when the user or Agent selects this Skill.</small></span></label>
-                <label><input type="radio" name="procedure-activation" value="advisory" data-field="skillHost.procedure.activationPolicy" ${state.skillHost.procedureDraft.activationPolicy === "advisory" ? "checked" : ""} /> <span><strong>Advisory</strong><small>Allow matching phrases to recommend this Skill.</small></span></label>
-              </fieldset>
-            </div>
-            <footer class="procedure-skill-editor-footer">
-              <span>${state.skillHost.procedureDraft.sourceSessionId ? "Source Task evidence is referenced for traceability." : "Creates a versioned, executable Skill package with no scripts or write permissions."}</span>
-              <div>
-                <button class="secondary" type="button" data-action="close-procedure-skill" ${state.skillHost.procedureSaving ? "disabled" : ""}>Cancel</button>
-                <button class="primary" type="button" data-action="create-procedure-skill" ${state.skillHost.procedureSaving ? "disabled" : ""}>${state.skillHost.procedureSaving ? "Creating..." : "Create & enable"}</button>
-              </div>
-            </footer>
-          </section>
-        ` : ""}
-        <div class="skill-policy-bar">
-          <label><input type="checkbox" data-action="toggle-skill-auto-activation" ${state.skillHost.profile?.auto_activation !== false ? "checked" : ""} ${state.skillHost.loading ? "disabled" : ""} /> Auto-activate matching Core Skills</label>
-          <span>${escapeHtml(state.skillHost.profile?.update_policy || "notify")} updates</span>
-          <span>${state.skillHost.lockfile?.entries?.length || 0} locked</span>
-          <span>${state.skillHost.observability?.evaluation_count || 0} evaluations</span>
-        </div>
-        <div class="skill-host-install">
-          <label>Local package directory<input value="${escapeHtml(state.skillHost.sourcePath)}" data-field="skillHost.sourcePath" placeholder="C:\\path\\to\\skill-package" /></label>
-          <button class="secondary" data-action="scan-skill-package" ${state.skillHost.loading ? "disabled" : ""}>Scan</button>
-          <button class="secondary" data-action="install-skill-package" ${state.skillHost.loading ? "disabled" : ""}>${state.skillHost.scan?.permission_delta?.requires_review ? "Approve upgrade" : "Install"}</button>
-        </div>
-        ${state.skillHost.scan ? `<div class="skill-scan-result ${state.skillHost.scan.installable ? "ready" : "blocked"}"><strong>${state.skillHost.scan.installable ? "Scan passed" : "Scan blocked"}</strong><span>${state.skillHost.scan.file_count} files / ${state.skillHost.scan.total_bytes} bytes / ${state.skillHost.scan.signature}</span>${(state.skillHost.scan.blockers || []).map((item) => `<small>${escapeHtml(`${item.code}: ${item.message}`)}</small>`).join("")}${state.skillHost.scan.permission_delta?.requires_review ? `<small class="danger-text">Requested access: ${escapeHtml([
-          ...(state.skillHost.scan.permission_delta.added_tools || []).map((item) => `tool ${item}`),
-          ...(state.skillHost.scan.permission_delta.added_capabilities || []).map((item) => `capability ${item}`),
-          ...(state.skillHost.scan.permission_delta.requested_permission_scopes || state.skillHost.scan.permission_delta.added_permission_scopes || []).map((item) => `scope ${item}`),
-          ...(state.skillHost.scan.permission_delta.added_scripts || []).map((item) => `script ${item}`),
-        ].join(", "))}</small>` : ""}</div>` : ""}
-        <div class="skill-host-grid">
-          <div class="registry-record-list skill-package-list">
-            ${state.skillHost.packages.length ? state.skillHost.packages.map((item) => `
-              <article class="skill-package-row ${item.skill_id === state.skillHost.selectedId ? "selected" : ""}">
-                <button data-action="select-skill-package" data-id="${escapeHtml(item.skill_id)}">
-                  <span><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml(`${item.skill_id} v${item.version} / ${item.source} / ${item.status}`)}</small></span>
-                </button>
-                <button class="mini-button" data-action="toggle-skill-package" data-id="${escapeHtml(item.skill_id)}" data-enabled="${item.enabled ? "false" : "true"}" ${state.skillHost.loading || item.status === "error" ? "disabled" : ""}>${item.enabled ? "Disable" : item.source === "bundled" ? "Enable" : "Enable & approve"}</button>
-              </article>
-            `).join("") : '<p class="muted">No executable Skill packages discovered.</p>'}
-          </div>
-          <div class="skill-package-detail">
-            ${selectedPackage ? `
-              <div class="registry-form-title"><strong>${escapeHtml(selectedPackage.name)}</strong><span>${escapeHtml(selectedPackage.description)}</span></div>
-              <p class="skill-tool-list">Tools: ${escapeHtml((selectedPackage.allowed_tools || []).join(", ") || "none")}</p>
-              <p class="skill-tool-list">Activation: ${escapeHtml(selectedPackage.activation_policy || "advisory")} / Trust: ${escapeHtml(selectedPackage.trust_level || "unverified")}</p>
-              ${selectedPackage.error ? `<p class="danger-text">${escapeHtml(selectedPackage.error)}</p>` : ""}
-              <pre>${escapeHtml(packageDetail?.instructions || "Select the package to load its exact SKILL.md instructions.")}</pre>
-            ` : '<p class="muted">Select a package to inspect its instructions and declared tools.</p>'}
-          </div>
-        </div>
-        <div class="skill-invocation-list">
-          <strong>Recent invocations</strong>
-          ${(state.skillHost.invocations || []).slice(0, 8).map((item) => `<span><code>${escapeHtml(item.skill_id)}</code><small>${escapeHtml(item.status)} / ${escapeHtml(item.activation_source || "model")} / ${escapeHtml(item.verification_status || "pending")} / ${escapeHtml(item.session_id)}</small></span>`).join("") || '<p class="muted">No Skill invocations yet.</p>'}
-        </div>
-      </section>
-      <details class="advanced-technical-details legacy-skill-registry" ${state.skills.length && selectedId ? "open" : ""}>
-      <summary><span>Legacy Skill Registry</span><small>${escapeHtml(`${state.skills.length} skill(s) kept for older Workflows`)}</small></summary>
-      <div class="registry-manager-header">
-        <div>
-          <h4>Legacy Skill Registry</h4>
-          <p>${state.skills.length} skill(s)</p>
-        </div>
-        <button class="mini-button" data-action="new-skill">New</button>
-      </div>
-      <div class="registry-record-list">
-        ${
-          state.skills.length
-            ? state.skills
-                .map(
-                  (skill) => `
-                    <button class="registry-record ${skill.skill_id === selectedId ? "selected" : ""}" data-action="edit-skill" data-id="${escapeHtml(skill.skill_id)}">
-                      <span>
-                        <strong>${escapeHtml(skill.skill_id)}</strong>
-                        <small>${escapeHtml(skill.category || "general")} / ${escapeHtml((skill.allowed_tools || []).join(", ") || "no-tools")}</small>
-                      </span>
-                      <span class="badge ${skill.status === "active" ? "success" : "neutral"}">${escapeHtml(skill.status)}</span>
-                    </button>
-                  `,
-                )
-                .join("")
-            : '<p class="muted">No skills yet.</p>'
-        }
-      </div>
-      <div class="registry-form">
-        <div class="form-grid compact">
-          <label>ID<input value="${escapeHtml(editor.skillId)}" data-field="skill.skillId" ${editor.mode === "edit" ? "disabled" : ""} /></label>
-          <label>Status
-            <select data-field="skill.status">
-              <option value="active" ${editor.status === "active" ? "selected" : ""}>active</option>
-              <option value="disabled" ${editor.status === "disabled" ? "selected" : ""}>disabled</option>
-            </select>
-          </label>
-          <label>Name<input value="${escapeHtml(editor.name)}" data-field="skill.name" /></label>
-          <label>Category<input value="${escapeHtml(editor.category)}" data-field="skill.category" /></label>
-          <label class="span-2">Description<textarea rows="2" data-field="skill.description">${escapeHtml(editor.description)}</textarea></label>
-          <label>Allowed tools<input value="${escapeHtml(editor.allowedToolsText)}" data-field="skill.allowedToolsText" /></label>
-          <label>Tags<input value="${escapeHtml(editor.tagsText)}" data-field="skill.tagsText" /></label>
-          <label class="span-2">Input schema JSON<textarea class="code" rows="4" data-field="skill.inputSchemaText">${escapeHtml(editor.inputSchemaText)}</textarea></label>
-          <label class="span-2">Output contract JSON<textarea class="code" rows="4" data-field="skill.outputContractText">${escapeHtml(editor.outputContractText)}</textarea></label>
-          <label class="span-2">Metadata JSON<textarea class="code" rows="4" data-field="skill.metadataText">${escapeHtml(editor.metadataText)}</textarea></label>
-        </div>
-        <div class="registry-actions">
-          <button class="primary" data-action="save-skill" ${state.registrySaving ? "disabled" : ""}>${state.registrySaving ? "Saving..." : "Save skill"}</button>
-          <button class="secondary danger-action" data-action="disable-skill" ${state.registryDisabling || editor.mode !== "edit" || editor.status === "disabled" ? "disabled" : ""}>${state.registryDisabling ? "Disabling..." : "Disable"}</button>
-        </div>
-      </div>
-      </details>
-    </div>
-  `;
+  return renderSkillManagerView({ state, remoteSkillCatalog, escapeHtml });
 }
 
 function renderGovernancePanel(embedded = false) {
@@ -18480,16 +18274,17 @@ function renderGovernancePanel(embedded = false) {
 function renderRegistryManagerPanel() {
   // Governance moved to System > Change governance; a stored "governance"
   // section falls back to Connections.
-  const section = ["connections", "mcp", "skills"].includes(state.ui.registrySection)
-    ? state.ui.registrySection
-    : "connections";
   const tabs = [
     ["connections", "Connections", visibleProviderConnections().length],
     ["mcp", "MCP", state.mcpServers.length],
     ["skills", "Skills", state.skillHost.packages.length],
+    ...(desktopHost?.plugins ? [["plugins", "Plugins", desktopPlugins.count()]] : []),
   ];
+  const section = tabs.some(([id]) => id === state.ui.registrySection) ? state.ui.registrySection : "connections";
   const sectionContent = section === "mcp"
       ? renderMcpServerManager()
+    : section === "plugins"
+      ? desktopPlugins.panel()
     : section === "skills"
       ? renderSkillManager()
       : renderProviderConnectionManager();
@@ -19428,9 +19223,19 @@ function agentDraftValidationDetails(draft) {
   const issues = [];
   if (!draft.name.trim()) issues.push({ field: "name", id: "agent-validation-name", message: "Add an Agent name." });
   if (!draft.responsibility.trim()) issues.push({ field: "responsibility", id: "agent-validation-responsibility", message: "Define the responsibility this Agent owns." });
-  validateAgentModelBinding(draft, state.providerConnections).forEach((message, index) => {
+  const connections = agentEditorConnections(draft.executor);
+  validateAgentModelBinding(draft, connections).forEach((message, index) => {
     issues.push({ field: "modelBinding", id: `agent-validation-model-binding-${index + 1}`, message });
   });
+  if (draft.executor === "deepseek-harness" && !connections.some(connection => connection.connection_id === draft.connectionId && connection.protocol === "openai-compatible")) {
+    issues.push({ field: "modelBinding", id: "agent-validation-dsh-connection", message: "Select a verified Chat Completions connection for DeepSeek Harness." });
+  }
+  if ((draft.executor === "deepseek-harness" || connections.some((connection) => connection.connection_id === draft.connectionId && connection.metadata?.desktop_local === true)) &&
+      (agentRoutingMode(draft) !== "pinned" || draft.role === "orchestrator" || parseCsv(draft.allowedTools).length ||
+        draft.workspaceRead || draft.workspaceWrite || agentSkillMode(draft) !== AGENT_SKILL_MODES.none || draft.allowDelegation)) {
+    issues.push({ field: "modelBinding", id: "agent-validation-desktop-text",
+      message: "Pin the Agent for text analysis or review. Turn off tools, Skills, Workspace access, and delegation." });
+  }
   const inputContract = parseJsonObject(draft.inputContractText);
   const outputContract = parseJsonObject(draft.outputContractText);
   if (!inputContract.ok) issues.push({ field: "inputContractText", id: "agent-validation-input-contract", message: `Input contract: ${inputContract.message}` });
@@ -19463,7 +19268,7 @@ function syncAgentModelBindingSummary() {
   const summary = document.querySelector(".agent-model-binding-summary");
   if (!summary) return;
   const draft = state.agentOrchestration.agentDraft;
-  const binding = modelOptionsForConnection(state.providerConnections, draft.connectionId, draft.model);
+  const binding = modelOptionsForConnection(agentEditorConnections(draft.executor), draft.connectionId, draft.model);
   const routingMode = agentRoutingMode(draft);
   const inherited = routingMode === "inherit";
   const ready = inherited || (isUsableAgentConnection(binding.connection) && Boolean(draft.model) && !binding.unavailableModel);
@@ -19652,6 +19457,7 @@ function getAgentSkillOptions() {
       name: item.name || registry?.name || item.skill_id,
       description: item.description || registry?.description || "",
       category: item.category || registry?.category || "general",
+      activationKeywords: item.activation_keywords || [],
       version: item.version || "",
       source: item.source || "installed",
       sourceLabel: sourceLabel(item.source),
@@ -19676,13 +19482,13 @@ function getAgentSkillOptions() {
 }
 
 function filterAgentSkillPicker(input) {
-  const query = String(input?.value || "").trim().toLocaleLowerCase();
   const panel = input?.closest(".agent-skill-search-panel");
   if (!panel) return;
   state.agentOrchestration.agentSkillQuery = input.value || "";
   state.agentOrchestration.agentSkillResultPage = 1;
   const rows = [...panel.querySelectorAll("[data-agent-skill-result-row]")];
-  const matches = rows.filter((row) => !query || String(row.dataset.agentSkillSearchValue || "").includes(query));
+  const matchingIds = new Set(filterAgentSkillOptions(getAgentSkillOptions(), input.value).map((skill) => skill.id));
+  const matches = rows.filter((row) => matchingIds.has(row.dataset.agentSkillResultId));
   const pageCount = Math.max(1, Math.ceil(matches.length / AGENT_SKILL_PAGE_SIZE));
   const visibleRows = new Set(matches.slice(0, AGENT_SKILL_PAGE_SIZE));
   for (const row of rows) row.hidden = !visibleRows.has(row);
@@ -19809,6 +19615,7 @@ function syncAgentDeniedSkillWarning() {
 function renderAgentDefinitionEditor() {
   return renderAgentDefinitionEditorView(state, {
     getAgentSkillOptions, agentDraftValidationDetails, emptyAgentDefinitionDraft,
+    connections: agentEditorConnections(),
     escapeHtml, parseCsv, formatWorkspaceTimestamp,
   });
 }
@@ -20186,168 +19993,19 @@ function renderTestDataPanel() {
 }
 
 function renderSettingsPanel() {
-  const runtime = state.runtimeSummary?.execution_runtime || null;
-  const capacity = runtime?.node_provisioner?.capacity || null;
-  const recovery = runtime?.node_provisioner?.recovery || null;
-  const planner = state.runtimeSummary?.planner || null;
-  const registry = state.runtimeSummary?.registry || null;
-  const identity = state.security.identity;
-  const canManageMembers = identity?.permissions?.includes("workspace.manage_members") === true;
-  const workspace = identity?.selected_workspace || null;
-  const desktopRuntime = state.desktop.runtimeStatus;
-  const desktopServices = state.desktop.services || [];
-
-  return `
-    ${renderSystemPageTabs()}
-    <section class="panel settings-panel advanced-page-surface operations-page-surface">
-      <div class="settings-grid">
-        ${state.desktop.available ? `
-        <section class="subpanel span-2 desktop-runtime-console">
-          <div class="subpanel-header">
-            <div><strong>Desktop Runtime</strong><p>Local services, durable storage, and sandbox Worker readiness.</p></div>
-            <span class="badge ${desktopRuntime?.docker?.status === "ready" ? "success" : "warn"}">${escapeHtml(desktopRuntime?.docker?.status || "checking")}</span>
-          </div>
-          ${state.desktop.error ? `<div class="alert danger">${escapeHtml(state.desktop.error)}</div>` : ""}
-          <div class="desktop-runtime-status-grid">
-            <div class="desktop-runtime-status-list">
-              ${desktopServices.map((service) => `
-                <div><span class="status-dot ${service.status === "ready" ? "success" : service.status === "failed" ? "danger" : "warn"}"></span><strong>${escapeHtml(service.id)}</strong><small>${escapeHtml(service.status)}${service.managed ? " / managed" : " / external"}${service.restart_attempt ? ` / restart ${escapeHtml(String(service.restart_attempt))}` : ""}${service.next_restart_at ? ` / retry ${escapeHtml(formatWorkspaceTimestamp(service.next_restart_at))}` : ""}${service.log_file ? ` / ${escapeHtml(service.log_file)}` : ""}</small></div>
-              `).join("") || '<p class="muted">No Desktop service status is available.</p>'}
-            </div>
-            <div class="desktop-runtime-status-list">
-              ${(desktopRuntime?.images || []).map((image) => `
-                <div><span class="status-dot ${image.status === "ready" ? "success" : "warn"}"></span><strong>${escapeHtml(image.id)}</strong><small>${escapeHtml(image.reference)} / ${escapeHtml(image.status)}${image.recovery ? ` / ${escapeHtml(image.recovery)}` : ""}</small></div>
-              `).join("") || '<p class="muted">Worker images have not been checked.</p>'}
-            </div>
-          </div>
-          <div class="desktop-runtime-actions">
-            <button class="secondary" data-action="refresh-desktop-runtime" ${state.desktop.runtimeBusy ? "disabled" : ""}>Refresh</button>
-            <button class="secondary" data-action="restart-desktop-services" ${state.desktop.runtimeBusy ? "disabled" : ""}>Restart services</button>
-            <button class="primary" data-action="provision-desktop-workers" ${state.desktop.runtimeBusy || desktopRuntime?.docker?.status !== "ready" ? "disabled" : ""}>${state.desktop.runtimeBusy ? "Working..." : "Prepare Workers"}</button>
-          </div>
-        </section>
-        ` : ""}
-        ${renderTestDataPanel()}
-        <details class="advanced-technical-details system-team-security span-2">
-          <summary><span>Team and security</span><small>API token, Workspace members, and the security audit log</small></summary>
-          <div class="system-details-stack">
-        <section class="subpanel span-2 security-console" data-security-console="true">
-          <div class="subpanel-header">
-            <div>
-              <strong>Identity And Workspace</strong>
-              <p>${escapeHtml(identity ? `${identity.principal.display_name} (${identity.principal.principal_id})` : "Identity unavailable")}</p>
-            </div>
-            <span class="badge ${identity ? "success" : "danger"}">${escapeHtml(workspace?.role || "signed out")}</span>
-          </div>
-          <div class="security-auth-row">
-            <label class="field grow"><span>API Token</span><input type="password" data-field="security.apiKey" value="${escapeHtml(state.security.apiKey)}" placeholder="${hasDesktopCredentialVault() && state.security.credentialConfigured ? "Configured securely (enter to replace)" : "Paste API token"}" autocomplete="off" /></label>
-            <button class="secondary" data-action="save-security-settings">Save token</button>
-            ${hasDesktopCredentialVault() && state.security.credentialConfigured ? '<button class="secondary danger" data-action="clear-security-settings">Clear token</button>' : ""}
-            <button class="icon-button" data-action="refresh-security" title="Refresh identity" aria-label="Refresh identity">Ref</button>
-          </div>
-          <p class="security-token-storage muted">${escapeHtml(
-            state.security.credentialStorage === "encrypted"
-              ? "Stored in this desktop user's encrypted credential vault."
-              : state.security.credentialStorage === "loading"
-                ? "Checking encrypted desktop credential storage..."
-              : state.security.credentialStorage === "migration_failed"
-                ? "Encrypted credential migration failed; the previous browser token remains available until it can be migrated."
-                : state.security.credentialStorage === "unavailable"
-                  ? "Desktop secure storage is unavailable. Use a host with OS credential encryption to save a token."
-                  : "Browser development mode stores this token in local storage.",
-          )}</p>
-          <div class="workspace-segments" role="tablist" aria-label="Workspace">
-            ${(identity?.available_workspaces || []).map((membership) => `
-              <button
-                class="workspace-segment ${membership.workspace_id === workspace?.workspace_id ? "selected" : ""}"
-                data-action="select-security-workspace"
-                data-workspace-id="${escapeHtml(membership.workspace_id)}"
-                role="tab"
-                aria-selected="${membership.workspace_id === workspace?.workspace_id ? "true" : "false"}"
-              >${escapeHtml(membership.workspace_name)} <small>${escapeHtml(membership.role)}</small></button>
-            `).join("") || '<span class="muted">No workspace memberships.</span>'}
-          </div>
-        </section>
-        <section class="subpanel span-2 security-members" data-security-members="true">
-          <div class="subpanel-header">
-            <strong>Workspace Members</strong>
-            <span class="badge neutral">${escapeHtml(String(state.security.members.length))} members</span>
-          </div>
-          <div class="security-member-list">
-            ${state.security.members.map((member) => `
-              <div class="security-member-row">
-                <div><strong>${escapeHtml(member.display_name)}</strong><small>${escapeHtml(member.principal_id)} / ${escapeHtml(member.status)}</small></div>
-                <div class="role-segments" role="group" aria-label="Role for ${escapeHtml(member.display_name)}">
-                  ${["owner", "admin", "operator", "viewer"].map((role) => `
-                    <button class="role-segment ${member.role === role ? "selected" : ""}" data-action="set-security-member-role" data-principal-id="${escapeHtml(member.principal_id)}" data-role="${role}" ${canManageMembers ? "" : "disabled"}>${role}</button>
-                  `).join("")}
-                </div>
-              </div>
-            `).join("") || '<p class="muted">No members in this workspace.</p>'}
-          </div>
-        </section>
-        <section class="subpanel span-2 security-audit" data-security-audit="true">
-          <div class="subpanel-header">
-            <strong>Security Audit</strong>
-            <span class="badge ${state.security.auditChainVerified ? "success" : "danger"}">${state.security.auditChainVerified ? "Chain verified" : "Chain unverified"}</span>
-          </div>
-          <div class="security-audit-list">
-            ${state.security.auditEvents.slice(0, 30).map((event) => `
-              <div class="security-audit-row">
-                <span class="status-dot ${event.outcome === "allowed" ? "success" : event.outcome === "denied" ? "danger" : "warn"}"></span>
-                <div><strong>${escapeHtml(event.action)}</strong><small>${escapeHtml(event.principal_id)} / ${escapeHtml(new Date(event.created_at).toLocaleString())}</small></div>
-                <span class="badge ${event.outcome === "allowed" ? "success" : event.outcome === "denied" ? "danger" : "warn"}">${escapeHtml(event.outcome)}</span>
-              </div>
-            `).join("") || '<p class="muted">No security audit events.</p>'}
-          </div>
-        </section>
-          </div>
-        </details>
-        <details class="advanced-technical-details system-governance span-2">
-          <summary><span>Change governance</span><small>Approval rules for Agent, Workflow, and Skill changes</small></summary>
-          ${renderGovernancePanel(true)}
-        </details>
-        <details class="advanced-technical-details operations-diagnostics">
-          <summary><span>Runtime diagnostics</span><small>Dispatcher, Planner, and Registry details</small></summary>
-          <div class="system-diagnostics-actions"><button class="secondary" data-action="refresh-runtime" ${state.runtimeLoading ? "disabled" : ""}>${state.runtimeLoading ? "Refreshing..." : "Refresh runtime"}</button></div>
-          <div class="advanced-technical-grid">
-        <section class="subpanel">
-          <div class="subpanel-header"><strong>Native Agent Runtime</strong></div>
-          <div class="rail-kv-list">
-            <div><strong>Dispatcher</strong><span>${escapeHtml(getRuntimeExecutionLabel(runtime))}</span></div>
-            <div><strong>Health</strong><span>${escapeHtml(runtime?.runtime_health?.status || "unknown")}</span></div>
-            <div><strong>Detail</strong><span>${escapeHtml(runtime?.runtime_health?.detail || "No runtime detail.")}</span></div>
-            <div><strong>Workers</strong><span>${escapeHtml(formatRuntimeCapacityValue(capacity?.active_workers, capacity?.max_concurrent_workers))}</span></div>
-            <div><strong>Queue</strong><span>${escapeHtml(formatRuntimeCapacityValue(capacity?.queue_depth, capacity?.queue_limit))}</span></div>
-            <div><strong>Queue Timeout</strong><span>${escapeHtml(formatRuntimeQueueTimeout(capacity?.queue_timeout_ms))}</span></div>
-            <div><strong>Cleanup</strong><span>${escapeHtml(`${recovery?.cleanup_pending ?? 0} pending / ${recovery?.cleanup_failed ?? 0} failed`)}</span></div>
-            <div><strong>Reconciliation</strong><span>${escapeHtml(`${recovery?.last_reconciliation_status || "not run"}${recovery?.last_reconciliation_at ? ` at ${recovery.last_reconciliation_at}` : ""}`)}</span></div>
-            <div><strong>Containers</strong><span>${escapeHtml(`${recovery?.discovered_containers ?? 0} found / ${recovery?.removed_containers ?? 0} removed / ${recovery?.orphan_containers ?? 0} orphaned`)}</span></div>
-          </div>
-        </section>
-        <section class="subpanel">
-          <div class="subpanel-header"><strong>Planner</strong></div>
-          <div class="rail-kv-list">
-            <div><strong>Provider</strong><span>${escapeHtml(planner?.provider_name || planner?.provider_id || "unknown")}</span></div>
-            <div><strong>Fallback</strong><span>${escapeHtml(planner?.fallback_provider_name || planner?.fallback_provider_id || "unknown")}</span></div>
-            <div><strong>LLM Model</strong><span>${escapeHtml(planner?.llm_model || "n/a")}</span></div>
-            <div><strong>Registered</strong><span>${escapeHtml((planner?.registered_provider_ids || []).join(", ") || "none")}</span></div>
-          </div>
-        </section>
-        <section class="subpanel">
-          <div class="subpanel-header"><strong>Registry</strong></div>
-          <div class="rail-kv-list">
-            <div><strong>Agent Definitions</strong><span>${escapeHtml(String(state.agentDefinitions.length))}</span></div>
-            <div><strong>Active Agents</strong><span>${escapeHtml(String(state.agentDefinitions.filter((agent) => agent.status === "active").length))}</span></div>
-            <div><strong>Skills</strong><span>${escapeHtml(String(registry?.skill_count ?? 0))}</span></div>
-            <div><strong>Templates</strong><span>${escapeHtml(String(registry?.template_count ?? 0))}</span></div>
-          </div>
-        </section>
-          </div>
-        </details>
-      </div>
-    </section>
-  `;
+  return renderSettingsPanelView({
+    state,
+    renderSystemPageTabs,
+    renderTestDataPanel,
+    renderGovernancePanel,
+    hasDesktopCredentialVault,
+    formatWorkspaceTimestamp,
+    getRuntimeExecutionLabel,
+    formatRuntimeCapacityValue,
+    formatRuntimeQueueTimeout,
+    escapeHtml,
+    extraSectionsHtml: `<div class="span-2">${renderImChannelsSettingsCard()}</div>`,
+  });
 }
 function renderWorkspaceTaskItem(mission, options = {}) {
   const selectedDetail = mission.session_id === state.selectedSessionId &&
@@ -20523,6 +20181,7 @@ function renderDesktopWorkspaceTree() {
         suppressEmpty: true,
       })}
       <div class="workspace-tree-list">
+        ${query ? "" : renderSidebarTaskAttention(activeMissions)}
         ${projectGroups.map(({ project, tasks }) => { const archivedTasks = archivedByProject.get(project.projectId) || []; const archiveKey = `project:${project.projectId}`; const archiveOpen = state.ui.archivedTaskGroups[archiveKey] === true; const expanded = workspaceProjectGroupExpanded(project.projectId, query); return `
           <section class="workspace-tree-project ${project.active ? "active" : ""} ${state.ui.taskMoveProjectId === project.projectId ? "receiving-task" : ""}" data-workspace-drop-project-id="${escapeHtml(project.projectId)}">
             <div class="workspace-project-row" data-workspace-project-context-id="${escapeHtml(project.projectId)}" data-workspace-project-context-name="${escapeHtml(project.name)}">
@@ -20557,7 +20216,9 @@ function renderDesktopWorkspaceTree() {
 
 function renderOrchestratorSidebarContent() {
   if (state.desktop.available) return `<div class="orchestrator-sidebar">${renderDesktopWorkspaceTree()}</div>`;
-  const recent = state.missions.slice(0, 12);
+  const priority = new Set(tasksNeedingAttention(state.missions).map(item => item.session_id));
+  const recent = [...state.missions].sort((left, right) =>
+    Number(priority.has(right.session_id)) - Number(priority.has(left.session_id))).slice(0, 12);
   return `
     <div class="orchestrator-sidebar">
       <section class="sidebar-panel">
@@ -20655,11 +20316,16 @@ function renderAgentActivityMessage(message) {
   const recovered = agentActivityWasRecovered(message, state.workspaceDetail);
   const tone = recovered ? "neutral" : delegationStatusTone(displayStatus);
   const running = !terminalHistorical && Boolean(delegation && isAgentDelegationRunning(delegation.status));
+  const currentResult = status === "completed" && (!content.agent_run_id || content.agent_run_id === delegation?.agent_run_id);
   const activityPresentation = buildSubAgentConversationPresentation({
-    messages: delegation?.messages,
+    messages: currentResult ? delegation?.messages : undefined,
     objective: delegation?.objective,
-    latestSummary: status === "completed" ? content.summary || delegation?.latest_summary : "",
+    latestSummary: status === "completed" ? content.summary || (currentResult && delegation?.latest_summary) : "",
+    latestResult: currentResult ? delegation?.result_output : null,
   });
+  const model = content.model || delegation?.model || "";
+  const nativeHarness = model === "codex-default" ? "Codex CLI" : model === "claude-default" ? "Claude Code" : "";
+  const title = delegation?.node_name || content.agent_name || delegation?.agent_name || "Agent";
   // A stopped step reads as its plain reason; the Agent's own last output
   // stays behind "show more" (docs/146 U-23).
   const stop = ["waiting_human", "blocked"].includes(displayStatus) ? agentActivityStopNote(state.workspaceDetail, content) : null;
@@ -20677,21 +20343,15 @@ function renderAgentActivityMessage(message) {
       </section>`
     : "";
   const taskRailOpen = state.ui?.taskRailVisibilityTouched === true && state.ui?.taskRailCollapsed === false;
-  const inlineResult = status === "completed" && activityPresentation.result && !taskRailOpen
-    ? `<div class="conversation-agent-activity-inline-result" data-agent-result-inline data-conversation-search-item>
-        <span class="badge success">Returned</span>
-        <span data-conversation-search-text>${escapeHtml(activitySummary)}</span>
-      </div>`
-    : "";
   const inspection = agentStepInspectionPresentation(content, delegation);
   const activityKey = String(message.message_id || `${content.node_id || "agent"}:${content.event || "activity"}`);
   const activityOpen = state.ui.agentActivityExpanded[activityKey] ?? false;
   return `<article class="conversation-agent-activity ${tone} ${running ? "is-running" : ""}" data-conversation-search-item data-conversation-message-id="${escapeHtml(message.message_id || "")}" ${running ? 'aria-busy="true"' : ""}>
     <span class="status-dot ${tone} ${running ? "agent-running-indicator" : ""}" aria-hidden="true"></span>
     <details class="conversation-agent-activity-detail" data-agent-activity-key="${escapeHtml(activityKey)}" ${activityOpen ? "open" : ""}>
-      <summary><header><strong>${escapeHtml(content.agent_name || delegation?.agent_name || "Agent")}</strong><span class="badge ${tone}">${escapeHtml(acceptedPartial ? "Partial accepted" : recovered ? "Earlier attempt" : delegationStatusLabel(displayStatus))}</span>${recovered ? '<span class="badge success">Recovered</span>' : status === "completed" ? '<span class="badge success">Returned</span>' : ""}</header><span class="conversation-activity-summary" data-conversation-search-text>${escapeHtml(activitySummary)}</span></summary>
-      <div>${activityResult}${stop?.output ? `<p class="conversation-activity-output" data-conversation-search-text>${escapeHtml(stop.output)}</p>` : ""}<small>${escapeHtml(content.model || delegation?.model || "Model unavailable")}</small><button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
-    </details>${inlineResult}
+      <summary><header><strong>${escapeHtml(title)}</strong><span class="badge ${tone}">${escapeHtml(acceptedPartial ? "Partial accepted" : recovered ? "Earlier attempt" : delegationStatusLabel(displayStatus))}</span>${recovered ? '<span class="badge success">Recovered</span>' : ""}${nativeHarness ? `<small class="muted">${escapeHtml(nativeHarness)}</small>` : ""}</header><span class="conversation-activity-summary" ${status === "completed" && activityPresentation.result && !taskRailOpen ? "data-agent-result-inline" : ""} data-conversation-search-text>${escapeHtml(activitySummary)}</span></summary>
+      <div>${activityResult}${stop?.output ? `<p class="conversation-activity-output" data-conversation-search-text>${escapeHtml(stop.output)}</p>` : ""}${model ? `<small>${escapeHtml(model)}</small>` : ""}<button class="secondary" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(content.agent_dag_id || delegation?.dag_id || state.workspaceDetail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(content.node_id || delegation?.node_id || "")}" title="${escapeHtml(inspection.detail)}" ${inspection.available ? "" : "disabled"}>${escapeHtml(inspection.label)}</button></div>
+    </details>
   </article>`;
 }
 
@@ -20740,6 +20400,19 @@ function renderConversationTurnStepDetail(step) {
   </details>`;
 }
 
+const STEP_ERROR_MAX_CHARS = 1200;
+const STEP_ERROR_MAX_LINES = 12;
+
+function renderConversationStepError(step, text) {
+  const full = String(text || "");
+  const lines = full.split("\n");
+  const long = full.length > STEP_ERROR_MAX_CHARS || lines.length > STEP_ERROR_MAX_LINES;
+  if (!long) return `<p class="conversation-turn-step-error">${escapeHtml(full)}</p>`;
+  const expanded = state.ui.conversationStepErrorExpanded[step.key] === true;
+  const shown = expanded ? full : `${lines.slice(0, STEP_ERROR_MAX_LINES).join("\n").slice(0, STEP_ERROR_MAX_CHARS)}…`;
+  return `<p class="conversation-turn-step-error" style="white-space:pre-wrap">${escapeHtml(shown)}</p><button class="secondary compact-button" type="button" data-action="toggle-step-error" data-step-key="${escapeHtml(step.key)}" aria-expanded="${expanded}">${expanded ? "Show less" : "Show full error"}</button>`;
+}
+
 function renderConversationTurnStep(step) {
   if (step.merged) {
     const groupOpen = state.ui.conversationStepExpanded[step.key] ?? false;
@@ -20756,7 +20429,7 @@ function renderConversationTurnStep(step) {
     <div class="conversation-turn-step-status">${escapeHtml(statusLabel)}</div>
     ${step.preview ? `<pre class="conversation-turn-step-preview"><code>${escapeHtml(step.preview)}</code></pre>` : ""}
     ${step.resultPreview ? `<p class="conversation-turn-step-result">${escapeHtml(step.resultPreview)}</p>` : ""}
-    ${step.detail?.error ? `<p class="conversation-turn-step-error">${escapeHtml(step.detail.error)}</p>` : ""}
+    ${step.detail?.error ? renderConversationStepError(step, step.detail.error) : ""}
     ${renderConversationTurnStepDetail(step)}
   </article>`;
 }
@@ -20922,12 +20595,10 @@ function renderProposalAssignmentEditor(node, index, recommendation) {
   const draft = getProposalNodeDraft(node, index);
   const agentOptions = getWorkflowAgentOptions();
   const { taskScopedAssignment, knownAgent, bindingSummary } = proposalAgentAssignmentPresentation(state.planner.activeProposal, draft, agentOptions);
-  const routeConnection = draft.provider
-    ? state.providerConnections.find((connection) => connection.connection_id === draft.provider)
-    : null;
-  const routeLabel = draft.model
-    ? `${draft.model}${draft.provider ? ` · ${routeConnection?.name || draft.provider}` : ""}`
-    : "Task model (inherited)";
+  const displayModel = draft.model || draft.pinnedRoute?.model;
+  const displayProvider = draft.provider || draft.pinnedRoute?.provider_connection_id;
+  const providerName = getConversationTargets().find((target) => target.connection.connection_id === displayProvider)?.connection.name;
+  const routeLabel = displayModel ? [displayModel, providerName || displayProvider].filter(Boolean).join(" · ") : "Task model (inherited)";
   const selectedOption = agentOptions.find(({ definition }) => definition.agent_id === draft.agentId) || null;
   const needsAgent = proposalNodeNeedsAgent(draft.type);
   const assignmentNeedsRepair = needsAgent && (
@@ -20960,7 +20631,7 @@ function renderProposalAssignmentEditor(node, index, recommendation) {
         </div>
         ${needsAgent ? assignmentNeedsRepair
           ? `<label class="proposal-agent-assignment">Choose a responsible Agent<select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}"><option value="">Choose an Agent</option>${!knownAgent && draft.agentId ? `<option value="${escapeHtml(draft.agentId)}" selected>${escapeHtml(`${draft.agentId} (unavailable)`)}</option>` : ""}${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select><span class="workflow-agent-profile muted">Assignment needs attention before this plan can start.</span></label>`
-           : `<div class="proposal-agent-summary"><span>Responsible Agent</span><strong>${escapeHtml(bindingSummary?.name || selectedOption?.definition?.name || draft.agentId)}</strong><small>${escapeHtml(bindingSummary?.role || selectedOption?.version?.role || "Agent")} / ${taskScopedAssignment ? "auto-provisioned for this Task" : "uses Agent defaults"}</small><small data-proposal-model-route>${escapeHtml(routeLabel)}</small><details><summary>Change Agent</summary><label class="proposal-agent-assignment"><span class="visually-hidden">Responsible Agent</span><select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}">${taskScopedAssignment ? `<option value="${escapeHtml(draft.agentId)}" selected>${escapeHtml(`${bindingSummary?.name || draft.agentId} - ${bindingSummary?.role || "worker"} (Task Agent)`)}</option>` : ""}${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select></label></details>${renderModelChoice({ draft, targets: getConversationTargets(), connections: state.providerConnections, change: stepModelChange({ agentOption: selectedOption, taskScoped: taskScopedAssignment }) })}</div>`
+           : `<div class="proposal-agent-summary"><span>Responsible Agent</span><strong>${escapeHtml(bindingSummary?.name || selectedOption?.definition?.name || draft.agentId)}</strong><small>${escapeHtml(bindingSummary?.role || selectedOption?.version?.role || "Agent")} / ${taskScopedAssignment ? "auto-provisioned for this Task" : "uses Agent defaults"}</small><small data-proposal-model-route>${escapeHtml(routeLabel)}</small><details><summary>Change Agent</summary><label class="proposal-agent-assignment"><span class="visually-hidden">Responsible Agent</span><select data-field="proposal.agent_id" data-key="${escapeHtml(draft.key)}">${taskScopedAssignment ? `<option value="${escapeHtml(draft.agentId)}" selected>${escapeHtml(`${bindingSummary?.name || draft.agentId} - ${bindingSummary?.role || "worker"} (Task Agent)`)}</option>` : ""}${agentOptions.map(({ definition, version, readiness }) => `<option value="${escapeHtml(definition.agent_id)}" ${definition.agent_id === draft.agentId ? "selected" : ""}>${escapeHtml(`${definition.name || definition.agent_id} - ${version?.role || "worker"}${readiness?.state === "blocked" ? " (needs setup)" : ""}`)}</option>`).join("")}</select></label></details>${renderModelChoice({ draft, targets: getConversationTargets({ includeLocal: false }), connections: state.providerConnections, change: stepModelChange({ agentOption: selectedOption, taskScoped: taskScopedAssignment }) })}</div>`
           : '<div class="proposal-system-step"><strong>Handled automatically</strong><span>This routing step does not need an Agent assignment.</span></div>'}
         ${recommendation ? `<details class="proposal-recommendation-details"><summary><span>Why this assignment?</span><span>${escapeHtml(recommendation.agent_name || recommendation.agent_id || "Orchestrator recommendation")}</span></summary><div class="proposal-recommendation-block"><div class="proposal-recommendation-head"><strong>${escapeHtml(recommendation.agent_name || recommendation.agent_id || "Registry recommendation")}</strong><span class="badge ${Number(recommendation.score || 0) > 0 ? "success" : "warn"}">${escapeHtml(formatPlannerScore(Number(recommendation.score || 0)) || "n/a")}</span></div><small>${escapeHtml(recommendation.reason || "Selected from the available Agent registry.")}</small>${recommendationEvidenceChips}${recommendationEvidenceLines.map((line) => `<small>${escapeHtml(line)}</small>`).join("")}${recommendation.warnings?.length ? `<ul class="warning-list compact">${recommendation.warnings.map((warning) => `<li>${escapeHtml(warning)}</li>`).join("")}</ul>` : ""}</div></details>` : ""}
         <details class="proposal-technical-details"><summary>Technical details</summary><div class="proposal-technical-body"><div><strong>Step requirements</strong><span>${escapeHtml(parseCsv(draft.skillsText).length ? `${parseCsv(draft.skillsText).length} Skill restriction(s)` : "No step-specific Skill restriction")}</span><span>${escapeHtml(parseCsv(draft.toolsText).length ? `${parseCsv(draft.toolsText).length} tool permission(s)` : "No step-specific tool permission")}</span></div><div><strong>Input contract</strong><pre>${escapeHtml(draft.contextText || "Inherited from Mission state")}</pre></div><div><strong>Output contract</strong><pre>${escapeHtml(draft.outputContractText || "Structured result")}</pre></div></div></details>
@@ -21255,7 +20926,7 @@ function renderDagProposalGraph({ panel = false, proposal = state.planner.active
           const loop = source.loop ? `Up to ${source.loop.max_iterations || "bounded"} iterations` : "";
           const dependencies = layout.edges.filter((edge) => edge.valid && edge.to === node.id).map((edge) => drafts.find((candidate) => candidate.id === edge.from)?.name || edge.from).join(", ");
           const detail = [condition, loop, dependencies ? `After ${dependencies}` : "Start"].filter(Boolean).join(" / ");
-          return `<article class="route-compare-node proposal-workflow-node" data-proposal-node-id="${escapeHtml(node.id)}" data-node-kind="${escapeHtml(node.type)}" style="left: ${position.x}px; top: ${position.y}px;" title="${escapeHtml(`${node.name}: ${detail}`)}"><strong>${escapeHtml(node.name)}</strong><small>${escapeHtml(proposalNodeKindLabel(node.type))}</small><span>${escapeHtml(node.model || (proposalNodeNeedsAgent(node.type) ? "Task model (inherited)" : "System managed"))}</span><small>${escapeHtml(detail)}</small></article>`;
+          return `<article class="route-compare-node proposal-workflow-node" data-proposal-node-id="${escapeHtml(node.id)}" data-node-kind="${escapeHtml(node.type)}" style="left: ${position.x}px; top: ${position.y}px;" title="${escapeHtml(`${node.name}: ${detail}`)}"><strong>${escapeHtml(node.name)}</strong><small>${escapeHtml(proposalNodeKindLabel(node.type))}</small><span>${escapeHtml(node.model || node.pinnedRoute?.model || (proposalNodeNeedsAgent(node.type) ? "Task model (inherited)" : "System managed"))}</span><small>${escapeHtml(detail)}</small></article>`;
         }).join("")}
       </div>
     </div>
@@ -21317,6 +20988,12 @@ function renderDagProposalSummary() {
         <p>${escapeHtml(activeProposal.summary || "Review the proposed steps and Agent responsibilities before execution starts.")}</p>
         <div class="proposal-summary-facts"><span>${escapeHtml(`${executableNodeCount} executable step${executableNodeCount === 1 ? "" : "s"}`)}</span><span>${escapeHtml(publicPlanLabel)}</span><span>${escapeHtml(capabilityGapCount ? `${capabilityGapCount} capability gap${capabilityGapCount === 1 ? "" : "s"}` : "Agents ready")}</span></div>
       </div>
+      ${renderResearchCoverage(activeProposal.dag_definition?.nodes, escapeHtml, true)}
+      ${(activeProposal.dag_definition?.nodes || []).some((node) => node.output_contract?.delivery_mode === "conversation") ? `<p class="muted"><strong>Delivery:</strong> In this conversation</p>` : ""}
+      ${(activeProposal.dag_definition?.nodes || []).filter((node) => Array.isArray(node.metadata?.required_workspace_inputs) && node.metadata.required_workspace_inputs.length).map((node) =>
+        `<p class="muted"><strong>Required workspace files:</strong> ${escapeHtml(node.name)} — ${escapeHtml(node.metadata.required_workspace_inputs.join(", "))}</p>`).join("")}
+      ${(activeProposal.dag_definition?.nodes || []).filter((node) => Array.isArray(node.metadata?.optional_workspace_inputs) && node.metadata.optional_workspace_inputs.length).map((node) =>
+        `<p class="muted"><strong>Continue with a partial result if missing:</strong> ${escapeHtml(node.name)} — ${escapeHtml(node.metadata.optional_workspace_inputs.join(", "))}</p>`).join("")}
       <details class="proposal-protocol-details"><summary>Plan details</summary><div class="rail-kv-list compact-kv-list proposal-protocol-meta"><div><strong>Execution</strong><span>${escapeHtml(publicDecisionLabel)}${activeProposal.orchestration_decision?.risk_level ? ` / ${escapeHtml(activeProposal.orchestration_decision.risk_level)} risk` : ""}</span></div><div><strong>Source</strong><span>${escapeHtml(activeProposal.dag_definition?.source?.kind || "legacy")}</span></div><div><strong>Agent readiness</strong><span>${escapeHtml(capabilityPlanStatus || "not checked")}${capabilityGapCount ? ` / ${escapeHtml(String(capabilityGapCount))} blocking gap(s)` : ""}</span></div><div><strong>Proposal ID</strong><span>${escapeHtml(activeProposal.proposal_id)}</span></div><div><strong>Compiled workflow</strong><span>${escapeHtml(activeProposal.compiled_agent_dag_id || "not compiled")}</span></div></div>${renderProposalTracePanel()}</details>
     `
     : state.planner.proposalLoading
@@ -21918,25 +21595,6 @@ function renderSubAgentConversationPresentation(presentation, options = {}) {
   return `<div class="agent-conversation-thread">${assignment}${conversation}</div>`;
 }
 
-function subAgentResultPreview(presentation) {
-  const result = presentation.result;
-  if (!result) return "Waiting for this Agent to start.";
-  const compact = (value) => {
-    const text = String(value || "").trim();
-    if (text.length <= 360) return text;
-    const markers = ["一句话交付结论", "核心交付结论", "结论与下一步建议", "结论", "总结", "findings", "conclusion", "summary", "result"];
-    const markerIndex = markers.reduce((best, marker) => Math.max(best, text.toLowerCase().lastIndexOf(marker.toLowerCase())), -1);
-    return markerIndex > 0 ? `${text.slice(markerIndex, markerIndex + 357).trimEnd()}...` : `${text.slice(0, 357).trimEnd()}...`;
-  };
-  if (!result.structured) return compact(markdownPreviewText(result.text));
-  if (typeof result.structured.summary === "string" && result.structured.summary.trim()) return compact(result.structured.summary);
-  for (const key of ["text", "result", "message", "content", "answer", "output"]) {
-    if (typeof result.structured[key] === "string" && result.structured[key].trim()) return compact(markdownPreviewText(result.structured[key]));
-  }
-  const labels = visibleAgentResultEntries(result.structured).map(([key]) => agentFieldLabel(key));
-  return labels.length ? `Returned ${labels.slice(0, 3).join(", ")}${labels.length > 3 ? " and " + (labels.length - 3) + " more" : ""}.` : "Returned a structured result.";
-}
-
 function renderSubAgentTaskConversation(messages) {
   const detail = state.workspaceDetail || {};
   const binding = detail.session?.metadata?.agent_binding_snapshot || {};
@@ -22058,7 +21716,17 @@ function renderAgentDelegationPanel(detail = state.workspaceDetail) {
           </div>
           ${step.changedFiles.length || step.deliverables.length ? `<div class="task-runbook-receipt"><span class="badge ${step.acceptanceStatus === "verified" ? "success" : step.acceptanceStatus === "rejected" ? "danger" : "warn"}">${escapeHtml(step.acceptanceStatus)}</span><span>${escapeHtml(step.deliverables.slice(0, 2).join(" / ") || `${step.changedFiles.length} changed file${step.changedFiles.length === 1 ? "" : "s"}`)}</span>${step.changedFiles.slice(0, 3).map((file) => file.change_set_id ? `<button type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(file.change_set_id)}" data-path="${escapeHtml(file.relative_path || "")}" title="Preview this step's change"><code>${escapeHtml(file.relative_path || "Changed file")}</code></button>` : `<code>${escapeHtml(file.relative_path || "Changed file")}</code>`).join("")}${step.changedFiles.length > 3 ? `<small>+${escapeHtml(String(step.changedFiles.length - 3))} more</small>` : ""}</div>` : ""}
           ${agentInspectionView.renderPendingTaskAgentDagGate(detail, step.step_id)}
-          ${inspection.available ? `<button class="task-runbook-inspect" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(dag?.dag_id || "")}" data-node-id="${escapeHtml(step.step_id)}" title="${escapeHtml(inspection.detail)}">${escapeHtml(inspection.label)}</button>` : ""}
+          ${(() => {
+            const steerable = Boolean(item && typeof isSteerableDelegation === "function" && isSteerableDelegation(item, detail));
+            if (!inspection.available && !steerable) return "";
+            const steerBtn = steerable
+              ? `<button class="secondary task-runbook-steer-btn" type="button" data-action="select-main-steering-target" data-dag-id="${escapeHtml(item.dag_id)}" data-task-id="${escapeHtml(item.task_id)}" data-focus-composer="true" title="在主输入框中直接向该子 Agent 发送中途引导或补充上下文">中途引导</button>`
+              : "";
+            const inspectBtn = inspection.available
+              ? `<button class="task-runbook-inspect" type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(dag?.dag_id || "")}" data-node-id="${escapeHtml(step.step_id)}" title="${escapeHtml(inspection.detail)}">${escapeHtml(inspection.label)}</button>`
+              : "";
+            return `<div class="task-runbook-step-actions">${inspectBtn}${steerBtn}</div>`;
+          })()}
         </article>`;
       }).join("")}
       </div>
@@ -22073,6 +21741,7 @@ function renderTaskConversationRail(messages, options = {}) {
   const conversationTargets = getConversationTargets();
   const conversationTarget = getTaskConversationTarget(state.workspaceDetail);
   const sendingTarget = getSelectedConversationTarget(conversationTargets) || conversationTarget;
+  const handoff = conversationHandoff(state.workspaceDetail, sendingTarget);
   const disabledVerifiedConnection = providerConnectionSetupState(state.providerConnections).disabledVerifiedConnections[0] || null;
   const modelLoading = state.registryLoading;
   const modelSetupAction = modelLoading
@@ -22116,7 +21785,14 @@ function renderTaskConversationRail(messages, options = {}) {
     : [];
   const queuedConversationNeedsRecovery = queuedConversationMessages.some((item) => item?.last_error || item?.delivery_state === "awaiting_receipt");
   const queuedConversationNeedsReview = queuedConversationMessages.some((item) => item?.delivery_state === "recovery_required");
-  const sendDisabled = planningBlocksTaskComposerSend() || state.attachmentSaving || !state.planner.intent.trim() || !sendingTarget;
+  const isChildSubagentSession = state.workspaceDetail?.session?.metadata?.subagent === true;
+  const activeSubagentSteerTarget = !isChildSubagentSession && typeof subagentSteeringController !== "undefined"
+    ? subagentSteeringController.activeMainTarget(state.workspaceDetail)
+    : null;
+  const steeringTargetBusy = Boolean(activeSubagentSteerTarget && isActionLoading("subagent-steer", activeSubagentSteerTarget.task_id));
+  const sendDisabled = activeSubagentSteerTarget
+    ? steeringTargetBusy || !state.planner.intent.trim()
+    : planningBlocksTaskComposerSend() || state.attachmentSaving || !state.planner.intent.trim() || !sendingTarget;
   const interruptLoading = activeConversation
     ? isActionLoading("conversation-interrupt", activeConversation.requestId)
     : false;
@@ -22139,6 +21815,7 @@ function renderTaskConversationRail(messages, options = {}) {
     </header>
     ${parentTaskId ? `<div class="subagent-parent-banner"><span><strong>Sub Agent task</strong><small>This conversation belongs to a delegated DAG node.</small></span><button class="secondary" type="button" data-action="open-parent-agent-task" data-session-id="${escapeHtml(parentTaskId)}">Back to main task</button></div>` : ""}
     <section class="orchestrator-chat-panel task-conversation-panel">
+      ${!isChildSubagentSession && typeof renderLiveAgentSwimlaneStrip === "function" ? renderLiveAgentSwimlaneStrip({ detail: state.workspaceDetail, activeTargetTaskId: activeSubagentSteerTarget?.task_id || "", escapeHtml }) : ""}
       <div class="task-conversation-scroll" data-task-conversation-scroll>
         ${state.workspaceDetail?.conversation_summary?.has_more ? `<button class="secondary task-conversation-load-earlier" type="button" data-action="load-earlier-conversation-messages" ${state.workspaceDetail.conversation_summary.loading_older ? "disabled" : ""}>${state.workspaceDetail.conversation_summary.loading_older ? "Loading earlier messages..." : "Load earlier messages"}</button>` : ""}
         ${state.workspaceDetail?.conversation_action_summary?.has_more ? `<button class="secondary task-conversation-load-earlier" type="button" data-action="load-earlier-conversation-actions" ${state.workspaceDetail.conversation_action_summary.loading ? "disabled" : ""}>${state.workspaceDetail.conversation_action_summary.loading ? "Loading earlier tool activity..." : "Load earlier tool activity"}</button>` : ""}
@@ -22147,16 +21824,22 @@ function renderTaskConversationRail(messages, options = {}) {
         ${renderOrchestratorConversation(messages)}
         ${workflowSuggestion}
         ${checkpointNotice}
+        ${options.center && conversationGuidance.statusKey === "partial_delivery" ? renderPartialDeliveryRepair(state.workspaceDetail) : ""}
         ${state.planner.error ? `<div class="alert danger inline-alert">${escapeHtml(state.planner.error)}</div>` : ""}
         <div class="task-memory-recommendations" data-task-memory-recommendations>${renderTaskMemoryRecommendationContent()}</div>
       </div>
       <div class="orchestrator-composer task-chat-composer" data-conversation-file-drop="true">
+        ${handoff ? `<details class="task-model-handoff"><summary>Continue this task with ${escapeHtml(handoff.to)}</summary><div><p>Previous model: ${escapeHtml(handoff.from)}. The next message uses this task's saved conversation.</p>${handoff.constraints ? `<p><strong>Task constraints</strong> ${escapeHtml(handoff.constraints)}</p>` : ""}${handoff.completed.length ? `<p><strong>Completed steps</strong> ${escapeHtml(handoff.completed.join(" · "))}</p>` : ""}${handoff.outputs.length ? `<p><strong>Outputs</strong> ${escapeHtml(handoff.outputs.join(" · "))}</p>` : ""}</div></details>` : ""}
         <div class="task-composer-context" aria-live="polite"><span class="status-dot ${escapeHtml(conversationGuidance?.tone || "neutral")} ${activeConversation ? "is-running" : ""}" aria-hidden="true"></span><span class="task-composer-context-status">${escapeHtml(activeConversation ? activeConversation.phase?.summary || "Working on the previous message" : conversationGuidance?.statusLabel || "Ready for your next instruction")}</span></div>
+        ${renderTaskWorkspaceCodingStrip({ session: state.workspaceDetail?.session, toolbarState: codingToolbarState, terminalOpen: Boolean(workspaceTerminalPanel?.getState?.()?.open), escapeHtml })}
         ${attachments.length ? `<div class="task-chat-attachments">${attachments.slice(-6).map((attachment) => `<span class="task-chat-attachment" title="${escapeHtml(attachment.summary || attachment.storage_uri || attachment.name)}"><span>${escapeHtml(attachment.name || "Attached file")}</span><button class="icon-button" type="button" data-action="remove-conversation-attachment" data-attachment-id="${escapeHtml(attachment.attachment_id)}" title="Remove attachment" aria-label="Remove ${escapeHtml(attachment.name || "attachment")}" ${state.attachmentSaving ? "disabled" : ""}>&#10005;</button></span>`).join("")}</div>` : ""}
         ${pendingConversationFiles.length ? `<div class="task-chat-attachments" aria-label="Files waiting to attach">${pendingConversationFiles.map((file, index) => `<span class="task-chat-attachment" title="Will attach when the Task starts"><span>${escapeHtml(file?.name || `pasted-file-${index + 1}`)}</span><button class="icon-button" type="button" data-action="remove-pending-conversation-file" data-file-index="${index}" title="Remove pending file" aria-label="Remove pending file">&#10005;</button></span>`).join("")}</div>` : ""}
         ${queuedConversationMessages.length ? `<div class="task-chat-queue" aria-live="polite"><div class="task-chat-queue-heading"><span>Waiting queue</span><small>${queuedConversationMessages.length} message${queuedConversationMessages.length === 1 ? "" : "s"}</small>${queuedConversationNeedsRecovery ? '<button class="mini-button" type="button" data-action="retry-queued-conversation-messages">Retry queued messages</button>' : ""}${queuedConversationNeedsReview ? '<button class="mini-button" type="button" data-action="review-queued-conversation-recovery">Review saved state</button>' : ""}</div>${queuedConversationMessages.map((item, index) => `<div class="task-chat-queue-item"><span class="task-chat-queue-index">${index + 1}</span><span class="task-chat-queue-text">${escapeHtml(item.content)}${item.delivery_state === "pending_acceptance" ? '<small>Not yet confirmed by server</small>' : item.delivery_state === "queued" && item.server_accepted ? `<small>${item.mode === "steer" ? "Saved; applies after the current operation" : "Saved in server queue"}</small>` : item.delivery_state === "dispatching" ? '<small>Execution claimed</small>' : item.delivery_state === "recovery_required" ? '<small>Needs review of saved task state</small>' : item.delivery_state === "awaiting_receipt" ? '<small>Checking saved delivery</small>' : item.delivery_state === "awaiting_completion" ? '<small>Response still in progress</small>' : item.last_error ? '<small>Delivery needs recovery</small>' : ""}${item.last_error ? `<small>${escapeHtml(item.last_error)}</small>` : ""}</span><button class="icon-button" type="button" data-action="remove-queued-conversation-message" data-queue-id="${escapeHtml(item.queue_id)}" title="Remove from waiting queue" aria-label="Remove queued message">&#10005;</button></div>`).join("")}</div>` : ""}
+        ${!isChildSubagentSession && typeof renderMainComposerSteeringBar === "function" && typeof subagentSteeringController !== "undefined" ? renderMainComposerSteeringBar(state.workspaceDetail, subagentSteeringController.getMainState(), { escapeHtml, busy: steeringTargetBusy }) : ""}
         ${mentionFiles.length ? `<div class="workspace-mention-chips" aria-label="Referenced Workspace files">${mentionFiles.map((relativePath) => `<span class="workspace-mention-chip" title="${escapeHtml(relativePath)}"><span aria-hidden="true">@</span><span>${escapeHtml(relativePath)}</span><button class="icon-button" type="button" data-action="remove-workspace-mention" data-path="${escapeHtml(relativePath)}" aria-label="Remove ${escapeHtml(relativePath)}">&#10005;</button></span>`).join("")}</div>` : ""}
-        <textarea rows="2" aria-label="Message My Mate" data-field="planner.intent" placeholder="Add context or adjust direction...">${escapeHtml(state.planner.intent)}</textarea>
+        ${activeSubagentSteerTarget
+          ? `<textarea rows="2" aria-label="Message My Mate" data-field="planner.intent" placeholder="${escapeHtml(`向「${activeSubagentSteerTarget.node_name}」发送中途引导（Ctrl+Enter 发送）...`)}">${escapeHtml(state.planner.intent)}</textarea>`
+          : `<textarea rows="2" aria-label="Message My Mate" data-field="planner.intent" placeholder="Add context or adjust direction...">${escapeHtml(state.planner.intent)}</textarea>`}
         <div class="workspace-mention-picker" data-workspace-mention-picker>${renderWorkspaceMentionPickerContent()}</div>
         <div class="task-chat-composer-toolbar"><div class="task-chat-toolbar-start"><button class="icon-button task-chat-attach" type="button" data-action="pick-conversation-file" title="Attach files" aria-label="Attach files" ${state.attachmentSaving || (state.planning && !activeConversation) ? "disabled" : ""}>&#128206;</button><input class="hidden-file-input" type="file" multiple data-field="conversation.filePicker" data-key="${escapeHtml(String(state.attachmentFilePickerKey))}" accept=".md,.txt,.json,.csv,.yaml,.yml,.xml,.html,.css,.js,.mjs,.jsx,.ts,.tsx,.py,.java,.go,.rs,.sql,.log,.ini,.toml,.sh,.svg,.pdf,.docx,.pptx,.xlsx,image/png,image/jpeg,image/webp,image/gif,text/*" /><div class="task-chat-context-controls">${renderConversationModelPicker({ conversationTargets, selectedTarget: sendingTarget, targetDetail: conversationTargetDetail })}${sendingTarget ? "" : modelSetupAction}${renderTaskExecutionOptions(state.workspaceDetail)}</div></div>${activeConversation ? `<button class="secondary" type="button" data-action="orchestrator-steer-message" ${sendDisabled ? "disabled" : ""}>Adjust current task</button><button class="secondary danger-action task-chat-stop" type="button" data-action="interrupt-conversation" title="Stop this response and save progress" aria-label="Stop and save progress" ${interruptLoading || interruptRequested ? "disabled" : ""}>${interruptLoading || interruptRequested ? "Stopping…" : "Stop"}</button>` : ""}<button class="icon-button primary task-chat-send" data-action="orchestrator-send-message" title="Send message (Ctrl + Enter)" aria-label="Send message" ${sendDisabled ? "disabled" : ""}>&#8593;</button></div>
       </div>
@@ -22224,16 +21907,29 @@ function renderGeneratedMissionWorkspace(input) {
   return output.join("");
 }
 
-function getConversationTargets() {
-  return verifiedConversationTargets(visibleProviderConnections());
+function getConversationTargets({ includeLocal = true } = {}) {
+  const targets = verifiedConversationTargets(visibleProviderConnections());
+  if (includeLocal && !state.desktop.localAgentsError) {
+    for (const [id, connection, displayModel] of [
+      ["codex", state.desktop.localCodexConnection, "Local Codex"],
+      ["claude", state.desktop.localClaudeConnection, "Local Claude Code"],
+    ]) {
+      if (connection && state.desktop.localAgents?.some(agent => agent.id === id && agent.status === "signed_in")) {
+        targets.push({ connection, model: connection.default_model, displayModel });
+      }
+    }
+  }
+  return targets;
 }
 
 function getSelectedConversationTarget(targets = getConversationTargets()) {
-  return targets.find(
+  const selected = targets.find(
     (target) =>
       target.connection.connection_id === state.planner.conversationProviderConnectionId &&
       target.model === state.planner.conversationModel,
-  ) || targets[0] || null;
+  );
+  if (selected || state.planner.conversationProviderConnectionId?.startsWith("_desktop-local-")) return selected || null;
+  return targets.find(target => target.connection.metadata?.desktop_local !== true) || null;
 }
 
 function closeArtifactPreview() {
@@ -22439,6 +22135,7 @@ function renderOrchestratorWorkbench() {
             <div class="task-start-copy"><span class="task-start-kicker">New task</span><h3>${escapeHtml(title)}</h3></div>
             ${!taskWorkspaceReady ? `<div class="task-workspace-required"><span><strong>Choose a workspace</strong><small>Tasks need a folder for context and output files.</small></span><button class="secondary" data-action="open-workspace-creator">Add Workspace</button></div>` : ""}
             <div class="task-start-composer">
+              ${renderTaskWorkspaceCodingStrip({ session: null, toolbarState: codingToolbarState, terminalOpen: Boolean(workspaceTerminalPanel?.getState?.()?.open), escapeHtml })}
               ${pendingConversationFiles.length ? `<div class="task-chat-attachments" aria-label="Files waiting to attach">${pendingConversationFiles.map((file, index) => `<span class="task-chat-attachment" title="Will attach when the Task starts"><span>${escapeHtml(file?.name || `pasted-file-${index + 1}`)}</span><button class="icon-button" type="button" data-action="remove-pending-conversation-file" data-file-index="${index}" title="Remove pending file" aria-label="Remove pending file">&#10005;</button></span>`).join("")}</div>` : ""}
               ${workspaceMentionFiles().length ? `<div class="workspace-mention-chips" aria-label="Referenced Workspace files">${workspaceMentionFiles().map((relativePath) => `<span class="workspace-mention-chip" title="${escapeHtml(relativePath)}"><span aria-hidden="true">@</span><span>${escapeHtml(relativePath)}</span><button class="icon-button" type="button" data-action="remove-workspace-mention" data-path="${escapeHtml(relativePath)}" aria-label="Remove ${escapeHtml(relativePath)}">&#10005;</button></span>`).join("")}</div>` : ""}
               <textarea rows="4" aria-label="Task description" data-field="planner.intent" placeholder="Describe a task, outcome, or problem...">${escapeHtml(state.planner.intent)}</textarea>
@@ -22502,7 +22199,7 @@ function getTaskConversationTarget(detail = state.workspaceDetail) {
     "";
   const connection = state.providerConnections.find(
     (item) => item.connection_id === connectionId,
-  );
+  ) || [state.desktop.localCodexConnection, state.desktop.localClaudeConnection].find(item => item?.connection_id === connectionId);
   if (connection && model) return { connection, model };
   return getSelectedConversationTarget();
 }
@@ -22569,18 +22266,23 @@ function renderTaskGuideRail(detail) {
       : proposalAwaitingReview
         ? '<span class="badge warn">Needs your decision</span>'
         : "");
+  const hasAcceptedGaps = (step) => step.status === "completed" &&
+    delegationByNode.get(delegationKey(step.dag_id, step.step_id))?.result_status === "partial";
+  const partialSteps = visibleSteps.filter(hasAcceptedGaps).length;
   const statusCounts = [
     ["Working", visibleSteps.filter((step) => step.status === "working").length, "info"],
     ["Waiting", visibleSteps.filter((step) => step.status === "waiting_human").length, "warn"],
     ["Failed", visibleSteps.filter((step) => step.status === "failed").length, "danger"],
-    ["Succeeded", completed, "success"],
+    ["Succeeded", completed - partialSteps, "success"],
+    ["Completed with gaps", partialSteps, "warn"],
     ["Skipped", skipped, "neutral"],
     ["Queued", visibleSteps.filter((step) => step.status === "queued").length, "neutral"],
   ].filter(([, count]) => count > 0);
   const recoveryGroups = recoveryGateGroups(visibleSteps);
   const groupedGateIds = new Set(recoveryGroups.flat().map((step) => step.gate_id));
   const renderWorkflowNode = (step) => {
-    const tone = guideStepTone(step.status);
+    const partial = hasAcceptedGaps(step);
+    const tone = partial ? "warn" : guideStepTone(step.status);
     const inspection = agentStepInspectionPresentation(
       step,
       delegationByNode.get(delegationKey(step.dag_id, step.step_id)) || null,
@@ -22602,7 +22304,7 @@ function renderTaskGuideRail(detail) {
     return `<div class="task-workflow-node-wrap"><button type="button" class="task-workflow-node ${tone} ${step.status === "working" ? "is-running" : ""}" ${inspection.available ? `data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(step.dag_id || detail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(step.step_id)}" title="${escapeHtml(inspection.detail)}"` : "disabled"}>
       <span class="task-workflow-node-marker ${tone}" aria-hidden="true">${step.status === "completed" ? "&#10003;" : escapeHtml(String(step.index + 1))}</span>
       <span class="task-workflow-node-copy"><strong>${escapeHtml(step.title)}</strong><small>${escapeHtml([step.agent_name, dependencyNames ? `After ${dependencyNames}` : "Start"].filter(Boolean).join(" / "))}</small></span>
-      <span class="badge ${step.automatic_retry && step.status !== "waiting_human" ? "info" : tone}">${escapeHtml(step.automatic_retry && step.status !== "waiting_human" ? "Retrying" : guideStepLabel(step.status))}</span>
+      <span class="badge ${step.automatic_retry && step.status !== "waiting_human" ? "info" : tone}">${escapeHtml(step.automatic_retry && step.status !== "waiting_human" ? "Retrying" : partial ? "Completed with gaps" : guideStepLabel(step.status))}</span>
     </button>${pendingGate}</div>`;
   };
   const workflowMap = proposalAwaitingReview
@@ -22617,8 +22319,8 @@ function renderTaskGuideRail(detail) {
   const currentSteps = visibleSteps.filter((step) => step.status === "working");
   return `<section class="task-guide-rail task-workflow-rail" aria-label="Task activity">
     ${!proposalAwaitingReview ? `<header><div><h3>Progress</h3>${detail?.agent_dag?.title ? `<small>${escapeHtml(detail.agent_dag.title)}</small>` : ""}</div>${headerAction}</header>
-    <div class="task-activity-progress-summary"><span>${escapeHtml(visibleSteps.length ? `${progressCount} of ${visibleSteps.length} steps done` : "No steps started")}</span>${renderTaskWorkflowProgressButton(detail)}</div>
-    ${visibleSteps.length ? `<div class="task-activity-progress-track" role="progressbar" aria-label="Workflow steps completed" aria-valuemin="0" aria-valuemax="${visibleSteps.length}" aria-valuenow="${progressCount}"><span style="width:${progressCount / visibleSteps.length * 100}%"></span></div>` : ""}
+    <div class="task-activity-progress-summary"><span>${escapeHtml(guidance.statusKey === "partial_delivery" ? guidance.statusLabel : visibleSteps.length ? `${progressCount} of ${visibleSteps.length} steps done` : "No steps started")}</span>${renderTaskWorkflowProgressButton(detail)}</div>
+    ${visibleSteps.length && guidance.statusKey !== "partial_delivery" ? `<div class="task-activity-progress-track" role="progressbar" aria-label="Workflow steps completed" aria-valuemin="0" aria-valuemax="${visibleSteps.length}" aria-valuenow="${progressCount}"><span style="width:${progressCount / visibleSteps.length * 100}%"></span></div>` : ""}
     ${currentSteps.length ? `<ul class="task-activity-current" aria-label="Currently running steps">${currentSteps.map((step) => `<li><span class="status-dot info agent-running-indicator" aria-hidden="true"></span><span>${escapeHtml(step.title)}</span></li>`).join("")}</ul>` : ""}
     ${renderTaskDagControl(detail?.agent_dag, state.agentOrchestration?.saving, escapeHtml)}` : ""}
     <details class="task-workflow-details" data-task-guide-group="${escapeHtml(workflowDisclosureKey)}" ${workflowExpanded ? "open" : ""}>
@@ -22627,6 +22329,14 @@ function renderTaskGuideRail(detail) {
       ${recoveryGroups.map((group) => renderRecoveryGateGroupMarkup(group, detail?.agent_dag?.dag_id || "", escapeHtml)).join("")}${workflowMap}
     </details>
   </section>`;
+}
+
+function renderPartialDeliveryRepair(detail) {
+  const paths = detail?.agent_dag_partial_repair?.paths;
+  const dagId = detail?.agent_dag?.dag_id;
+  if (!dagId || !paths?.length) return "";
+  const pending = isActionLoading("task-agent-dag-partial-repair", dagId);
+  return `<div class="task-output-review-bar" role="status"><span><strong>${escapeHtml(userTaskStatus("partial_delivery", detail).label)}</strong><small>Add to the workspace: ${escapeHtml(paths.join(", "))}</small></span><button class="primary" type="button" data-action="continue-partial-task-agent-dag" data-dag-id="${escapeHtml(dagId)}" ${pending ? "disabled" : ""}>${pending ? "Continuing…" : "Continue after adding files"}</button></div>`;
 }
 
 function renderTaskOutputsRail(detail) {
@@ -22638,9 +22348,14 @@ function renderTaskOutputsRail(detail) {
     ? detail.workspace_change_set
     : null;
   const result = taskResultPresentation(detail);
+  const guidance = buildTaskExperience(detail).guidance;
+  const pullRequest = detail?.session?.metadata?.task_pull_request;
   return `<section class="task-output-rail" aria-label="Task outputs">
     <div class="task-rail-section-title"><span class="task-start-kicker">Outputs</span><strong>Files and deliverables</strong></div>
-    <div class="task-output-status ${escapeHtml(result.tone)}" role="status"><span class="status-dot ${escapeHtml(result.tone)}"></span><span><strong>${escapeHtml(result.label)}</strong>${result.detail ? `<small>${escapeHtml(result.detail)}</small>` : ""}</span></div>
+    <div class="task-output-status ${escapeHtml(guidance.tone)}" role="status"><span class="status-dot ${escapeHtml(guidance.tone)}"></span><span><strong>${escapeHtml(guidance.statusLabel)}</strong>${result.detail ? `<small>${escapeHtml(result.detail)}</small>` : ""}</span></div>
+    ${/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/\d+$/u.test(pullRequest?.url || "") ? `<div class="task-output-review-bar"><span><strong>Pull request created</strong><small>${escapeHtml(pullRequest.branch)}</small></span><a class="secondary" href="${escapeHtml(pullRequest.url)}" target="_blank" rel="noopener noreferrer">Open pull request</a></div>` : ""}
+    ${guidance.statusKey === "partial_delivery" ? renderPartialDeliveryRepair(detail) : ""}
+    ${renderResearchCoverage(detail?.agent_dag?.nodes, escapeHtml)}
     ${pendingChangeSet && result.canApplyChangeSet ? `<div class="task-output-review-bar" role="status"><span><strong>Review required</strong><small>${escapeHtml(`${pendingChangeSet.changes?.length || 0} file${pendingChangeSet.changes?.length === 1 ? "" : "s"} will change`)}</small></span><div><button class="secondary" type="button" data-action="open-workspace-diff-preview" data-change-set-id="${escapeHtml(pendingChangeSet.change_set_id)}" data-path="">View diff</button>${isGeneratedFileChangeSet(pendingChangeSet) ? `<button class="primary" type="button" data-action="review-task-workspace-change" data-change-set-id="${escapeHtml(pendingChangeSet.change_set_id)}">Review &amp; save</button>` : ""}</div></div>` : pendingChangeSet ? `<div class="alert danger inline-alert" role="alert"><strong>Change Set cannot be applied</strong><span>${escapeHtml(result.detail || (detail?.agent_dag ? "Required DAG acceptance checks have not all passed." : "Required task acceptance evidence has not passed."))}</span></div>` : ""}
     ${renderTaskResults(detail)}
     ${supporting.length ? `<details class="task-supporting-outputs"><summary>Supporting outputs <span>${escapeHtml(String(supporting.length))}</span></summary><div>${supporting.map((item) => `<button type="button" data-action="open-agent-delegation-conversation" data-dag-id="${escapeHtml(item.dag_id || detail?.agent_dag?.dag_id || "")}" data-node-id="${escapeHtml(item.node_id)}"><span><strong>${escapeHtml(item.role_label || item.node_name)}</strong><small>${escapeHtml(item.latest_summary || "Agent evidence")}</small></span><span>${item.artifacts?.length ? escapeHtml(String(item.artifacts.length)) : "Summary"}</span></button>`).join("")}</div></details>` : ""}
@@ -22702,7 +22417,11 @@ function activeTaskRailTabId(detail) {
     const legacySelected = state.ui.taskRailUserSelected ? state.ui.taskRailTab : fallback;
     return tabs.includes(legacySelected) ? legacySelected : fallback;
   }
+  const firstVisit = !workbench.getSession(sessionId);
   workbench.setActiveSession(sessionId);
+  if (firstVisit && !state.ui.taskRailUserSelected) {
+    workbench.selectView(sessionId, taskWorkbenchRouteForRailTab(fallback));
+  }
   if (state.ui.taskRailUserSelected && tabs.includes(state.ui.taskRailTab)) {
     const requestedRoute = taskWorkbenchRouteForRailTab(state.ui.taskRailTab);
     const currentRoute = workbench.getSession(sessionId);
@@ -22937,6 +22656,14 @@ function getInboxOpenCount() {
     workspaceReviewController.getOpenCount();
 }
 
+function getInboxPartialDeliveries() {
+  const openSessionId = state.workspaceDetail?.session?.session_id;
+  return state.missions.filter(item => !item.archived && !item.hidden &&
+      (item.agent_dag_partial_delivery === true || item.session_id === openSessionId))
+    .map(item => ({ item, labels: getTaskInventoryLabels(item) }))
+    .filter(({ labels }) => labels.statusKey === "partial_delivery");
+}
+
 function getVisibleInboxNotifications() {
   const approvalIds = new Set(state.inbox.approvals.map((item) => item.approval_id));
   const inputIds = new Set(state.inbox.humanInputs.map((item) => item.input_request_id));
@@ -22954,6 +22681,7 @@ function workspaceReviewViewContext() {
     desktop: state.desktop,
     activeNav: state.activeNav,
     taskReviewOpen: state.ui.taskWorkspaceChangeOpen,
+    diffComments: diffCommentsState,
   };
 }
 
@@ -22970,6 +22698,7 @@ function renderInboxWorkspace() {
   const humanInputs = state.inbox.humanInputs || [];
   const alerts = state.inbox.alerts || [];
   const notifications = getVisibleInboxNotifications();
+  const partialDeliveries = getInboxPartialDeliveries();
   const count = getInboxOpenCount();
   const resourcePresentation = asyncResourcePresentation(state.resources.inbox, count);
   const loadingWithoutData = resourcePresentation === "loading" && count === 0;
@@ -22981,6 +22710,7 @@ function renderInboxWorkspace() {
       </div>
       ${resourcePresentation === "stale" || resourcePresentation === "error" ? renderResourceStatus(state.resources.inbox, count, { errorTitle: "Inbox unavailable", staleTitle: "Showing saved Inbox items" }) : ""}
       ${renderWorkspaceReviewSurface()}
+      ${partialDeliveries.length ? `<section class="inbox-list" aria-label="Partial deliveries">${partialDeliveries.map(({ item, labels }) => `<article class="inbox-item"><span class="inbox-item-kind">${escapeHtml(labels.subtitle)}</span><div><strong>${escapeHtml(labels.title)}</strong></div><div class="inbox-item-actions"><button class="secondary" type="button" data-action="open-inbox-task" data-session-id="${escapeHtml(item.session_id)}">View partial result</button></div></article>`).join("")}</section>` : ""}
       <div class="inbox-list">
         ${loadingWithoutData ? renderResourceSkeleton("Loading Inbox", 4) : ""}
         ${notifications.map((notification) => `
@@ -23087,7 +22817,7 @@ function scheduleAuthorizationCopy(mode) {
 }
 
 function renderScheduleManager() {
-  return renderScheduleManagerView({ state, getConversationTargets, conversationTargetValue, asyncResourcePresentation, escapeHtml, renderResourceStatus, AUTONOMY_MODES, autonomyModeCopy, scheduleAuthorizationCopy, formatWorkspaceTimestamp, renderResourceSkeleton });
+  return renderScheduleManagerView({ state, getConversationTargets: () => getConversationTargets({ includeLocal: false }), conversationTargetValue, asyncResourcePresentation, escapeHtml, renderResourceStatus, AUTONOMY_MODES, autonomyModeCopy, scheduleAuthorizationCopy, formatWorkspaceTimestamp, renderResourceSkeleton });
 }
 
 function renderScheduledWorkspace() {
@@ -23138,6 +22868,8 @@ function renderProductSettingsPanel() {
       </div>
       ${renderAutomationSettings({ state, desktopHost, escapeHtml })}
       ${renderRemoteAccessSettings({ desktopHost })}
+      ${renderImChannelsSettingsCard()}
+      ${renderComputerUseSettingsCard()}
       ${renderMemoryControl({ state, escapeHtml })}
       <section class="autonomy-policy-panel">
         <div class="autonomy-policy-heading">
@@ -23493,7 +23225,7 @@ function renderTaskWorkspaceSurface({ prependConversation = false } = {}) {
     // previous branch replaced the whole action group with an empty string
     // while Conversation was visible, making DAG progress disappear until a
     // full render or navigation.
-    actions.innerHTML = `${state.ui.taskConversationVisible ? "" : '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>'}${state.workspaceDetail ? renderTaskExecutionCenterTrigger(state.workspaceDetail) : ""}`;
+    actions.innerHTML = `${state.ui.taskConversationVisible ? "" : '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>'}${state.workspaceDetail && typeof renderTopbarHarnessControls === "function" ? renderTopbarHarnessControls({ detail: state.workspaceDetail, terminalOpen: Boolean(workspaceTerminalPanel?.getState?.()?.open), escapeHtml }) : ""}${state.workspaceDetail ? renderTaskExecutionCenterTrigger(state.workspaceDetail) : ""}`;
   }
 
   for (const child of [...workspace.children]) {
@@ -23694,7 +23426,7 @@ function render() {
           <div>${taskWorkspaceActive ? renderTaskWorkspaceHeader(state.workspaceDetail) : `<div class="title-row">${titleStatus ? `<span class="status-dot ${escapeHtml(titleStatus.tone)} ${titleStatus.running ? "is-running" : ""} task-title-status" data-task-title-status aria-hidden="true"></span>` : ""}<h2>${escapeHtml(workspaceTitle)}</h2>${titleBadge ? `<span class="badge ${escapeHtml(titleBadgeTone)}">${escapeHtml(titleBadge)}</span>` : ""}</div>${workspaceSubtitle ? `<p>${escapeHtml(workspaceSubtitle)}</p>` : ""}`}</div>
           <div class="actions">
             ${state.activeNav === "orchestrator"
-              ? state.workflowPreview?.embedded ? "" : `${workspaceSession && !state.ui.taskConversationVisible ? '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>' : ""}${workspaceSession ? renderTaskExecutionCenterTrigger(state.workspaceDetail) : ""}`
+              ? state.workflowPreview?.embedded ? "" : `${workspaceSession && !state.ui.taskConversationVisible ? '<button class="icon-button" data-action="show-task-conversation" title="Show conversation" aria-label="Show conversation">&#9776;</button>' : ""}${workspaceSession && typeof renderTopbarHarnessControls === "function" ? renderTopbarHarnessControls({ detail: state.workspaceDetail, terminalOpen: Boolean(workspaceTerminalPanel?.getState?.()?.open), escapeHtml }) : ""}${workspaceSession ? renderTaskExecutionCenterTrigger(state.workspaceDetail) : ""}`
               : state.activeNav === "inbox"
                 ? `<button class="secondary" data-action="refresh-inbox" ${state.inbox.loading ? "disabled" : ""}>${state.inbox.loading ? "Refreshing..." : "Refresh"}</button>`
               : state.activeNav === "scheduled"
@@ -23743,7 +23475,12 @@ function render() {
     ${renderStudioSetupModal()}
     ${renderWorkspaceCreator()}
     ${renderArtifactPreviewModal()}
-    ${workspaceReviewView.renderWorkspaceDiffPreviewModal(state.workspaceReview.preview)}
+    ${workspaceReviewView.renderWorkspaceDiffPreviewModal(state.workspaceReview.preview, {
+      available: Boolean(desktopHost?.workspace?.publishPullRequest && state.desktop.workspace?.capabilityId),
+      loading: isActionLoading("task-pull-request", state.workspaceReview.preview?.changeSetId),
+      commands: taskPullRequestReviewCommands(state.workspaceReview.preview?.detail),
+      diffComments: diffCommentsState,
+    })}
     ${taskActivityView.renderTaskWorkflowInspectionModal(state.workspaceDetail, state.taskWorkflowInspection)}
     ${agentInspectionView.renderAgentDelegationConversationModal(agentInspectionWorkspace(), state.agentInspection)}
     ${renderCommandPalette()}
@@ -23952,6 +23689,14 @@ function handleChange(target) {
     }
     state.agentOrchestration.agentDraft[key] = value;
     markAgentDraftDirty();
+    if (key === "executor") {
+      if (value === "deepseek-harness") {
+        const draft = state.agentOrchestration.agentDraft;
+        state.agentOrchestration.agentDraft = configureDeepSeekHarness(draft, agentEditorConnections());
+      }
+      render();
+      return;
+    }
     if (key === "deniedSkills") {
       syncAgentDeniedSkillWarning();
       return;
@@ -23969,7 +23714,17 @@ function handleChange(target) {
       return;
     }
     if (key === "connectionId") {
-      const binding = preferredAgentBinding(state.providerConnections, value, state.agentOrchestration.agentDraft.model);
+      const draft = state.agentOrchestration.agentDraft;
+      const connections = agentEditorConnections(draft.executor);
+      const binding = preferredAgentBinding(connections, value, draft.model);
+      if (connections.some((connection) => connection.connection_id === value && connection.metadata?.desktop_local === true)) {
+        state.agentOrchestration.agentDraft = {
+          ...applyAgentSkillMode(draft, AGENT_SKILL_MODES.none),
+          routingMode: "pinned", capabilityPreset: "custom", allowedTools: "",
+          workspaceRead: false, workspaceWrite: false, allowDelegation: false,
+          allowModelEscalation: false, fallbackModels: "",
+        };
+      }
       state.agentOrchestration.agentDraft.connectionId = value;
       state.agentOrchestration.agentDraft.model = binding.connectionId === value ? binding.model : "";
       render();
@@ -24348,22 +24103,10 @@ function handleChange(target) {
   if (field === "connection.status") updateProviderConnectionEditor({ status: value });
   if (field === "connection.name") updateProviderConnectionEditor({ name: value });
   if (field === "connection.preset") {
-    const preset = PROVIDER_PRESETS[value] || PROVIDER_PRESETS.custom;
-    const model = preset.model || "";
-    const defaults = PROVIDER_DEFAULTS[preset.runtime] || {};
-    updateProviderConnectionEditor({
-      preset: value,
-      agentRuntime: preset.runtime,
-      provider: preset.provider,
-      protocol: preset.protocol,
-      baseUrl: preset.baseUrl || "",
-      models: [model],
-      defaultModel: model,
-      credentialEnv: defaults.credentialEnv || "",
-      ...(state.setup.open && state.registryEditor.connection.mode === "new"
-        ? { name: `${preset.label} default` }
-        : {}),
-    });
+    updateProviderConnectionEditor(applyProviderPresetPatch(value, {
+      setupOpen: state.setup.open,
+      mode: state.registryEditor.connection.mode,
+    }));
     render();
     return;
   }
@@ -24880,6 +24623,7 @@ document.addEventListener("click", (event) => {
   if (action === "pause-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "pause"); return; }
   if (action === "resume-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "resume"); return; }
   if (action === "aggregate-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "aggregate"); return; }
+  if (action === "continue-partial-task-agent-dag") { void continuePartialTaskAgentDag(button.dataset.dagId || ""); return; }
   if (action === "cancel-agent-dag") { void applyAgentDagAction(button.dataset.dagId || "", "cancel"); return; }
   if (action === "resolve-agent-dag-gate") { void resolveAgentDagGateFromStudio(button.dataset.dagId || "", button.dataset.gateId || "", button.dataset.approved === "true", button.dataset.decision || ""); return; }
   if (action === "resolve-task-agent-dag-gate") { void resolveTaskAgentDagGate(button.dataset.dagId || "", button.dataset.gateId || "", button.dataset.decision || "continue"); return; }
@@ -24887,6 +24631,7 @@ document.addEventListener("click", (event) => {
   if (action === "apply-agent-dag-state-edit") { void reviewAgentDagStateEditFromStudio(button.dataset.dagId || "", button.dataset.editId || "", "apply"); return; }
   if (action === "reject-agent-dag-state-edit") { void reviewAgentDagStateEditFromStudio(button.dataset.dagId || "", button.dataset.editId || "", "reject"); return; }
   if (action === "fork-agent-dag") { void forkAgentDagFromStudio(button.dataset.dagId || ""); return; }
+  if (typeof subagentSteeringController !== "undefined" && subagentSteeringController.handleClickAction(action, button)) return;
   if (action === "open-agent-delegation-conversation") {
     if (state.workflowPreview?.runtime?.dag?.dag_id === button.dataset.dagId) {
       void openWorkflowProgressConversation(button.dataset.dagId, button.dataset.nodeId);
@@ -25329,7 +25074,17 @@ document.addEventListener("click", (event) => {
     const notificationId = button.dataset.notificationId || "";
     const sessionId = button.dataset.sessionId || "";
     if (notificationId) void updateNotification(notificationId, "read");
-    if (sessionId) void openSessionFromCommand("orchestrator", sessionId);
+    if (sessionId) void openSessionFromCommand("orchestrator", sessionId).then(() => {
+      if (state.selectedSessionId !== sessionId) return;
+      const guidance = buildTaskExperience(state.workspaceDetail).guidance;
+      if (guidance.statusKey === "needs_decision") {
+        openTaskActivityRail("task");
+        pendingWorkspaceFocus = "task-gate";
+        applyPendingWorkspaceFocus();
+      } else if (guidance.statusKey === "completed") {
+        openTaskActivityRail("outputs");
+      }
+    });
   }
   if (action === "select-workspace-change-set") {
     void workspaceReviewController.selectChangeSet(button.dataset.changeSetId || "");
@@ -25513,11 +25268,44 @@ document.addEventListener("click", (event) => {
   if (action === "open-workspace-diff-preview") {
     void workspaceReviewController.openDiffPreview(button.dataset.changeSetId || "", button.dataset.path || "");
   }
+  if (action === "publish-task-pull-request") {
+    void publishReviewedTaskPullRequest();
+  }
   if (action === "close-workspace-diff-preview") {
     workspaceReviewController.closeDiffPreview();
   }
   if (action === "select-workspace-diff-preview-file") {
     void workspaceReviewController.selectDiffFile(button.dataset.path || "");
+  }
+  if (action === "set-workspace-diff-mode") {
+    state.ui.diffViewMode = writeDiffViewModePreference(button.dataset.mode || "unified");
+    render();
+  }
+  if (action === "toggle-workspace-diff-wrap") {
+    state.ui.diffWrap = writeDiffWrapPreference(!state.ui.diffWrap);
+    render();
+  }
+  if (action === "copy-diff-file-path") {
+    const filePath = button.dataset.path || "";
+    if (filePath && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(filePath).then(() => {
+        const prev = button.textContent;
+        button.textContent = getHarnessLocale() === "zh" ? "已复制" : "Copied";
+        window.setTimeout(() => { button.textContent = prev; }, 1400);
+      }).catch(() => {});
+    }
+  }
+  if (action === "toggle-harness-locale") {
+    toggleHarnessLocale();
+    render();
+  }
+  if (action === "set-color-scheme") {
+    setColorSchemePreference(button.dataset.scheme || "system");
+    syncThemeSwitcherDom();
+  }
+  if (action === "cycle-color-scheme") {
+    cycleColorSchemePreference();
+    syncThemeSwitcherDom();
   }
   if (action === "open-artifact-changes") {
     void openArtifactPreview(button.dataset.artifactId || "", "changes");
@@ -25577,6 +25365,13 @@ document.addEventListener("click", (event) => {
   }
   if (action === "retry-task-agent-dag") {
     void retryTaskAgentDag();
+  }
+  if (action === "toggle-step-error") {
+    const key = button.dataset.stepKey || "";
+    state.ui.conversationStepErrorExpanded[key] = state.ui.conversationStepErrorExpanded[key] !== true;
+    render();
+    document.querySelector(`[data-action="toggle-step-error"][data-step-key="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
+    return;
   }
   if (action === "toggle-task-timeline") {
     taskActivityController.toggleTimelineItems();
@@ -25730,6 +25525,7 @@ document.addEventListener("click", (event) => {
   }
   if (action === "refresh-runtime") void loadRuntimeSummary();
   if (action === "refresh-desktop-runtime") void refreshDesktopRuntimeStatus();
+  if (action === "refresh-local-agents") void refreshDesktopLocalAgents();
   if (action === "restart-desktop-services") void restartDesktopServices();
   if (action === "provision-desktop-workers") void provisionDesktopWorkers();
   if (action === "refresh-runtime-projection") void loadRuntimeGraphForWorkspace();
@@ -25915,6 +25711,18 @@ document.addEventListener("click", (event) => {
     state.ui.registrySection = button.dataset.section || "connections";
     state.error = null;
     render();
+    if (state.ui.registrySection === "plugins") void desktopPlugins.run("list");
+  }
+  if (action.startsWith("desktop-plugin-")) {
+    void desktopPlugins.run(action.slice("desktop-plugin-".length), {
+      pluginId: button.dataset.id,
+      digest: button.closest("article")?.querySelector("[data-plugin-version]")?.value,
+    });
+    return;
+  }
+  if (action.startsWith("remote-skill-")) {
+    void remoteSkillCatalog.run(action.slice("remote-skill-".length), button);
+    return;
   }
   if (action === "open-studio-setup") openStudioSetup("model");
   if (action === "dismiss-studio-setup") dismissStudioSetup();
@@ -26318,6 +26126,7 @@ document.addEventListener("contextmenu", (event) => {
 });
 document.addEventListener("input", (event) => {
   if (captureWorkflowGateDraft(event.target, state.agentOrchestration.gateDrafts ||= {})) return;
+  if (typeof subagentSteeringController !== "undefined" && subagentSteeringController.captureInput(event.target)) return;
   if (event.target.matches("input[data-field='conversation.query']")) {
     const search = conversationSearchState();
     search.query = event.target.value;
@@ -26993,6 +26802,23 @@ document.addEventListener("keydown", (event) => {
     openCommandPalette();
     return;
   }
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && key.toLowerCase() === "j") {
+    event.preventDefault();
+    workspaceTerminalPanel?.toggle?.();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && key.toLowerCase() === "l") {
+    event.preventDefault();
+    cycleColorSchemePreference();
+    syncThemeSwitcherDom();
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && key === "." && state.activeNav === "orchestrator" && state.workspaceDetail?.session) {
+    event.preventDefault();
+    if (taskRailIsCollapsed(state.workspaceDetail)) openTaskActivityRail(state.ui.taskRailTab || "task");
+    else minimizeTaskActivityRail();
+    return;
+  }
 
   const agentTab = event.target?.closest?.('.agent-page-tabs [role="tab"]');
   if (agentTab && (key === "ArrowLeft" || key === "ArrowRight" || key === "Home" || key === "End")) {
@@ -27054,8 +26880,31 @@ document.addEventListener("keydown", (event) => {
     state.activeNav === "orchestrator"
   ) {
     event.preventDefault();
+    if (typeof subagentSteeringController !== "undefined" && subagentSteeringController.activeMainTarget(state.workspaceDetail)) {
+      if (!state.attachmentSaving && state.planner.intent.trim()) {
+        void sendOrchestratorMessage();
+      }
+      return;
+    }
     if (!planningBlocksTaskComposerSend() && !state.attachmentSaving && state.planner.intent.trim()) {
       void sendOrchestratorMessage();
+    }
+    return;
+  }
+
+  if (
+    key === "Enter" &&
+    (event.ctrlKey || event.metaKey) &&
+    event.target?.matches?.('textarea[data-subagent-steer-field="instruction"]')
+  ) {
+    event.preventDefault();
+    const panel = event.target.closest?.("[data-subagent-steering-state='active']");
+    if (panel?.dataset?.dagId && panel?.dataset?.taskId && typeof subagentSteeringController !== "undefined") {
+      void subagentSteeringController.submitFromDrawer({
+        dagId: panel.dataset.dagId,
+        taskId: panel.dataset.taskId,
+        mode: "next_round",
+      });
     }
     return;
   }
@@ -27225,8 +27074,39 @@ window.visualViewport?.addEventListener("resize", schedulePreviewLayoutSync);
 window.visualViewport?.addEventListener("scroll", schedulePreviewLayoutSync);
 
 hydrateStudioLocationState();
+window.__myMateColorScheme?.subscribe?.(() => syncThemeSwitcherDom());
 render();
 installMemorySettingsSync({ state, request, render, window, document });
+imChannelsSettings = installImChannelsSettings({ request });
+computerUseSettings = installComputerUseSettings({ request });
+workspaceTerminalPanel = installWorkspaceTerminalPanel({
+  request,
+  getActiveSessionId: () => state.selectedSessionId || getWorkspaceSessionId(state.workspaceDetail),
+  onSendToChat: injectStudioComposerFeedback,
+  onVisibilityChange: () => render(),
+  onAfterRender: () => {
+    if (typeof applyHarnessLocaleToDom === "function") {
+      applyHarnessLocaleToDom(document, typeof getHarnessLocale === "function" ? getHarnessLocale() : "en");
+    }
+  },
+  defaultDocked: true,
+});
+installStudioCodingToolbar({
+  container: document.body,
+  getState: () => codingToolbarState,
+  setState: (next) => { codingToolbarState = next; },
+  onToggleTerminal: () => {
+    workspaceTerminalPanel?.toggle?.();
+  },
+  onChange: () => render(),
+});
+installDiffLineCommentHandlers({
+  container: document.body,
+  getState: () => diffCommentsState,
+  setState: (next) => { diffCommentsState = next; },
+  onChange: () => render(),
+  onSubmitFeedback: injectStudioComposerFeedback,
+});
 void (async () => {
   await initializeDesktopHost();
   await hydrateStudioBearerCredential();

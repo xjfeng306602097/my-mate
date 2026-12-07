@@ -6,6 +6,15 @@ import {
   workspaceChangeKindSymbol,
   workspaceChangeTone,
 } from "./workspace-change-diff-model.js";
+import { renderInlineDiffCommentBox } from "./diff-line-comments.js";
+import {
+  buildSplitDiffRows,
+  computeInlineWordDiff,
+  highlightDiffCodeLine,
+  highlightDiffCodeWithWordDiff,
+  normalizeDiffViewMode,
+  summarizeDiffLineStats,
+} from "./diff-syntax-highlighter.js";
 import { taskResultPresentation } from "./task-workspace-model.js";
 import {
   workspaceChangeArtifactPreviewKey,
@@ -33,8 +42,35 @@ export function createWorkspaceReviewView(dependencies = {}) {
   const isActionLoading = dependencies.isActionLoading || (() => false);
   // A reply is still adding to this Change Set; apply and reject wait for it.
   const isChangeSetUpdating = dependencies.isChangeSetUpdating || (() => false);
+  const getDiffViewMode = dependencies.getDiffViewMode || (() => "unified");
+  const getDiffWrap = dependencies.getDiffWrap || (() => false);
 
-  function renderWorkspaceDiff(change, artifactDetail = null) {
+  function renderDiffToolbar(mode, wrap, filePath = "") {
+    const normalized = normalizeDiffViewMode(mode);
+    const isWrap = Boolean(wrap);
+    return (
+      `<div class="workspace-diff-mode-toggle" role="group" aria-label="Diff view layout">` +
+      `<button type="button" class="workspace-diff-mode-btn${normalized === "unified" ? " is-active" : ""}" data-action="set-workspace-diff-mode" data-mode="unified" aria-pressed="${normalized === "unified" ? "true" : "false"}">Unified</button>` +
+      `<button type="button" class="workspace-diff-mode-btn${normalized === "split" ? " is-active" : ""}" data-action="set-workspace-diff-mode" data-mode="split" aria-pressed="${normalized === "split" ? "true" : "false"}">Split</button>` +
+      `</div>` +
+      `<button type="button" class="workspace-diff-tool-btn${isWrap ? " is-active" : ""}" data-action="toggle-workspace-diff-wrap" aria-pressed="${isWrap ? "true" : "false"}" title="${isWrap ? "Disable line wrapping" : "Wrap long lines"}">Wrap</button>` +
+      `${filePath ? `<button type="button" class="workspace-diff-tool-btn" data-action="copy-diff-file-path" data-path="${escapeHtml(filePath)}" title="Copy relative file path">Copy path</button>` : ""}`
+    );
+  }
+
+  function renderDiffStatMeter(change) {
+    const stats = summarizeDiffLineStats(change?.diff);
+    if (!stats.added && !stats.deleted) return "";
+    return (
+      `<span class="workspace-diff-stat-group" aria-label="${escapeHtml(`${stats.added} added, ${stats.deleted} deleted`)}">` +
+      `<b class="is-added">+${escapeHtml(String(stats.added))}</b>` +
+      `<b class="is-deleted">-${escapeHtml(String(stats.deleted))}</b>` +
+      `<span class="workspace-diff-stat-blocks" aria-hidden="true">${stats.blocks.map((kind) => `<i class="is-${kind}"></i>`).join("")}</span>` +
+      `</span>`
+    );
+  }
+
+  function renderWorkspaceDiff(change, artifactDetail = null, commentState = null, options = {}) {
     const diff = change?.diff;
     if (!diff || diff.status !== "available") {
       if (artifactDetail?.preview_kind === "table" && artifactDetail?.table_preview) {
@@ -58,21 +94,100 @@ export function createWorkspaceReviewView(dependencies = {}) {
         </div>
       `;
     }
+    const filePath = String(change?.relative_path || "");
+    const activeComment = commentState?.active && commentState.active.filePath === filePath
+      ? commentState.active
+      : null;
+    const viewMode = normalizeDiffViewMode(options?.viewMode);
+    const wrap = Boolean(options?.wrap);
+    const lines = Array.isArray(diff.lines) ? diff.lines : [];
+
+    // Precompute 1:1 paired inline word diffs for contiguous deleted/added lines
+    const wordDiffByIndex = new Map();
+    const splitRows = buildSplitDiffRows(lines);
+    for (const row of splitRows) {
+      if (row.kind === "pair" && row.left && row.right && row.leftIndex !== null && row.rightIndex !== null) {
+        const inlineDiff = computeInlineWordDiff(row.left.text, row.right.text);
+        if (inlineDiff) {
+          wordDiffByIndex.set(row.leftIndex, { side: "del", segments: inlineDiff.left });
+          wordDiffByIndex.set(row.rightIndex, { side: "add", segments: inlineDiff.right });
+        }
+      }
+    }
+
+    if (viewMode === "split") {
+      const renderSplitCell = (side, line, lineIndex) => {
+        if (!line || lineIndex === null) {
+          return `<div class="workspace-diff-split-cell is-${side} is-empty"><span class="diff-ln"></span><span class="diff-mk"></span><code> </code></div>`;
+        }
+        const marker = line.kind === "added" ? "+" : line.kind === "deleted" ? "-" : " ";
+        const lineNo = side === "left" ? (line.old_line ?? "") : (line.new_line ?? "");
+        const displayLine = line.new_line ?? line.old_line ?? lineIndex + 1;
+        const isSelected = Boolean(activeComment && lineIndex >= activeComment.startIndex && lineIndex <= activeComment.endIndex);
+        const wordDiff = wordDiffByIndex.get(lineIndex) || null;
+        const codeHtml = wordDiff
+          ? highlightDiffCodeWithWordDiff(line.text || " ", filePath, wordDiff.segments, wordDiff.side, escapeHtml)
+          : highlightDiffCodeLine(line.text || " ", filePath, escapeHtml);
+        return (
+          `<div class="workspace-diff-split-cell is-${side} is-${escapeHtml(line.kind)}${isSelected ? " is-comment-selected" : ""}" ` +
+          `data-diff-line-index="${lineIndex}" data-diff-file="${escapeHtml(filePath)}" data-diff-old-line="${escapeHtml(line.old_line ?? "")}" data-diff-new-line="${escapeHtml(line.new_line ?? "")}" data-diff-kind="${escapeHtml(line.kind)}">` +
+          `<span class="diff-ln">${escapeHtml(lineNo)}</span>` +
+          `<span class="diff-mk">${marker}</span>` +
+          `<code>${codeHtml}</code>` +
+          `<button type="button" class="workspace-diff-line-comment-trigger" data-action="select-diff-line" data-diff-line-index="${lineIndex}" data-diff-file="${escapeHtml(filePath)}" title="Add review comment on line ${escapeHtml(displayLine)} (Shift+click for range)" aria-label="Add review comment on line ${escapeHtml(displayLine)}">+</button>` +
+          `</div>`
+        );
+      };
+      return `
+        <div class="workspace-diff-lines is-split${wrap ? " is-wrap" : ""}" role="table" aria-label="Side-by-side line changes" data-diff-view-mode="split">
+          ${splitRows.map((row) => {
+            if (row.kind === "skip") {
+              return `<div class="workspace-diff-line is-skip" role="row" data-diff-line-index="${row.index}" data-diff-file="${escapeHtml(filePath)}" data-diff-old-line="" data-diff-new-line="" data-diff-kind="skip"><span></span><span></span><span>...</span><code>${escapeHtml(row.line?.text || "")}</code></div>`;
+            }
+            const showInlineBox = Boolean(
+              activeComment &&
+              (row.leftIndex === activeComment.endIndex || row.rightIndex === activeComment.endIndex),
+            );
+            return (
+              `<div class="workspace-diff-split-row" role="row">` +
+              `${renderSplitCell("left", row.left, row.leftIndex)}` +
+              `${renderSplitCell("right", row.right, row.rightIndex)}` +
+              `</div>` +
+              `${showInlineBox ? renderInlineDiffCommentBox(activeComment, escapeHtml) : ""}`
+            );
+          }).join("") || '<div class="workspace-diff-unavailable"><span>No textual line changes.</span></div>'}
+        </div>
+      `;
+    }
+
     return `
-      <div class="workspace-diff-lines" role="table" aria-label="Line changes">
-        ${(diff.lines || []).map((line) => {
+      <div class="workspace-diff-lines${wrap ? " is-wrap" : ""}" role="table" aria-label="Line changes" data-diff-view-mode="unified">
+        ${lines.map((line, index) => {
           if (line.kind === "skip") {
-            return `<div class="workspace-diff-line is-skip" role="row"><span></span><span></span><span>...</span><code>${escapeHtml(line.text)}</code></div>`;
+            return `<div class="workspace-diff-line is-skip" role="row" data-diff-line-index="${index}" data-diff-file="${escapeHtml(filePath)}" data-diff-old-line="" data-diff-new-line="" data-diff-kind="skip"><span></span><span></span><span>...</span><code>${escapeHtml(line.text)}</code></div>`;
           }
           const marker = line.kind === "added" ? "+" : line.kind === "deleted" ? "-" : " ";
-          return `
-            <div class="workspace-diff-line is-${escapeHtml(line.kind)}" role="row">
+          const isSelected = Boolean(
+            activeComment && index >= activeComment.startIndex && index <= activeComment.endIndex,
+          );
+          const displayLine = line.new_line ?? line.old_line ?? index + 1;
+          const wordDiff = wordDiffByIndex.get(index) || null;
+          const codeHtml = wordDiff
+            ? highlightDiffCodeWithWordDiff(line.text || " ", filePath, wordDiff.segments, wordDiff.side, escapeHtml)
+            : highlightDiffCodeLine(line.text || " ", filePath, escapeHtml);
+          const lineRow = `
+            <div class="workspace-diff-line is-${escapeHtml(line.kind)}${isSelected ? " is-comment-selected" : ""}" role="row" data-diff-line-index="${index}" data-diff-file="${escapeHtml(filePath)}" data-diff-old-line="${escapeHtml(line.old_line ?? "")}" data-diff-new-line="${escapeHtml(line.new_line ?? "")}" data-diff-kind="${escapeHtml(line.kind)}">
               <span>${escapeHtml(line.old_line ?? "")}</span>
               <span>${escapeHtml(line.new_line ?? "")}</span>
               <span>${marker}</span>
-              <code>${escapeHtml(line.text || " ")}</code>
+              <code>${codeHtml}</code>
+              <button type="button" class="workspace-diff-line-comment-trigger" data-action="select-diff-line" data-diff-line-index="${index}" data-diff-file="${escapeHtml(filePath)}" title="Add review comment on line ${escapeHtml(displayLine)} (Shift+click for range)" aria-label="Add review comment on line ${escapeHtml(displayLine)}">+</button>
             </div>
           `;
+          const inlineBox = activeComment && index === activeComment.endIndex
+            ? renderInlineDiffCommentBox(activeComment, escapeHtml)
+            : "";
+          return `${lineRow}${inlineBox}`;
         }).join("") || '<div class="workspace-diff-unavailable"><span>No textual line changes.</span></div>'}
       </div>
     `;
@@ -163,9 +278,13 @@ export function createWorkspaceReviewView(dependencies = {}) {
           <section class="workspace-diff-pane">
             <div class="workspace-diff-header">
               <div><strong>${escapeHtml(selectedFile?.relative_path || "Select a file")}</strong><small>${selectedFile ? escapeHtml(`${selectedFile.kind} / ${formatWorkspaceBytes(selectedFile.after_size_bytes ?? selectedFile.before_size_bytes)}`) : ""}</small></div>
-              ${selectedFile?.diff?.truncated ? '<span class="badge neutral">Context trimmed</span>' : ""}
+              <div class="workspace-diff-header-actions">
+                ${selectedFile ? renderDiffStatMeter(selectedFile) : ""}
+                ${selectedFile?.diff?.status === "available" ? renderDiffToolbar(review.diffViewMode || context.diffViewMode || getDiffViewMode(), review.diffWrap ?? context.diffWrap ?? getDiffWrap(), selectedFile.relative_path) : ""}
+                ${selectedFile?.diff?.truncated ? '<span class="badge neutral">Context trimmed</span>' : ""}
+              </div>
             </div>
-            ${selectedFile ? renderWorkspaceDiff(selectedFile, artifactDetail) : '<div class="workspace-diff-unavailable"><span>Select a changed file to inspect it.</span></div>'}
+            ${selectedFile ? renderWorkspaceDiff(selectedFile, artifactDetail, review.diffComments || context.diffComments || null, { viewMode: review.diffViewMode || context.diffViewMode || getDiffViewMode(), wrap: review.diffWrap ?? context.diffWrap ?? getDiffWrap() }) : '<div class="workspace-diff-unavailable"><span>Select a changed file to inspect it.</span></div>'}
           </section>
         </div>
       </section>
@@ -201,7 +320,7 @@ export function createWorkspaceReviewView(dependencies = {}) {
     `;
   }
 
-  function renderWorkspaceDiffPreviewModal(preview = {}) {
+  function renderWorkspaceDiffPreviewModal(preview = {}, publication = {}) {
     if (!preview.open) return "";
     const changeSet = preview.detail;
     const change = changeSet?.changes?.find((item) => item.relative_path === preview.relativePath) || null;
@@ -218,15 +337,25 @@ export function createWorkspaceReviewView(dependencies = {}) {
             ${preview.error ? `<div class="alert danger">${escapeHtml(preview.error)}</div>` : ""}
             ${!preview.loading && !preview.error && change ? `<div class="workspace-diff-review-layout">
               <nav class="workspace-diff-review-files" aria-label="Changed files">
-                ${changeSet.changes.map((item) => `<button type="button" class="workspace-diff-review-file ${item.relative_path === preview.relativePath ? "selected" : ""}" data-action="select-workspace-diff-preview-file" data-path="${escapeHtml(item.relative_path)}" title="${escapeHtml(item.relative_path)}"><span><i class="task-workboard-file-icon" aria-hidden="true"></i><strong>${escapeHtml(item.relative_path)}</strong></span><small>${escapeHtml(item.kind)}</small></button>`).join("")}
+                ${changeSet.changes.map((item) => `<button type="button" class="workspace-diff-review-file ${item.relative_path === preview.relativePath ? "selected" : ""}" data-action="select-workspace-diff-preview-file" data-path="${escapeHtml(item.relative_path)}" title="${escapeHtml(item.relative_path)}"><span><span class="workspace-change-kind is-${escapeHtml(item.kind)}" aria-hidden="true">${workspaceChangeKindSymbol(item.kind)}</span><strong>${escapeHtml(item.relative_path)}</strong></span><small>${escapeHtml(item.kind)}</small></button>`).join("")}
               </nav>
               <section class="workspace-diff-review-content">
-                <div class="workspace-diff-review-title"><strong>${escapeHtml(preview.relativePath)}</strong><span><b class="is-added">+${escapeHtml(String(change.diff?.lines?.filter((line) => line.kind === "added").length || 0))}</b><b class="is-deleted">-${escapeHtml(String(change.diff?.lines?.filter((line) => line.kind === "deleted").length || 0))}</b></span></div>
-                ${renderWorkspaceDiff(change, preview.artifactDetails?.[preview.relativePath] || null)}
+                <div class="workspace-diff-review-title">
+                  <strong>${escapeHtml(preview.relativePath)}</strong>
+                  <div class="workspace-diff-header-actions">
+                    ${renderDiffStatMeter(change) || `<span><b class="is-added">+${escapeHtml(String(change.diff?.lines?.filter((line) => line.kind === "added").length || 0))}</b><b class="is-deleted">-${escapeHtml(String(change.diff?.lines?.filter((line) => line.kind === "deleted").length || 0))}</b></span>`}
+                    ${change.diff?.status === "available" ? renderDiffToolbar(preview.diffViewMode || getDiffViewMode(), preview.diffWrap ?? getDiffWrap(), preview.relativePath) : ""}
+                  </div>
+                </div>
+                ${renderWorkspaceDiff(change, preview.artifactDetails?.[preview.relativePath] || null, preview.diffComments || null, { viewMode: preview.diffViewMode || getDiffViewMode(), wrap: preview.diffWrap ?? getDiffWrap() })}
               </section>
             </div>` : ""}
+            ${publication.available && changeSet?.review_digest ? `<details><summary>Validation evidence</summary>${publication.commands?.length
+              ? `<ul>${publication.commands.map(command => `<li><code>${escapeHtml(command.label)}</code> · ${escapeHtml(command.status)}</li>`).join("")}</ul>`
+              : "<p>No command receipts are recorded for this change set.</p>"}</details>` : ""}
           </div>
-          <footer class="artifact-preview-footer"><span class="badge ${workspaceChangeTone(status)}">${escapeHtml(status)}</span><div><button class="secondary" data-action="close-workspace-diff-preview">Close</button>${status === "pending" ? `<button class="primary" data-action="review-task-workspace-change" data-change-set-id="${escapeHtml(preview.changeSetId)}">Review & apply</button>` : ""}</div></footer>
+          <footer class="artifact-preview-footer"><span class="badge ${workspaceChangeTone(status)}">${escapeHtml(status)}</span><div><button class="secondary" data-action="close-workspace-diff-preview">Close</button>${status === "pending" ? `<button class="primary" data-action="review-task-workspace-change" data-change-set-id="${escapeHtml(preview.changeSetId)}">Review & apply</button>` : ""}${publication.available && status === "pending" && changeSet?.review_digest
+            ? `<button class="secondary" data-action="publish-task-pull-request" ${publication.loading ? "disabled" : ""}>${publication.loading ? "Publishing…" : "Create pull request"}</button>` : ""}</div></footer>
         </section>
       </div>
     `;

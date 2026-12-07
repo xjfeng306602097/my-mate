@@ -115,7 +115,6 @@ async function startControlPlane(): Promise<void> {
   reconcileWorkspaceServiceNetworks(executionNetworks.removed);
   if (executionNetworks.failed.length) throw new Error(`Execution namespace recovery failed: ${executionNetworks.failed.join(", ")}`);
   const conversationRecoveryCutoff = new Date().toISOString();
-  await getMcpHost().initialize();
   const evaluationRecovery = recoverPendingEvaluations();
   if (evaluationRecovery.queued || evaluationRecovery.recovered || evaluationRecovery.failed) {
     console.log(
@@ -137,6 +136,11 @@ async function startControlPlane(): Promise<void> {
     });
   });
   console.log(`My Mate control-plane listening on http://${BIND_HOST}:${PORT}`);
+  // Connect configured external MCP servers (npx/uvx stdio or HTTP) asynchronously
+  // after binding the loopback port so slow external tool runtimes never block Desktop startup.
+  void getMcpHost().initialize().catch((error) => {
+    console.error("MCP host background initialization failed:", error);
+  });
   console.log(
     `Runtime dispatcher: ${runtime.dispatcher?.kind || "legacy-execution-adapter"}`,
   );

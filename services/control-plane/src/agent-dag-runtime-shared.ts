@@ -1,5 +1,5 @@
 // Shared DAG runtime constants, lease fences and abort helpers.
-import { unavailableWebPage } from "./web-page-status.js";
+import { isWebSearchLandingPage, unavailableWebPage } from "./web-page-status.js";
 import type { ConversationStreamTurnInput, ConversationStreamTurnResult } from "./app.js";
 import { getAgentDag, listAgentDags, listAgentResults, saveAgentDag } from "./agent-orchestration-store.js";
 import { listWorkflowAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
@@ -42,6 +42,9 @@ export const WORKSPACE_AUTHORIZATION_ERROR_CODES = new Set([
 ]);
 export const RECOVERABLE_WORKSPACE_RUNTIME_ERROR_CODES = new Set([
   "workspace_command_docker_unavailable",
+  "artifact_worker_docker_unavailable",
+  "artifact_worker_image_unavailable",
+  "artifact_worker_registry_unavailable",
 ]);
 export const activeLeaseByDagId = new Map<string, AgentDagExecutionLease>();
 export const activeAuthorityByDagId = new Map<string, WorkflowAuthorityClaim>();
@@ -74,6 +77,10 @@ export function usableWebEvidence(actions: Array<{
     }
     if (action.tool_name !== "web_fetch" && action.tool_name !== "browser_snapshot" && action.tool_name !== "browser_navigate") continue;
     if (action.tool_name === "web_fetch" && result.ok !== true) continue;
+    if (isWebSearchLandingPage(result.url)) {
+      sawSearch = true;
+      continue;
+    }
     const text = [result.content, result.text, result.body, result.description]
       .filter((value): value is string => typeof value === "string")
       .join("\n")

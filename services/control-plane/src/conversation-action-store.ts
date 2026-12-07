@@ -17,6 +17,7 @@ import {
 } from "./utils.js";
 import {
   listPrimaryConversationActions,
+  listPrimaryConversationActionsByStatuses,
   readPrimaryConversationAction,
   writePrimaryConversationAction,
 } from "./relational/conversation/primary-store.js";
@@ -86,6 +87,12 @@ export function getConversationAction(sessionId: string, actionId: string): Conv
   const storage = getJsonStorageBackend();
   const file = actionPath(sessionId, actionId);
   return storage.exists(file) ? normalizeConversationAction(storage.readJson<ConversationActionRecord>(file)) : null;
+}
+
+export function listConversationActionsByStatuses(statuses: readonly string[]): ConversationActionRecord[] | undefined {
+  const relational = listPrimaryConversationActionsByStatuses(statuses);
+  if (relational === undefined) return undefined;
+  return relational.map(normalizeConversationAction);
 }
 
 export function findConversationActionByIdempotencyKey(

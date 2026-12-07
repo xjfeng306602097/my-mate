@@ -75,6 +75,7 @@ async function click(selector) {
     const bounds=element.getBoundingClientRect();
     return {x:bounds.left+bounds.width/2,y:bounds.top+bounds.height/2};
   })()`), selector);
+  await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
   for (const type of ["mousePressed", "mouseReleased"]) await client.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
 }
 try {
@@ -95,12 +96,16 @@ try {
   });
   await wait(async () => (await fetch(studioUrl)).ok, "Studio");
   launch("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", [
-    `--remote-debugging-port=${cdpPort}`, "--headless=new", "--disable-gpu", `--user-data-dir=${path.join(data, "edge")}`, "about:blank",
+    "--lang=en-US", "--accept-lang=en-US", `--remote-debugging-port=${cdpPort}`, "--headless=new", "--disable-gpu", `--user-data-dir=${path.join(data, "edge")}`, "about:blank",
   ]);
   const target = await wait(async () => (await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json()).find(item => item.type === "page"), "browser");
   client = connect(target.webSocketDebuggerUrl);
   await client.ready;
   await client.send("Page.enable");
+  // Headless Edge throttles timers of unfocused pages to ~1s, which starves the
+  // 25 ms frame sampler below. Keep the page focused and in front.
+  await client.send("Page.bringToFront");
+  await client.send("Emulation.setFocusEmulationEnabled", { enabled: true });
   await client.send("Page.addScriptToEvaluateOnNewDocument", { source: `
     window.streamSockets = [];
     window.streamEvents = [];
@@ -118,11 +123,33 @@ try {
       await client.send("Page.navigate", { url: `${studioUrl}/?nav=orchestrator` });
       await wait(() => evaluate(`performance.timeOrigin !== ${previousTimeOrigin} && document.readyState === 'complete'`), "new page loaded");
       await wait(() => evaluate("!!document.querySelector('.task-start-button') && document.body.innerText.includes('stream-model')"), "new task composer");
+      await evaluate("document.fonts.ready.then(() => true)");
+      await delay(200);
     }
     const previousReplies = await evaluate("[...document.querySelectorAll('.orchestrator-message.orchestrator .conversation-markdown')].map(item=>item.textContent)");
+    const promptText = "将“流式回复需要持续显示直到结束”翻译成英文，直接回答，不调用工具。";
+    const sendSelector = scenario.newTask ? ".task-start-button" : '[data-action="orchestrator-send-message"]';
     await click('textarea[data-field="planner.intent"]');
-    await client.send("Input.insertText", { text: "将“流式回复需要持续显示直到结束”翻译成英文，直接回答，不调用工具。" });
-    await click(scenario.newTask ? ".task-start-button" : '[data-action="orchestrator-send-message"]');
+    await evaluate(`document.querySelector('textarea[data-field="planner.intent"]')?.focus()`);
+    await client.send("Input.insertText", { text: promptText });
+    await wait(async () => {
+      const ready = await evaluate(`(() => {
+        const input = document.querySelector('textarea[data-field="planner.intent"]');
+        const send = document.querySelector(${JSON.stringify(sendSelector)});
+        return !!input && input.value.trim().length > 0 && !!send && !send.disabled;
+      })()`);
+      if (ready) return true;
+      await evaluate(`(() => {
+        const input = document.querySelector('textarea[data-field="planner.intent"]');
+        if (input && !input.value.trim()) {
+          input.focus();
+          input.value = ${JSON.stringify(promptText)};
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      })()`);
+      return false;
+    }, "typed prompt and enabled send button");
+    await click(sendSelector);
     await wait(() => evaluate("!!document.querySelector('[data-conversation-stream-text]')?.textContent"), "first streamed text");
     await evaluate(`window.streamSamples=[]; window.sampleStream=setInterval(() => {
       const nodes=[...document.querySelectorAll('.orchestrator-message.orchestrator .conversation-markdown')];

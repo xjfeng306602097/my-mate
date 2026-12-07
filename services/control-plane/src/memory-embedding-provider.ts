@@ -9,7 +9,7 @@ export interface MemoryEmbeddingProvider {
   readonly model: string;
   readonly dimensions: number | null;
   readonly fingerprint: string;
-  embed(texts: string[]): Promise<number[][]>;
+  embed(texts: string[], signal?: AbortSignal): Promise<number[][]>;
 }
 
 let lastError: string | null = null;
@@ -51,8 +51,9 @@ function openAiCompatibleProvider(): MemoryEmbeddingProvider | null {
     model,
     dimensions,
     fingerprint,
-    async embed(texts: string[]): Promise<number[][]> {
+    async embed(texts: string[], signal?: AbortSignal): Promise<number[][]> {
       if (!texts.length) return [];
+      signal?.throwIfAborted();
       const controller = new AbortController();
       const timeoutMs = Math.max(1_000, Number(process.env.MY_MATE_MEMORY_EMBEDDING_TIMEOUT_MS || 30_000));
       const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -72,7 +73,7 @@ function openAiCompatibleProvider(): MemoryEmbeddingProvider | null {
             input: texts,
             ...(dimensions ? { dimensions } : {}),
           }),
-          signal: controller.signal,
+          signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
         });
         if (!response.ok) {
           throw new Error(`Embedding provider returned HTTP ${response.status}.`);

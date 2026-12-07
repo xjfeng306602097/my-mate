@@ -456,7 +456,7 @@ test("review-ready DAG proposals remain visible when capability gaps block confi
     status: "draft",
     metadata: {
       intent_conformance: { status: "failed" },
-      intent_conformance_evaluator_version: "file-and-model-constraints-v9",
+      intent_conformance_evaluator_version: "file-and-model-constraints-v10",
     },
   }), {
     visible: true,

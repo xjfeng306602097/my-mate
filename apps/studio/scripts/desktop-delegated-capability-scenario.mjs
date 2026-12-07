@@ -43,7 +43,7 @@ export function reply({ tools, user, system, toolResults, child, reducer, call, 
     } else {
       assert.ok(!system.includes("Prioritize bugs and risks over summaries."));
       assert.ok(!system.includes("Start from manifests, entrypoints, tests, and ownership documents."));
-      assert.ok(tools.every((name) => ["tool_result_read", ...(synthesis ? ["agent_dependency_result_read"] : [])].includes(name)), "Explicit empty selection must expose only scoped result readers");
+      assert.ok(tools.every((name) => ["tool_result_read", "request_human_input", ...(synthesis ? ["agent_dependency_result_read"] : [])].includes(name)), "Explicit empty selection must expose only scoped system tools");
       if (synthesis) {
         assert.ok(user.includes(receipt) && user.includes(emptyReceipt), "Synthesis must receive both durable child results");
         content = JSON.stringify({ text: `CAPABILITY_SELECTION_COMPLETE: ${receipt}; ${emptyReceipt}.` });
@@ -71,6 +71,9 @@ export function reply({ tools, user, system, toolResults, child, reducer, call, 
 }
 
 export async function run({ gateway, json, newSession, type, click, wait, evaluate, capture, evidence, workspace }) {
+  const pluginInventory = await evaluate('window.myMateDesktop.plugins.manage({ action: "list" })');
+  assert.ok(pluginInventory.items.some((plugin) => plugin.plugin_id === "skills.core" && plugin.status === "ready"));
+  evidence.steps.push({ name: "private_desktop_bridge_lists_installed_plugins", ok: true });
   await writeFile(path.join(workspace, "capability-source.txt"), `${receipt}\n`, "utf8");
   const agentsBefore = await json(`${gateway}/api/agents`);
   const agentIds = (result) => (result.items || result.agents || []).map((item) => item.agent_id).sort();

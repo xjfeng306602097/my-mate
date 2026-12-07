@@ -2,6 +2,7 @@ const { EventEmitter } = require("node:events");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
+const { findAgentBinary } = require("./local-agent-discovery.cjs");
 
 function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -129,6 +130,17 @@ class ServiceSupervisor extends EventEmitter {
     this.restartAttempts = new Map();
     this.autoRestartArmed = false;
     this.stopping = false;
+    this.cachedAgentBinaries = null;
+  }
+
+  resolveLocalAgentBinaries() {
+    if (!this.cachedAgentBinaries) {
+      this.cachedAgentBinaries = {
+        codex: findAgentBinary("codex") || "",
+        claude: findAgentBinary("claude") || "",
+      };
+    }
+    return this.cachedAgentBinaries;
   }
 
   definitions() {
@@ -137,6 +149,7 @@ class ServiceSupervisor extends EventEmitter {
     const gatewayDir = path.join(this.repoRoot, "services", "api-gateway");
     const studioDir = path.join(this.repoRoot, "apps", "studio");
     const endpoints = this.endpoints;
+    const localAgents = this.resolveLocalAgentBinaries();
     const controlPlaneArgs = this.packaged
       ? ["--experimental-sqlite", `--max-old-space-size=${this.controlPlaneMaxOldSpaceMb}`, path.join(controlPlaneDir, "dist", "src", "server.js")]
       : ["--experimental-sqlite", `--max-old-space-size=${this.controlPlaneMaxOldSpaceMb}`, path.join(controlPlaneDir, "node_modules", "tsx", "dist", "cli.mjs"), "src/server.ts"];
@@ -155,6 +168,8 @@ class ServiceSupervisor extends EventEmitter {
           MY_MATE_DESKTOP_BRIDGE_TOKEN: this.desktopBridgeToken,
           MY_MATE_DESKTOP_INSTANCE_ID: this.desktopInstanceId,
           MY_MATE_DESKTOP_RUNTIME: "1",
+          MY_MATE_DESKTOP_CODEX_BINARY: localAgents.codex,
+          MY_MATE_DESKTOP_CLAUDE_BINARY: localAgents.claude,
           // Desktop is a local single-user companion.  Control Plane must
           // accept the same development identity that the local Gateway uses;
           // otherwise Studio registry calls are rejected with
@@ -249,7 +264,7 @@ class ServiceSupervisor extends EventEmitter {
     this.stopping = false;
     this.autoRestartArmed = false;
     try {
-      for (const definition of this.definitions()) await this.startOne(definition);
+      await Promise.all(this.definitions().map((definition) => this.startOne(definition)));
       this.autoRestartArmed = this.autoRestart;
       return this.snapshot();
     } catch (error) {

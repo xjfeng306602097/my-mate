@@ -30,6 +30,7 @@ import {
 } from "../src/runtime/human-gate-store.js";
 import {
   createRuntimeJobRecord,
+  getRuntimeJobRecord,
   applyRuntimeDispatchResultToJobRecord,
   saveRuntimeJobRecord,
 } from "../src/runtime/runtime-job-store.js";
@@ -418,6 +419,28 @@ test("ExecutionAdapterRuntimeDispatcher forwards worker report events to legacy 
   });
 
   assert.deepEqual(reports, [report]);
+});
+
+test("conversation Worker receipts survive a detached listener and bypass legacy workflow routing", async () => {
+  resetTestRoot();
+  const hub = { setEventHandler() {}, setStaleHandler() {} } as unknown as RuntimeWorkerHub;
+  const dispatcher = new WorkerRuntimeDispatcher(hub, { kind: "test", async provisionWorker() { throw Error("unexpected dispatch"); } }, createStubExecutionAdapter());
+  let legacyEvents = 0;
+  dispatcher.bindWorkerEventHandler(async () => { legacyEvents++; });
+  const job = buildRuntimeWorkerJob(buildEnvelope({ template_id: "conversation-turn", node_type: "conversation_turn",
+    input_payload: { conversation_session_id: "session-1" } }));
+  saveRuntimeJobRecord(createRuntimeJobRecord({ job, status: "dispatching" }));
+  const event = { event_id: "event-1", idempotency_key: "once", sequence: 1, job_id: job.job_id, run_id: job.run_id,
+    node_run_id: job.node_run_id, worker_id: "worker-1", created_at: job.created_at };
+  const report = { run_id: job.run_id, node_run_id: job.node_run_id, status: "completed" as const, progress: { percent: 100, message: "Done" },
+    artifacts: [], error: null, raw_ref: { dispatch_id: null, provider_refs: {} }, created_at: job.created_at };
+  await dispatcher.handleWorkerEvent({ ...event, kind: "worker.completed", report });
+  assert.equal(getRuntimeJobRecord(job.run_id, job.job_id)?.finished_at, event.created_at);
+  await dispatcher.handleWorkerEvent({ ...event, event_id: "earlier", kind: "worker.accepted", report: { ...report, status: "accepted" } });
+  assert.equal(getRuntimeJobRecord(job.run_id, job.job_id)?.status, "completed");
+  assert.equal(legacyEvents, 0);
+  await dispatcher.handleWorkerEvent({ ...event, job_id: "legacy-workflow-job", kind: "worker.completed", report });
+  assert.equal(legacyEvents, 1);
 });
 
 test("WorkerRuntimeDispatcher executes low-risk local jobs without provisioning Docker", async () => {

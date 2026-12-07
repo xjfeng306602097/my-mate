@@ -30,6 +30,8 @@ export interface ContextSegment {
   content: string | null;
   priority: number;
   required?: boolean;
+  /** A locator or other structured reference must be rendered whole. */
+  atomic?: boolean;
   max_token_share?: number;
   /**
    * "turn" marks content that changes between turns (world state, recall,
@@ -295,7 +297,8 @@ export class DefaultContextEngine implements ContextEngine {
         ? Math.max(128, Math.floor(input.maxInputTokens * segment.max_token_share))
         : contentTokens;
       const spendable = Math.max(0, available - overhead - (segment.required ? latestUserTokens : Math.max(historyFloor, latestUserTokens)));
-      const budget = Math.min(contentTokens, maximum, spendable);
+      const boundedBudget = Math.min(contentTokens, maximum, spendable);
+      const budget = segment.atomic && boundedBudget < contentTokens ? 0 : boundedBudget;
       if (segment.required && budget <= 0 && segment.id !== "project_instructions") {
         throw Object.assign(new Error("Required context and the latest user message exceed the input token budget."), { code: "context_input_budget_exceeded" });
       }

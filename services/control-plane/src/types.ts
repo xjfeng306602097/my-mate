@@ -599,6 +599,10 @@ export interface MissionListItem {
   message_count: number;
   /** The latest completed DAG has unverified results; distinct from generic human waits. */
   agent_dag_acceptance_pending?: boolean;
+  /** The current workflow delivered a usable result with documented gaps. */
+  agent_dag_partial_delivery?: boolean;
+  agent_dag_missing_input_count?: number;
+  agent_dag_research_coverage?: { verified: number; total: number };
   /** Sandbox changes are ready to apply; the Task is not blocked (docs/146 U-24). */
   workspace_change_review_pending?: boolean;
   /** Canonical projection; prefer this over the legacy duplicated mission_* fields. */
@@ -657,6 +661,7 @@ export interface SessionWorkspaceDetailResponse {
   workflow_runs?: WorkflowRunSummary[];
   workflow_runs_summary?: WorkflowRunCollectionSummary;
   agent_dag_retry?: AgentDagRetryPlan | null;
+  agent_dag_partial_repair?: { paths: string[]; rerun_node_ids: string[] } | null;
   agent_dag_gates?: AgentDagGateRecord[];
   agent_dag_artifacts?: AgentArtifactReference[];
   agent_delegations?: AgentDelegationProjection[];
@@ -809,6 +814,15 @@ export interface AgentDelegationProjection {
   agent_name: string;
   agent_version: number;
   model: string;
+  usage?: {
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    cache_read_tokens?: number | null;
+    cache_hit_ratio?: number | null;
+    estimated_cost_usd?: number | null;
+    tool_rounds?: number;
+  } | null;
   skills: string[];
   agent_run_id: string | null;
   child_session_id: string | null;
@@ -844,6 +858,32 @@ export interface AgentDelegationProjection {
   latest_event_sequence: number;
   /** Agent run start time; drives live elapsed timers in Studio. */
   run_started_at?: string | null;
+  steering?: {
+    can_steer: boolean;
+    can_interrupt: boolean;
+    can_pause: boolean;
+    can_resume: boolean;
+    blocked_reason: string | null;
+    pending_count: number;
+    applied_count: number;
+    pending: Array<{
+      idempotency_key: string;
+      instruction: string;
+      mode: "next_round" | "interrupt_now";
+      received_at: string;
+      has_context: boolean;
+      origin?: "coordination";
+    }>;
+    recent_applied: Array<{
+      idempotency_key: string;
+      instruction: string;
+      mode: "next_round" | "interrupt_now";
+      received_at: string;
+      consumed_at?: string | null;
+      has_context: boolean;
+      origin?: "coordination";
+    }>;
+  };
   /** Task runtime budget in seconds (task.budget.max_runtime_seconds). */
   runtime_budget_seconds?: number | null;
   run_finished_at?: string | null;
@@ -2104,6 +2144,7 @@ export interface RuntimeSummary {
 }
 
 export interface SessionWorkspaceStreamSnapshot {
+  agent_dag_partial_repair?: SessionWorkspaceDetailResponse["agent_dag_partial_repair"];
   session: SessionRecord;
   messages: SessionMessageRecord[];
   latest_run: RunRecord | null;
@@ -2500,6 +2541,7 @@ export interface AgentVersionRecord {
   };
   runtime_policy: {
     runtime: "native";
+    executor?: "deepseek-harness";
     sandbox: "local" | "docker" | "isolated" | "auto";
     timeout_seconds: number;
   };
@@ -2890,8 +2932,10 @@ export interface AgentDependencyResult {
   typed_output: Record<string, unknown> | AgentDependencyTruncation;
   artifact_refs: AgentArtifactReference[];
   artifact_refs_manifest?: AgentDependencyTruncation & { artifact_count: number };
+  workspace_receipts_manifest?: { content_digest: string; receipt_count: number };
   evidence_refs: string[];
   sources?: Array<{ label: string; source_id: string; kind: string; url: string; title: string; retrieved_at: string; usability: string }>;
+  sources_manifest?: AgentDependencyTruncation & { source_count: number };
   evidence_refs_truncated?: boolean;
   evidence_refs_original_bytes?: number;
   state_revision?: number | null;
@@ -3045,6 +3089,12 @@ export interface AgentDagRecord {
     coordination_tokens?: number;
     /** Provider tokens spent on final reducer/aggregation. */
     aggregation_tokens?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_tokens?: number;
+    cache_hit_ratio?: number | null;
+    peak_heap_used_bytes?: number;
+    peak_rss_bytes?: number;
     estimated_cost_usd: number;
     cost_status: "complete" | "partial" | "unavailable" | "legacy_aggregate";
   };
@@ -3863,6 +3913,7 @@ export interface DeleteProviderConnectionResult {
 }
 
 export interface ProviderConnectionSnapshot {
+  max_output_tokens?: number;
   connection_id: string;
   agent_runtime: string;
   provider: string;
@@ -3902,7 +3953,7 @@ export interface UpsertSkillRequest {
   metadata?: Record<string, unknown>;
 }
 
-export type SkillPackageSource = "bundled" | "official_optional" | "installed" | "workspace" | "custom" | "marketplace";
+export type SkillPackageSource = "bundled" | "official_optional" | "installed" | "workspace" | "custom" | "marketplace" | "open_project" | "open_user";
 export type SkillActivationPolicy = "explicit_only" | "advisory" | "auto";
 export type SkillActivationSource = "explicit" | "intent" | "model" | "preloaded";
 export type SkillTrustLevel = "bundled" | "official" | "workspace" | "community" | "unverified";

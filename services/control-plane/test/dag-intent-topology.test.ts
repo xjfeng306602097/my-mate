@@ -77,6 +77,27 @@ test("provided CSV data is input evidence rather than a promised deliverable", (
   }
 });
 
+test("review blocks extra dependencies, missing required input and unrequested chat-only files", () => {
+  const objective = "读取必要输入 incoming/base.csv，工作区只读。不生成文件。left 和 right 并行。final 只直接依赖 left 和 right。";
+  const make = (correct: boolean) => normalizeDagDefinition({ schema_version: 1, definition_id: "file-intent", revision: 1, title: "Read", objective,
+    source: { kind: "model" }, edges: [], nodes: ["left", "right", "support", "final"].map(id => ({ node_id: id, name: id, kind: "agent_task",
+      agent_selector: { agent_id: "worker", role: "worker" }, allowed_tools: id === "left" ? ["workspace_read_text"] : [],
+      depends_on: id === "final" ? ["left", "right", ...(correct ? [] : ["support"])] : [],
+      output_contract: id === "final" ? correct ? { delivery_mode: "conversation" } : { expected_artifacts: ["report.md"] } : {},
+      metadata: id === "left" ? correct ? { required_workspace_inputs: ["incoming/base.csv"] } : { optional_workspace_inputs: ["incoming/base.csv"] } : {},
+    })) } as unknown as DagDefinition);
+  const bad = evaluateExplicitDagIntentConformance({ objective, definition: make(false) });
+  assert.equal(bad.status, "failed");
+  assert.match(bad.gaps.join("\n"), /required input incoming\/base\.csv as optional/u);
+  assert.match(bad.gaps.join("\n"), /final adds a file deliverable/u);
+  assert.match(bad.gaps.join("\n"), /Remove direct dependencies on support/u);
+  const good = make(true);
+  assert.equal(evaluateExplicitDagIntentConformance({ objective, definition: good }).status, "passed");
+  good.nodes.find(n => n.node_id === "support")!.depends_on = ["left"];
+  good.nodes.find(n => n.node_id === "right")!.depends_on = ["support"];
+  assert.match(evaluateExplicitDagIntentConformance({ objective, definition: good }).gaps.join("\n"), /must remain parallel/u);
+});
+
 test("a file extraction group resolves short names in a seven-node arrow chain", () => {
   const inputs = ["north", "south", "refunds", "fees"];
   const nodes = [...inputs.map(id => ({ node_id: `extract_${id}`, name: `${id}.csv 提取` })),

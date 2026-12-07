@@ -61,7 +61,7 @@ export class KimiProviderSession extends BaseProviderSession {
 
     if (type === "turn_complete" || type === "done" || type === "TurnEnd") {
       this.begin(value);
-      this.terminalOutcome = normalizeTerminalOutcome(asString(record.status) || asString(record.outcome) || "completed") || "completed";
+      this.terminalOutcome = normalizeTerminalOutcome(record.status ?? record.outcome ?? "completed") || "incomplete";
       const events = [...this.flushTextBuffers(), ...this.flushThinkingBuffers()];
       const usage = normalizeUsage(record.usage, {
         durationMs: record.duration_ms,
@@ -72,7 +72,7 @@ export class KimiProviderSession extends BaseProviderSession {
         events.push(this.emit("usage", "Kimi provider usage reported.", { usage, payload: { ...usage, usage_scope: "job", usage_receipt_id: "result" } }));
       }
       events.push(this.emit("model_turn", "Kimi model turn completed.", {
-        payload: { phase: "completed" },
+        payload: { phase: "completed", terminal_outcome: this.terminalOutcome },
       }));
       return events;
     }

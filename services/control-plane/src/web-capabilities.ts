@@ -1,7 +1,31 @@
 import { parseHTML } from "linkedom";
-import { safeWebRequest, WebNetworkError, type SafeWebResponse, type WebNetworkTimings } from "./web-network.js";
+import {
+  recordSharedSearchFailure,
+  recordSharedSearchSuccess,
+  sharedSearchBackoff,
+  sharedSearchResult,
+  shareSearchResult,
+} from "./agent-dag-web-host-circuit.js";
+import { recordWebRelayThrottled, recordWebSearchOutcome } from "./control-plane-metrics.js";
+import { isSamePublisherLink, publicationLinkPriority } from "./research-findings.js";
+import {
+  fakeIpRemediationHint,
+  getWebNetworkDiagnostics,
+  safeWebRequest,
+  WebNetworkError,
+  type SafeWebResponse,
+  type WebNetworkTimings,
+} from "./web-network.js";
 import { extractWebDocument } from "./web-document-reader.js";
 import { unavailableWebPage } from "./web-page-status.js";
+import {
+  isRelayWebHost,
+  noteRelayHostRateLimited,
+  noteRelayHostSucceeded,
+  resetRelayHostLimiterForTests,
+  withKeylessSearchGate,
+  withRelayHostTokenBucket,
+} from "./web-relay-limiter.js";
 
 type WebRequest = typeof safeWebRequest;
 let webRequest: WebRequest = safeWebRequest;
@@ -12,6 +36,7 @@ export function setWebRequestForTests(request: WebRequest | null): void {
   providerCooldowns.clear();
   preferredSearchProviders.clear();
   sharedWebPages.clear();
+  if (!request) resetRelayHostLimiterForTests();
 }
 
 export interface WebSearchResult {
@@ -120,9 +145,7 @@ const NUMERIC_ENCYCLOPEDIA_FALLBACK = /^\s*\d+\s*(?:$|[-–—|]\s*(?:wikipedia|
 export function hasUsableSearchResults(query: string, results: WebSearchResult[]): boolean {
   const words = queryWords(query);
   if (!words.length) return true;
-  const needed = words.length >= 2 ? Math.max(2, Math.ceil(words.length * 0.35)) : 1;
-  // Unrelated pages cannot pool separate keywords into one apparent match.
-  if (results.some((result) => words.filter((word) => textHasWord(result.title.toLowerCase(), word)).length >= needed)) return true;
+  if (topicalSearchResults(words, results).length) return true;
   const anyOverlap = results.some((result) => words.some((word) => textHasWord(`${result.title} ${result.description}`.toLowerCase(), word)));
   if (anyOverlap || !CJK.test(query)) return false;
   const otherScript = results.filter((result) =>
@@ -130,6 +153,10 @@ export function hasUsableSearchResults(query: string, results: WebSearchResult[]
     !NUMERIC_ENCYCLOPEDIA_FALLBACK.test(result.title) &&
     (result.title.match(/\p{L}{2,}/gu) || []).length >= 2);
   return otherScript.length > 0 && otherScript.length * 2 >= results.length;
+}
+
+function topicalSearchResults(words: string[], results: WebSearchResult[], needed = Math.max(Math.min(2, words.length), Math.min(3, Math.ceil(words.length * 0.35)))): WebSearchResult[] {
+  return results.filter(({ title }) => words.filter(word => textHasWord(title.toLowerCase(), word)).length >= needed);
 }
 
 const duckDuckGoProvider: WebSearchProvider = {
@@ -365,16 +392,117 @@ export function automaticSearchProviderOrder(query: string, nowMs = Date.now()):
   return [...keyed, ...healthy, ...degraded];
 }
 
-export async function searchWeb(query: string, limit: number, filters?: { allowedDomains?: string[]; blockedDomains?: string[] }): Promise<Record<string, unknown>> {
+export function searchProviderConfigurationSummary(env: NodeJS.ProcessEnv = process.env): {
+  configured_provider: string;
+  keyed_providers: string[];
+  keyed_api_configured: boolean;
+  recommended_env_vars: string[];
+} {
+  const configuredProvider = (env.MY_MATE_WEB_SEARCH_PROVIDER || "auto").trim().toLowerCase();
+  const keyedProviders = [
+    ...(env.BRAVE_SEARCH_API_KEY?.trim() ? ["brave"] : []),
+    ...(env.TAVILY_API_KEY?.trim() ? ["tavily"] : []),
+  ];
+  return {
+    configured_provider: configuredProvider,
+    keyed_providers: keyedProviders,
+    keyed_api_configured: keyedProviders.length > 0,
+    recommended_env_vars: ["TAVILY_API_KEY", "BRAVE_SEARCH_API_KEY"],
+  };
+}
+
+function buildSearchDiagnostics(input: {
+  challengeOrRedirectProviders: string[];
+  fakeIpDetected: boolean;
+  sharedBackoffActive?: boolean;
+  retryAfterMs?: number;
+}): Record<string, unknown> {
+  const config = searchProviderConfigurationSummary();
+  const hints: string[] = [];
+  if (!config.keyed_api_configured) {
+    hints.push("Configure TAVILY_API_KEY or BRAVE_SEARCH_API_KEY to avoid keyless HTML search engine anti-bot challenges (web_search_challenge / web_redirect_limit).");
+  }
+  if (input.fakeIpDetected) {
+    hints.push(fakeIpRemediationHint());
+  }
+  return {
+    keyed_api_configured: config.keyed_api_configured,
+    keyed_providers: config.keyed_providers,
+    recommended_env_vars: config.recommended_env_vars,
+    challenge_or_redirect_providers: input.challengeOrRedirectProviders,
+    fake_ip_detected: input.fakeIpDetected,
+    ...(input.sharedBackoffActive ? { shared_backoff_active: true, retry_after_ms: input.retryAfterMs ?? 0 } : {}),
+    remediation: hints.join(" ") || "Fetch a known authoritative URL directly with web_fetch or retry after provider cooldown expires.",
+  };
+}
+
+export async function searchWeb(
+  query: string,
+  limit: number,
+  filters?: { allowedDomains?: string[]; blockedDomains?: string[]; scopeKey?: string },
+): Promise<Record<string, unknown>> {
   const configured = configuredSearchProvider();
   const candidates = configured
     ? [configured]
     : automaticSearchProviderOrder(query).map((id) => searchProviders.get(id)!);
+  const scopeKey = filters?.scopeKey?.trim() || undefined;
+  const searchCacheKey = scopeKey
+    ? JSON.stringify([
+        query.trim().toLowerCase().replace(/\s+/gu, " "),
+        limit,
+        [...(filters?.allowedDomains || [])].map((item) => item.toLowerCase()).sort(),
+        [...(filters?.blockedDomains || [])].map((item) => item.toLowerCase()).sort(),
+      ])
+    : "";
+  if (scopeKey) {
+    const cached = sharedSearchResult(scopeKey, searchCacheKey);
+    if (cached) return { ...cached, shared_search_cache_hit: true };
+    const backoff = sharedSearchBackoff(scopeKey);
+    const hasKeyedCandidate = candidates.some((candidate) => candidate.id === "brave" || candidate.id === "tavily");
+    if (backoff.active && !configured && !hasKeyedCandidate) {
+      const fakeIpDetected = getWebNetworkDiagnostics().fake_ip_detections_total > 0;
+      const diagnostics = buildSearchDiagnostics({
+        challengeOrRedirectProviders: backoff.challenge_providers,
+        fakeIpDetected,
+        sharedBackoffActive: true,
+        retryAfterMs: backoff.retry_after_ms,
+      });
+      return {
+        ok: false,
+        provider: candidates[0]!.id,
+        query,
+        results: [],
+        result_count: 0,
+        search_status: "unavailable",
+        code: "web_search_unavailable",
+        shared_search_backoff: true,
+        retry_after_ms: backoff.retry_after_ms,
+        search_diagnostics: diagnostics,
+        message: "Shared DAG search backoff is active after repeated keyless search engine failures across sibling nodes. Fetch a known authoritative URL directly with web_fetch or report the evidence gap; configure TAVILY_API_KEY or BRAVE_SEARCH_API_KEY for reliable parallel search.",
+        attempts: [{
+          provider: candidates[0]!.id,
+          status: "unavailable",
+          code: backoff.last_code || "web_search_unavailable",
+          elapsed_ms: 0,
+          skipped: true,
+          retry_after_ms: backoff.retry_after_ms,
+        }],
+        untrusted_content: true,
+      };
+    }
+  }
   const attempts: Array<{ provider: string; status: string; code?: string; result_count?: number; elapsed_ms: number; network_timings?: WebNetworkTimings; skipped?: boolean; retry_after_ms?: number }> = [];
   // Engines are tried in turn. When all of them time out the Agent waited the
   // whole deadline for nothing (26.7 s in session r1uxqv), so keep it short:
   // a healthy engine answers in 1 to 3 seconds.
   const deadline = Date.now() + 14_000;
+  const words = queryWords(query);
+  let translationFallback: { provider: string; results: WebSearchResult[] } | null = null;
+  const response = (provider: string, results: WebSearchResult[]) => ({
+    ok: true, provider, query, results, result_count: results.length, search_status: "results", attempts, untrusted_content: true,
+    ...(filters?.allowedDomains?.length ? { allowed_domains: filters.allowedDomains } : {}),
+    ...(filters?.blockedDomains?.length ? { blocked_domains: filters.blockedDomains } : {}),
+  });
   for (const candidate of candidates) {
     const cooldown = providerCooldowns.get(candidate.id);
     if (cooldown && cooldown.until > Date.now()) {
@@ -386,39 +514,91 @@ export async function searchWeb(query: string, limit: number, filters?: { allowe
     const attemptStarted = performance.now();
     let networkTimings: WebNetworkTimings | undefined;
     try {
-      const results = await candidate.search(query, limit, Math.min(6_000, remainingMs), response => { networkTimings = response.network_timings; });
+      const keyless = candidate.id !== "brave" && candidate.id !== "tavily";
+      const runCandidate = () => candidate.search(query, limit, Math.min(6_000, remainingMs), res => { networkTimings = res.network_timings; });
+      const results = keyless
+        ? await withKeylessSearchGate(candidate.id, runCandidate, { bypassDelay: webRequest !== safeWebRequest })
+        : await runCandidate();
       const allowed = new Set((filters?.allowedDomains || []).map((domain) => domain.toLowerCase().replace(/^\*\./u, "")));
       const blocked = new Set((filters?.blockedDomains || []).map((domain) => domain.toLowerCase().replace(/^\*\./u, "")));
       const filtered = results.filter((item) => { try { const host = new URL(item.url).hostname.toLowerCase(); return (!allowed.size || [...allowed].some((domain) => host === domain || host.endsWith(`.${domain}`))) && ![...blocked].some((domain) => host === domain || host.endsWith(`.${domain}`)); } catch { return false; } });
-      const overlap = hasUsableSearchResults(query, filtered);
-      attempts.push({ provider: candidate.id, status: !filtered.length ? "no_results" : overlap ? "results" : "unrelated_results", result_count: filtered.length,
+      const topical = topicalSearchResults(words, filtered);
+      const translated = !topical.length && filtered.length > 0 && hasUsableSearchResults(query, filtered);
+      const attemptStatus = !filtered.length ? "no_results" : topical.length ? "results" : translated ? "unconfirmed_translation" : "unrelated_results";
+      recordWebSearchOutcome(candidate.id, attemptStatus);
+      attempts.push({ provider: candidate.id, status: attemptStatus, result_count: filtered.length,
         elapsed_ms: performance.now() - attemptStarted, ...(networkTimings ? { network_timings: networkTimings } : {}) });
-      recordProviderOutcome(candidate.id, filtered.length > 0 && overlap);
-      if (filtered.length && overlap) {
+      if (translated) {
+        translationFallback ??= { provider: candidate.id, results: filtered };
+        continue;
+      }
+      recordProviderOutcome(candidate.id, topical.length > 0);
+      if (topical.length) {
         providerCooldowns.delete(candidate.id);
         if (!configured) preferredSearchProviders.set(CJK.test(query), candidate.id);
-        return { ok: true, provider: candidate.id, query, results: filtered, result_count: filtered.length, search_status: "results", attempts, untrusted_content: true, ...(filters?.allowedDomains?.length ? { allowed_domains: filters.allowedDomains } : {}), ...(filters?.blockedDomains?.length ? { blocked_domains: filters.blockedDomains } : {}) };
+        const payload = response(candidate.id, topicalSearchResults(words, filtered, words.length ? 1 : 0));
+        if (scopeKey) {
+          recordSharedSearchSuccess(scopeKey);
+          shareSearchResult(scopeKey, searchCacheKey, payload);
+        }
+        return payload;
       }
     } catch (error) {
-      // Policy failures cannot be bypassed by trying a different engine.
+      // A URL policy failure is terminal. An untrusted certificate invalidates
+      // that engine, but other configured engines each have their own TLS connection.
       const code = error instanceof WebNetworkError ? error.code : "web_search_response_invalid";
-      if (/^web_(?:url_|tls_)/u.test(code)) throw error;
+      if (/^web_url_/u.test(code) || configured && /^web_tls_/u.test(code)) throw error;
       if (["web_search_challenge", "web_redirect_limit", "web_request_timeout", "web_response_timeout", "web_request_failed", "web_response_read_failed",
-        "web_dns_failed", "web_dns_empty", "web_dns_timeout", "web_fake_ip_resolution_failed"].includes(code) ||
+        "web_dns_failed", "web_dns_empty", "web_dns_timeout", "web_fake_ip_resolution_failed", "web_tls_certificate_untrusted"].includes(code) ||
         code === "web_search_http_error" && /HTTP (?:40[12348]|429|5\d{2})\b/u.test(String((error as Error).message))) {
-        providerCooldowns.set(candidate.id, { until: Date.now() + 60_000, code });
+        // Back off exponentially for an engine that keeps timing out (60 s → 10 min);
+        // otherwise every parallel DAG worker pays a full 6 s timeout on it again.
+        const priorFailures = providerHealth.get(candidate.id)?.failures || 0;
+        providerCooldowns.set(candidate.id, { until: Date.now() + Math.min(600_000, 60_000 * 2 ** Math.min(priorFailures, 4)), code });
       }
+      recordWebSearchOutcome(candidate.id, code);
       const failureTimings = error instanceof WebNetworkError ? error.network_timings || networkTimings : networkTimings;
       attempts.push({ provider: candidate.id, status: "unavailable", code, elapsed_ms: performance.now() - attemptStarted,
         ...(failureTimings ? { network_timings: failureTimings } : {}) });
       recordProviderOutcome(candidate.id, false);
     }
   }
+  if (translationFallback) {
+    if (scopeKey) recordSharedSearchSuccess(scopeKey);
+    return {
+      ...response(translationFallback.provider, translationFallback.results),
+      relevance: "unconfirmed_translation",
+      message: "These cross-language discovery results have no confirmed title match. Verify relevance in the source before using any of them.",
+    };
+  }
   // Every engine failed or answered off-topic: rewording the query rarely
   // helps, so say so instead of letting the Agent spend its budget on it.
   const degraded = attempts.length > 0 && attempts.every((attempt) => attempt.status !== "no_results");
   const unavailable = degraded || attempts.every((attempt) => attempt.status === "unavailable");
   const queryRefinementAvailable = unavailable && attempts.some(attempt => attempt.status === "unrelated_results");
+  const challengeOrRedirectProviders = [...new Set(
+    attempts.filter((attempt) => attempt.code === "web_search_challenge" || attempt.code === "web_redirect_limit").map((attempt) => attempt.provider),
+  )];
+  const fakeIpDetected = attempts.some((attempt) => attempt.network_timings?.fake_ip_detected === true || attempt.code === "web_fake_ip_resolution_failed")
+    || getWebNetworkDiagnostics().fake_ip_detections_total > 0;
+  let sharedBackoffState: ReturnType<typeof recordSharedSearchFailure> | null = null;
+  if (unavailable && scopeKey && !queryRefinementAvailable && !configured && !searchProviderConfigurationSummary().keyed_api_configured) {
+    const primaryCode = attempts.find((attempt) => attempt.code === "web_search_challenge" || attempt.code === "web_redirect_limit")?.code
+      || attempts.find((attempt) => attempt.code)?.code
+      || "web_search_unavailable";
+    sharedBackoffState = recordSharedSearchFailure(scopeKey, {
+      code: primaryCode,
+      challengeProviders: challengeOrRedirectProviders,
+    });
+  }
+  const searchDiagnostics = unavailable
+    ? buildSearchDiagnostics({
+        challengeOrRedirectProviders,
+        fakeIpDetected,
+        sharedBackoffActive: sharedBackoffState?.active,
+        retryAfterMs: sharedBackoffState?.retry_after_ms,
+      })
+    : undefined;
   return {
     ok: !unavailable,
     provider: candidates[0]!.id,
@@ -428,6 +608,8 @@ export async function searchWeb(query: string, limit: number, filters?: { allowe
     search_status: unavailable ? "unavailable" : "no_results",
     ...(unavailable ? { code: "web_search_unavailable" } : {}),
     ...(queryRefinementAvailable ? { query_refinement_available: true } : {}),
+    ...(searchDiagnostics ? { search_diagnostics: searchDiagnostics } : {}),
+    ...(sharedBackoffState?.active ? { shared_search_backoff: true, retry_after_ms: sharedBackoffState.retry_after_ms } : {}),
     message: queryRefinementAvailable
       ? "A search engine answered with off-topic results. Try one shorter query focused on the required subject, or use web_fetch on an exact source URL already known or returned by a retrieved page. Do not guess URL paths, repeat unavailable engines, or present snippets as verified evidence."
       : degraded
@@ -462,10 +644,20 @@ export function extractedHtml(html: string, sourceUrl: string): {
   description: string;
   content: string;
   links: Array<{ text: string; url: string }>;
+  publication_links?: Array<{ text: string; url: string }>;
   evidence_kind: "link_index" | "page" | "table";
 } {
   const { document } = parseHTML(html);
   const jobMetadata = structuredJobMetadata(document);
+  const publisher = new URL(sourceUrl);
+  const publications = new Map<string, { text: string; url: string }>();
+  for (const anchor of document.querySelectorAll("a[href]")) {
+    const text = normalizedText(anchor.textContent || "").slice(0, 160);
+    if (!publicationLinkPriority(text)) continue;
+    const url = publicResultUrl(anchor.getAttribute("href") || "", sourceUrl);
+    if (!url || url.length > 2048 || !isSamePublisherLink(publisher, new URL(url)) || publications.has(url)) continue;
+    publications.set(url, { text, url });
+  }
   for (const selector of ["script", "style", "noscript", "template", "svg", "canvas", "iframe", "nav", "footer", '[role="navigation"]']) {
     for (const node of [...document.querySelectorAll(selector)]) node.remove();
   }
@@ -476,8 +668,9 @@ export function extractedHtml(html: string, sourceUrl: string): {
   const description = normalizedText(
     document.querySelector('meta[name="description"]')?.getAttribute("content") || "",
   );
-  const root = document.querySelector("article") || document.querySelector("main") || document.body;
-  if (!root) return { title, description, content: "", links: [], evidence_kind: "page" };
+  // Some publishers serve an HTML fragment (for example, a top-level pre).
+  // The parser's document.body getter can synthesize an empty body for it.
+  const root = document.querySelector("article") || document.querySelector("main") || document.querySelector("body") || document;
   const links: Array<{ text: string; url: string }> = [];
   const seenLinks = new Set<string>();
   for (const anchor of [...root.querySelectorAll("a[href]")]) {
@@ -493,12 +686,13 @@ export function extractedHtml(html: string, sourceUrl: string): {
     anchor.textContent = `${text || "Link"} (${url})`;
   }
   const lines: string[] = [];
-  const blocks = new Set([...root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr")]);
+  const blocks = new Set<Node>(root.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr"));
   let pendingText = "";
   const flushText = () => { const text = normalizedText(pendingText); if (text) lines.push(text); pendingText = ""; };
   const visit = (node: typeof root): void => {
+    const tag = "tagName" in node ? String(node.tagName).toLowerCase() : "";
     if (!blocks.has(node)) {
-      const separate = /^(?:div|section|dl|dt|dd|br)$/iu.test(node.tagName || "");
+      const separate = /^(?:div|section|dl|dt|dd|br)$/u.test(tag);
       if (separate) flushText();
       for (const child of [...node.childNodes]) {
         if (child.nodeType === 3) pendingText += ` ${child.textContent || ""}`;
@@ -510,7 +704,6 @@ export function extractedHtml(html: string, sourceUrl: string): {
     flushText();
     const text = normalizedText(node.textContent || "");
     if (!text) return;
-    const tag = node.tagName.toLowerCase();
     if (/^h[1-6]$/u.test(tag)) lines.push(`${"#".repeat(Number(tag[1]))} ${text}`);
     else if (tag === "li") lines.push(`- ${text}`);
     else if (tag === "pre") lines.push(`\`\`\`\n${node.textContent?.trim() || ""}\n\`\`\``);
@@ -529,6 +722,7 @@ export function extractedHtml(html: string, sourceUrl: string): {
     description,
     content,
     links: links.sort((a, b) => Number(/\.(?:pdf|xlsx?|csv|docx?)(?:[?#]|$)/iu.test(b.url)) - Number(/\.(?:pdf|xlsx?|csv|docx?)(?:[?#]|$)/iu.test(a.url))).slice(0, 100),
+    ...(publications.size ? { publication_links: [...publications.values()].sort((a, b) => publicationLinkPriority(b.text) - publicationLinkPriority(a.text)).slice(0, 20) } : {}),
     evidence_kind: root.querySelector("table tr td") ? "table" : links.some((link) => /\.(?:pdf|xlsx?|csv|docx?)(?:[?#]|$)/iu.test(link.url)) ? "link_index" : "page",
   };
 }
@@ -539,11 +733,23 @@ async function readWeb(input: {
   format: "text" | "html";
   find?: string;
 }): Promise<Record<string, unknown>> {
-  const response = await webRequest({
+  let targetHost = "";
+  try { targetHost = new URL(input.url).hostname.toLowerCase(); } catch { targetHost = ""; }
+  const executeFetch = () => webRequest({
     url: input.url,
     headers: { accept: "text/html,application/xhtml+xml,text/plain,application/json,application/xml;q=0.9,*/*;q=0.2" },
   });
+  const response = targetHost && isRelayWebHost(targetHost)
+    ? await withRelayHostTokenBucket(targetHost, executeFetch, {
+        bypassDelay: webRequest !== safeWebRequest,
+        onThrottled: (bucket) => recordWebRelayThrottled(bucket),
+      })
+    : await executeFetch();
   if (response.status < 200 || response.status >= 300) {
+    if (response.status === 429 && targetHost && isRelayWebHost(targetHost)) {
+      const retryAfterSec = Number(response.headers["retry-after"]);
+      noteRelayHostRateLimited(targetHost, Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1_000 : undefined);
+    }
     const code = response.status === 401 || response.status === 403
       ? "web_fetch_access_denied"
       : response.status === 429
@@ -553,6 +759,7 @@ async function readWeb(input: {
           : "web_fetch_http_error";
     throw new WebNetworkError(code, `Web page returned HTTP ${response.status}.`, response.network_timings);
   }
+  if (targetHost && isRelayWebHost(targetHost)) noteRelayHostSucceeded(targetHost);
   const contentType = (response.headers["content-type"] || "application/octet-stream").toLowerCase();
   const binaryFormat = contentType.includes("application/pdf") ? "pdf"
     : contentType.includes("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") ? "xlsx" : null;
@@ -596,7 +803,7 @@ async function readWeb(input: {
     content_type: contentType,
     title: extracted.title,
     description: extracted.description,
-    ...("links" in extracted ? { links: extracted.links, evidence_kind: extracted.evidence_kind } : { evidence_kind: /^(?:text\/csv|text\/tab-separated-values)(?:;|$)/u.test(contentType) ? "table" : "page" }),
+    ...("links" in extracted ? { links: extracted.links, publication_links: extracted.publication_links, evidence_kind: extracted.evidence_kind } : { evidence_kind: /^(?:text\/csv|text\/tab-separated-values)(?:;|$)/u.test(contentType) ? "table" : "page" }),
     format: input.format,
     content: truncated ? selected.slice(0, input.max_chars) : selected,
     truncated,

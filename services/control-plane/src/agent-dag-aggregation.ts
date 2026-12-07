@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
 import type { AgentDagRecord, AgentResultRecord } from "./types.js";
+import { researchRequirements } from "./research-findings.js";
+import { isPlainObject } from "./utils.js";
+import { quorumAbsorbedNodeIds } from "./agent-dag-quorum-policy.js";
 
 export const MAX_AGENT_DAG_AGGREGATION_PROMPT_BYTES = 64 * 1024;
 const MAX_AGENT_DAG_NODE_SNAPSHOT_BYTES = 48 * 1024;
@@ -244,7 +247,10 @@ export function buildAgentDagAggregationPrompt(input: {
 const RESULT_NODE_KINDS = new Set(["agent_task", "reviewer", "repeat_until", "review_loop", "subworkflow"]);
 
 export function agentDagDeliveryAssessment(dag: AgentDagRecord, results: ReadonlyMap<string, AgentResultRecord>) {
-  const required = dag.nodes.filter((node) => node.status !== "skipped" && RESULT_NODE_KINDS.has(node.kind));
+  // Branches whose failure a satisfied quorum/any join tolerated are disclosed
+  // coverage gaps of that join, not required deliverables of the whole DAG.
+  const absorbed = quorumAbsorbedNodeIds(dag);
+  const required = dag.nodes.filter((node) => node.status !== "skipped" && RESULT_NODE_KINDS.has(node.kind) && !absorbed.has(node.node_id));
   const partial = required.filter((node) => results.get(node.task_id)?.status === "partial");
   const partialAccepted = partial.length > 0 && partial.every((node) =>
     node.metadata.completion_partial_accepted === true || node.metadata.loop_partial_accepted === true ||
@@ -263,7 +269,37 @@ export function agentDagDeliveryAssessment(dag: AgentDagRecord, results: Readonl
   const acceptedPartialDelivery = dag.status === "completed" && partialAccepted &&
     required.every((node) => node.status === "completed") &&
     gaps.every((gap) => partial.some((node) => node.node_id === gap.node_id));
+  const coverage = { verified: 0, total: 0 };
+  const perNodeCoverage: Array<{ node_id: string; name: string; verified: number; total: number; ratio: number }> = [];
+  for (const node of required) {
+    const requirements = researchRequirements(node.output_contract);
+    if (!requirements.length) continue;
+    coverage.total += requirements.length;
+    const result = results.get(node.task_id);
+    const contract = result?.verification.evidence.completion_contract;
+    const verifiedCount = result?.verification.status === "verified" && isPlainObject(contract) && isPlainObject(contract.research) && Array.isArray(contract.research.findings)
+      ? (() => {
+          const verified = new Set(contract.research.findings.filter(row => isPlainObject(row) && row.status === "verified").map(row => row.id));
+          return requirements.filter(requirement => verified.has(requirement.id)).length;
+        })()
+      : 0;
+    coverage.verified += verifiedCount;
+    perNodeCoverage.push({
+      node_id: node.node_id,
+      name: node.name,
+      verified: verifiedCount,
+      total: requirements.length,
+      ratio: Number((verifiedCount / requirements.length).toFixed(4)),
+    });
+  }
   return { status: full ? "full" : acceptedPartialDelivery ? "partial" : "incomplete",
+    ...(coverage.total ? {
+      research_coverage: {
+        ...coverage,
+        ratio: Number((coverage.verified / coverage.total).toFixed(4)),
+        per_node: perNodeCoverage,
+      },
+    } : {}),
     partial_accepted: partialAccepted, verification_status: full ? "verified" : required.some((node) =>
       results.get(node.task_id)?.verification.status === "rejected") ? "rejected" : "unverified",
     apply_allowed: full, gaps, reviewer_accepted: reviewerAccepted };
@@ -382,11 +418,12 @@ export function agentDagFinalDeliveryText(result: AgentResultRecord): string {
   const files = result.artifact_refs.filter((artifact) => artifact.kind === "generated_output" &&
     /^\/api\/sessions\/[^/]+\/artifacts\/[^/]+\/download$/u.test(artifact.uri || ""));
   const structured = parseStructuredDelivery(result.summary);
-  if (!structured) return result.summary;
+  const links = files.filter(artifact => structured || !result.summary.includes(`](${artifact.uri})`))
+    .map(artifact => `[${artifact.name.replace(/[\[\]\\]/gu, "\\$&")}](${artifact.uri})`);
+  if (!structured) return links.length ? [result.summary, ...links].join("\n\n") : result.summary;
   const chinese = /[\u3400-\u9fff]/u.test(result.summary);
   if (!files.length) return structuredDeliveryMarkdown(structured, chinese).trim() || (chinese ? "任务已完成。" : "Task completed.");
   const summary = typeof result.output.summary === "string" && result.output.summary.trim() && !parseStructuredDelivery(result.output.summary)
     ? result.output.summary.trim() : chinese ? "任务已完成，文件已生成。" : "Task completed. The generated files are ready.";
-  const links = files.map((artifact) => `[${artifact.name.replace(/[\[\]\\]/gu, "\\$&")}](${artifact.uri})`);
   return [summary, ...links].join("\n\n");
 }

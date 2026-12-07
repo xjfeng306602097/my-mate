@@ -60,6 +60,9 @@ The native workspace boundary CI lane checks authorization and file guards on
 Linux, Windows and macOS separately. macOS guarded writes are unsupported and
 must fail without changing files; passing that lane does not certify a macOS
 process sandbox or installer.
+The Windows lane also runs coding transactions and Change Set delivery. The
+Windows workspace writer compiles its fixed helper once per process and requires
+a matching receipt after the handle-based write. An absent receipt is a failure.
 
 ## Local data and external providers
 
@@ -144,9 +147,8 @@ always runs out-of-process:
 - When the Node runtime supports the permission model (`--permission` or
   `--experimental-permission`), the child gets `--allow-fs-read` for the plugin
   directory only and `--allow-fs-write` for `<data>/plugin-data/<plugin id>` only;
-  child processes and workers are denied. If the runtime lacks the flag, the
-  plugin still runs isolated and env-scrubbed, and an audit warning is logged
-  that filesystem confinement is unavailable. Node 22.12 provides
+  child processes and workers are denied. If the runtime lacks the flag, launch
+  is refused and the reason is audited. Node 22.12 provides
   `--experimental-permission`; this is a best-effort guardrail, not a hardened
   sandbox, so only trust plugins you would run as your user.
 - Protocol: newline-delimited JSON-RPC over stdio (`initialize`, `invoke`,

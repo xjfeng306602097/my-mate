@@ -1,7 +1,7 @@
 import { isGeneratedFileChangeSet, mergeArtifactWorkspaceItems, mergeWorkspaceChangeSetHistory } from "./workboard-files-model.js";
 import { missionSpecContractOf, missionSpecOf } from "./mission-projection-model.js";
 import { taskOutputKeys } from "./task-workspace-model.js";
-import { isTaskConversationAfterCompletedDag, taskDagStatus, userTaskStatus } from "./task-status-vocabulary.js";
+import { hasPartialTaskDelivery, isTaskConversationAfterCompletedDag, taskDagStatus, userTaskStatus } from "./task-status-vocabulary.js";
 
 const ACTIVE_RUN_STATUSES = new Set(["queued", "running", "in_progress", "provisioning", "dispatching"]);
 const TERMINAL_SUCCESS_STATUSES = new Set(["completed", "succeeded", "success"]);
@@ -544,6 +544,14 @@ function deriveTaskGuidanceBase(detail, options = {}) {
   }
 
   if (!hasActiveTurn && (TERMINAL_SUCCESS_STATUSES.has(runStatus) || TERMINAL_SUCCESS_STATUSES.has(sessionStatus) || directCheckpointCompleted)) {
+    if (!conversationAfterCompletedDag && hasPartialTaskDelivery(detail)) {
+      const paths = detail.agent_dag_partial_repair?.paths || [];
+      return {
+        phase: "result", statusKey: "partial_delivery", title: "Partial delivery",
+        detail: paths.length ? `Add the missing files to the workspace: ${paths.join(", ")}` : "The delivered result includes documented gaps.",
+        primaryAction: "review-task-conversation", primaryLabel: "View partial result", signals,
+      };
+    }
     const qualityCheckAvailable = Boolean(detail?.selected_run_id || detail?.latest_run?.run_id);
     const qualityNeedsCheck = quality?.state === "unchecked" && qualityCheckAvailable;
     const reviewConversationResult = quality?.state === "unchecked" && !qualityCheckAvailable && !results;
@@ -757,9 +765,9 @@ const LEGACY_LABEL_KEYS = new Map([
   ["Failed", "failed"], ["Needs recovery", "failed"],
 ]);
 
-function canonicalStatus(guidance) {
+function canonicalStatus(guidance, detail) {
   const key = guidance.statusKey || LEGACY_LABEL_KEYS.get(guidance.statusLabel) || "needs_decision";
-  const status = userTaskStatus(key);
+  const status = userTaskStatus(key, detail);
   return { statusKey: status.key, statusLabel: status.label, tone: status.tone };
 }
 
@@ -772,7 +780,7 @@ export function deriveTaskGuidance(detail, options = {}) {
     resultCount(detail) === 0;
   return {
     ...guidance,
-    ...canonicalStatus(guidance),
+    ...canonicalStatus(guidance, detail),
     // The reply and composer already carry ordinary conversation; keep the
     // page-level intervention surface for actual work and decisions.
     hidden: conversationOnly && ["clarify", "result"].includes(guidance.phase),
@@ -781,6 +789,34 @@ export function deriveTaskGuidance(detail, options = {}) {
     progressLabel: progress?.label || guidance.signals?.[0]?.value || null,
     activeWorkLabel: progress?.active || null,
   };
+}
+
+/**
+ * Where "Review blocker" should land inside the conversation. Pure: takes the
+ * projected turns (oldest first, live turn last) and returns the latest turn
+ * with an unresolved failed step plus the step disclosure keys to open.
+ * Returns null when no failed tool step exists (caller falls back to the
+ * completion notice, then to plain scrolling).
+ */
+export function selectConversationBlockerTarget(turns, options = {}) {
+  const list = Array.isArray(turns) ? turns : [];
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const turn = list[index];
+    if (!turn?.key || !Array.isArray(turn.steps)) continue;
+    const stepKeys = [];
+    for (const step of turn.steps) {
+      const children = step?.merged?.steps || [];
+      const failedChildren = children.filter((child) => child.failed && !child.resolved);
+      if (failedChildren.length) {
+        if (step.key) stepKeys.push(step.key);
+        stepKeys.push(...failedChildren.map((child) => child.key).filter(Boolean));
+      } else if (step?.failed && !step.resolved && step.key) {
+        stepKeys.push(step.key);
+      }
+    }
+    if (stepKeys.length) return { type: "failed-turn", turnKey: turn.key, stepKeys };
+  }
+  return options.notice ? { type: "notice" } : null;
 }
 
 export function taskGuidanceDirective(action) {

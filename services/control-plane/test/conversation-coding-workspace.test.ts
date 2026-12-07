@@ -470,6 +470,34 @@ test("sandbox files are readable before finalization without applying project ch
   }
 });
 
+test("pending review previews stay transaction-bound and hash-bound until applied", () => {
+  const { root, session } = fixture();
+  try {
+    applyConversationWorkspaceOperations({ session, idempotencyKey: "review-preview", operations: [
+      { kind: "write", path: "review.txt", content: "reviewed\n" },
+    ] });
+    const changeSet = finalizeConversationCodingTransaction(session)!;
+    const transaction = getConversationCodingTransaction(session.session_id)!;
+    assert.equal(transaction.status, "awaiting_review");
+    assert.deepEqual(conversationSandboxFiles(session).map(file => file.relative_path), ["review.txt"]);
+    assert.equal(readConversationSandboxFile(session, "review.txt", transaction.transaction_id).content.toString(), "reviewed\n");
+    assert.equal(fs.existsSync(path.join(root, "review.txt")), false);
+    assert.throws(() => readConversationSandboxFile(session, "review.txt", "stale"), /no longer available/);
+    assert.throws(() => readConversationSandboxFile(session, "review.txt", transaction.transaction_id,
+      [{ read_globs: ["src/**"], write_globs: [], deny_globs: [] }]), /frozen read/);
+    fs.writeFileSync(path.join(transaction.sandbox_root, "review.txt"), "tampered\n");
+    assert.throws(() => readConversationSandboxFile(session, "review.txt", transaction.transaction_id), /changed during preview/);
+    fs.writeFileSync(path.join(transaction.sandbox_root, "review.txt"), "reviewed\n");
+    applyRuntimeWorkspaceChangeSet({ changeSetId: changeSet.change_set_id, actor: "test" });
+    assert.deepEqual(conversationSandboxFiles(session), []);
+    assert.throws(() => readConversationSandboxFile(session, "review.txt", transaction.transaction_id), /no longer available/);
+  } finally {
+    assert.equal(path.dirname(root), fs.realpathSync(os.tmpdir()));
+    assert.ok(path.basename(root).startsWith("my-mate-conversation-code-"));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("sandbox preview includes verified same-content writes without exposing untouched source files", () => {
   const { root, session } = fixture();
   try {

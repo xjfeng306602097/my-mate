@@ -28,7 +28,8 @@ async function fixture(t: test.TestContext, handler?: (input: ConversationStream
   resetTestRoot();
   const app = createApp({ desktopBridgeToken: "phone-test-bridge", security: { internalAuthSecret: "phone-test-internal", allowDevelopmentIdentity: false } });
   const cp = http.createServer(app);
-  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity, turnHandler: handler || app.locals.streamConversationTurn }); hub.attach(cp);
+  const hub = new ConversationWebSocketHub({ security: app.locals.conversationSecurity, turnHandler: handler || app.locals.streamConversationTurn,
+    desktopCapabilityDeliveryTimeoutMs: 75 }); hub.attach(cp);
   const cpPort = await listen(cp);
   const config = { port: 0, bindHost: "127.0.0.1", controlPlaneBaseUrl: `http://127.0.0.1:${cpPort}`, apiKey: "", identities: [], internalAuthSecret: "phone-test-internal", allowDevelopmentIdentity: true, requestTimeoutMs: 30_000 };
   const gateway = http.createServer(createGateway(config)); const proxy = new ConversationWebSocketProxy(config); proxy.attach(gateway);
@@ -123,6 +124,9 @@ test("paired-device approval binds the action and live lease, expires, cannot be
   assert.equal((await decide(approval)).status, 409);
   saveConversationAction(action);
   const waiting = f.hub.requestDesktopCapability({ session_id: sessionId, action_id: action.action_id, type: "capability.approve", capability_id: action.tool_name, executor: "worker", risk_level: "T2", arguments: args }, "approval-checkpoint");
+  void waiting.catch(() => {});
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(getConversationAction(sessionId, action.action_id)?.status, "pending_approval", "phone delivery must retain the approval after the Desktop delivery deadline");
   assert.equal((await decide(approval)).status, 200); await waiting;
   assert.equal(getConversationAction(sessionId, action.action_id)?.result?.approval_origin, "paired_device");
   assert.equal((await decide(approval)).status, 409);

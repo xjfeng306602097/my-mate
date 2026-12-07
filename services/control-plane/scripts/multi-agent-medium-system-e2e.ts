@@ -49,14 +49,14 @@ const [
   import("../src/runtime/workspace-change-set.js"),
 ]);
 
-const connectionId = "e2e-medium-provider";
-const model = "e2e-medium-model";
+const connectionId = "medium-system-provider";
+const model = "medium-system-model";
 const agentIds = {
-  orchestrator: "e2e-medium-orchestrator",
-  frontend: "e2e-medium-frontend",
-  backend: "e2e-medium-backend",
-  test: "e2e-medium-test",
-  reviewer: "e2e-medium-reviewer",
+  orchestrator: "medium-system-orchestrator",
+  frontend: "medium-system-frontend",
+  backend: "medium-system-backend",
+  test: "medium-system-test",
+  reviewer: "medium-system-reviewer",
 };
 
 function ensureAgent(input: {
@@ -323,7 +323,12 @@ const syntheticFetch: typeof fetch = async (_url, init) => {
   // so the deterministic parent-turn fixture cannot accidentally enter the
   // orchestration loop after DAG confirmation.
   const requestText = `${currentUserText}\n${JSON.stringify(messages)}`;
-  const parentTurn = Number(/E2E_PARENT_TURN:(\d+)/u.exec(requestText)?.[1] || 0) || null;
+  const isDelegatedTurn = /completing one delegated task|Your assigned task|Independent acceptance review|Implement the backend support-ticket API|Implement the frontend support-ticket workspace|Contract and integration tests/u.test(
+    messages.map((message) => typeof message.content === "string" ? message.content : JSON.stringify(message.content)).join("\n"),
+  );
+  const parentTurn = isDelegatedTurn
+    ? null
+    : Number(/E2E_PARENT_TURN:(\d+)/u.exec(currentUserText)?.[1] || /E2E_PARENT_TURN:(\d+)/u.exec(requestText)?.[1] || 0) || null;
   modelCalls.push({ round: providerRounds, parent_turn: parentTurn, model: typeof body.model === "string" ? body.model : null });
   if (parentTurn !== null) {
     return openAiSse({
@@ -347,19 +352,23 @@ const syntheticFetch: typeof fetch = async (_url, init) => {
   // Match specialized execution objectives before reviewer text. The runner
   // includes the whole confirmed DAG in some prompts, so a reviewer phrase
   // can legitimately appear alongside a specialist objective.
-  if (/Implement the backend support-ticket API/u.test(taskPrompt)) {
-    toolArguments = { idempotency_key: "medium-backend-v1", operations: backendFiles };
-    finalText = JSON.stringify({ backend_summary: "Node HTTP API and bounded TicketStore completed.", files: backendFiles.map((item) => item.path) });
-  } else if (/Implement the frontend support-ticket workspace/u.test(taskPrompt)) {
-    toolArguments = { idempotency_key: "medium-frontend-v1", operations: frontendFiles };
-    finalText = JSON.stringify({ frontend_summary: "Accessible responsive support workspace completed.", files: frontendFiles.map((item) => item.path) });
-  } else if (/Contract and integration tests|Inspect the Backend and Frontend files/u.test(taskPrompt)) {
-    toolArguments = { idempotency_key: "medium-tests-v1", operations: testFiles };
-    finalText = JSON.stringify({ test_summary: "Store and HTTP integration tests added after both implementations.", files: testFiles.map((item) => item.path) });
-  } else if (/Independent acceptance review|Inspect all server, web, and test files in the shared workspace/u.test(taskPrompt)) {
+  const systemPrompt = messages
+    .filter((message) => message.role === "system")
+    .map((message) => typeof message.content === "string" ? message.content : JSON.stringify(message.content))
+    .join("\n");
+  if (/Review the shared workspace independently/u.test(systemPrompt) || /Your previous Reviewer response|required wire format/u.test(currentUserText)) {
     toolName = "workspace_search";
     toolArguments = { query: "TicketStore", path: ".", max_results: 20 };
     finalText = JSON.stringify({ review_summary: "Backend, frontend, and executable integration tests are present in the shared workspace.", verdict: "accepted", criteria: [{ name: "complete system", passed: true, detail: "All required layers and contracts are present." }, { name: "independent tests", passed: true, detail: "Store and HTTP behavior are covered." }], issues: [], required_revisions: [] });
+  } else if (/Implement bounded Node\.js HTTP services/u.test(systemPrompt)) {
+    toolArguments = { idempotency_key: "medium-backend-v1", operations: backendFiles };
+    finalText = JSON.stringify({ backend_summary: "Node HTTP API and bounded TicketStore completed.", files: backendFiles.map((item) => item.path) });
+  } else if (/Implement accessible dependency-free browser interfaces/u.test(systemPrompt)) {
+    toolArguments = { idempotency_key: "medium-frontend-v1", operations: frontendFiles };
+    finalText = JSON.stringify({ frontend_summary: "Accessible responsive support workspace completed.", files: frontendFiles.map((item) => item.path) });
+  } else if (/Inspect frontend and backend outputs, then add executable Node\.js integration tests/u.test(systemPrompt)) {
+    toolArguments = { idempotency_key: "medium-tests-v1", operations: testFiles };
+    finalText = JSON.stringify({ test_summary: "Store and HTTP integration tests added after both implementations.", files: testFiles.map((item) => item.path) });
   } else {
     toolName = "workspace_search";
     toolArguments = { query: "TicketStore", path: ".", max_results: 20 };

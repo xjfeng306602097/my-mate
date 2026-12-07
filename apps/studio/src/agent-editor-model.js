@@ -1,3 +1,25 @@
+import { connectionModels, preferredAgentBinding } from "./agent-model-binding-model.js";
+import { providerModelVerification } from "./setup-connection-model.js";
+
+export function deepSeekHarnessConnections(connections) {
+  return connections.flatMap(connection => {
+    if (connection.protocol !== "openai-compatible" || connection.status !== "active" || connection.credential_configured === false) return [];
+    const models = connectionModels(connection).filter(model => providerModelVerification(connection, model)?.status === "verified");
+    if (!models.length) return [];
+    const defaultModel = models[0];
+    return [{ ...connection, default_model: defaultModel, models, verification: providerModelVerification(connection, defaultModel) }];
+  });
+}
+
+export function configureDeepSeekHarness(draft, connections) {
+  return {
+    ...applyAgentSkillMode(draft, AGENT_SKILL_MODES.none),
+    ...preferredAgentBinding(deepSeekHarnessConnections(connections), draft.connectionId, draft.model),
+    executor: "deepseek-harness", sandbox: "docker", routingMode: "pinned", capabilityPreset: "custom", allowedTools: "",
+    workspaceRead: false, workspaceWrite: false, allowDelegation: false, allowModelEscalation: false, fallbackModels: "",
+  };
+}
+
 export const AGENT_SKILL_MODES = Object.freeze({
   automatic: "automatic",
   locked: "locked",
@@ -41,15 +63,14 @@ export function agentSkillPolicy(draft) {
 }
 
 export function filterAgentSkillOptions(options, query) {
-  const needle = String(query || "").trim().toLocaleLowerCase();
+  const normalize = (value) => String(value || "").normalize("NFKC").trim().toLowerCase();
+  const needle = normalize(query);
   if (!needle) return [...options];
-  return options.filter((option) => [
-    option?.name,
-    option?.id,
-    option?.description,
-    option?.category,
-    option?.sourceLabel,
-  ].filter(Boolean).join(" ").toLocaleLowerCase().includes(needle));
+  return options.filter((option) => {
+    const keywords = (option?.activationKeywords || []).map(normalize);
+    return normalize([option?.name, option?.id, option?.description, option?.category, option?.sourceLabel, ...keywords].join(" ")).includes(needle)
+      || keywords.some((keyword) => keyword.length >= 3 && needle.includes(keyword));
+  });
 }
 
 export const AGENT_SKILL_PAGE_SIZE = 10;

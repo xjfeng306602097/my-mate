@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { recordWebInfrastructureFailures, toolsAllowedForRound } from "../src/conversation-provider.js";
+
+test("a single origin's invalid TLS certificate does not close independent Web reads", () => {
+  const state = createConversationWebTurnState();
+  recordWebInfrastructureFailures(state, [webFailure("web_fetch", "web_tls_certificate_untrusted")]);
+  assert.equal(state.budget_exhausted, false);
+  assert.equal(state.infrastructure_failures.get("web_tls_certificate_untrusted"), 1);
+});
 import { createConversationWebTurnState, type ConversationToolResult } from "../src/conversation-tools.js";
 
 function webFailure(toolName: "web_search" | "web_fetch", code: string): ConversationToolResult {

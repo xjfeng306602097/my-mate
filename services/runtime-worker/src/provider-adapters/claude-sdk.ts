@@ -44,9 +44,16 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
 
     if (type === "result") {
       this.begin(value);
-      this.terminalOutcome = record.is_error === true || asString(record.subtype) === "error"
-        ? "failed"
-        : normalizeTerminalOutcome(asString(record.subtype) || "completed") || "completed";
+      const subtype = record.subtype;
+      const explicitFailure = record.is_error === true || subtype === "error" ||
+        subtype === "error_during_execution" || subtype === "error_max_structured_output_retries";
+      if (subtype === "error_max_turns" || subtype === "error_max_budget_usd") {
+        this.terminalOutcome = "incomplete";
+      } else if (explicitFailure) {
+        this.terminalOutcome = "failed";
+      } else {
+        this.terminalOutcome = normalizeTerminalOutcome(subtype ?? "completed") || "incomplete";
+      }
       const events = [...this.flushTextBuffers(), ...this.flushThinkingBuffers()];
       const usageValue = record.usage ?? asRecord(record.message)?.usage;
       const usage = normalizeUsage(usageValue, {
@@ -57,8 +64,9 @@ export class ClaudeSdkProviderSession extends BaseProviderSession {
       if (usage.availability !== "unavailable") {
         events.push(this.emit("usage", "Claude provider usage reported.", { usage, payload: { ...usage, usage_scope: "job", usage_receipt_id: "result", input_tokens_include_cache: false } }));
       }
-      if (record.is_error === true || record.subtype === "error") {
-        events.push(this.emit("error", asString(record.result) || "Claude provider error.", { payload: record }));
+      if (explicitFailure && this.terminalOutcome === "failed") {
+        const errors = Array.isArray(record.errors) ? record.errors.filter((error): error is string => typeof error === "string") : [];
+        events.push(this.emit("error", asString(record.result) || errors.join("\n") || "Claude provider error.", { payload: record }));
       }
       events.push(this.emit("model_turn", "Claude model turn completed.", {
         payload: { phase: "completed", subtype: record.subtype ?? null, terminal_outcome: this.terminalOutcome },

@@ -8,7 +8,10 @@
   "scripts": {
     "dev": "node scripts/dev.cjs",
     "pack:dir": "node node_modules/electron-builder/cli.js --dir --win --x64 --config.win.signAndEditExecutable=false",
+    "pack:dir:current": "node node_modules/electron-builder/cli.js --dir --publish never",
     "dist:win": "node scripts/build-windows.cjs",
+    "dist:mac": "node node_modules/electron-builder/cli.js --mac --publish never",
+    "dist:linux": "node node_modules/electron-builder/cli.js --linux --publish never",
     "smoke:browser": "electron scripts/browser-capability-smoke.cjs",
     "smoke:preview": "electron scripts/preview-browser-smoke.cjs",
     "smoke:browser:user": "electron scripts/browser-user-smoke.cjs",
@@ -17,7 +20,8 @@
   "dependencies": {
     "electron-updater": "6.8.11",
     "qrcode-generator": "2.0.4",
-    "ws": "^8.18.3"
+    "ws": "^8.18.3",
+    "node-forge": "1.4.4"
   },
   "devDependencies": {
     "electron": "40.10.2",
@@ -65,6 +69,47 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "My Mate"
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "hardenedRuntime": true,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "artifactName": "My-Mate-${version}-macOS-${arch}.${ext}"
+    },
+    "linux": {
+      "category": "Development",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "deb",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "artifactName": "My-Mate-${version}-Linux-${arch}.${ext}"
     }
   },
   "license": "MIT"

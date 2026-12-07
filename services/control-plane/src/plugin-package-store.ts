@@ -130,11 +130,13 @@ function activate(
 export function installPluginPackage(input: {
   sourcePath: string;
   installedBy: string;
+  expectedPluginId?: string;
   expectedCurrentDigest?: string | null;
   beforeActivate?: (pluginId: string) => void | (() => void);
 }): PluginPackageVersion {
   const snapshot = readPluginPackage(path.resolve(input.sourcePath));
   const manifest = manifestFromSnapshot(snapshot, input.sourcePath);
+  if (input.expectedPluginId && manifest.id !== input.expectedPluginId) throw new Error("The selected folder contains a different plugin.");
   return withPackageLock(manifest.id, () => {
     const directory = versionDirectory(manifest.id, snapshot.digest);
     let record: PluginPackageVersion;

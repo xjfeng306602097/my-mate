@@ -85,6 +85,16 @@ class ArtifactRegression(unittest.TestCase):
                     "https://example.org/direct?city=beijing",
                 })
 
+    def test_pdf_table_breaks_render_without_interpreting_other_html(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "breaks.pdf"
+            worker.create_pdf("| Evidence |\n|---|\n| First<br />Second <b>literal</b> |", path, "Evidence")
+            with fitz.open(path) as document:
+                text = document[0].get_text()
+                self.assertIn("First\nSecond", text)
+                self.assertIn("<b>literal</b>", text)
+                self.assertNotIn("<br", text)
+
     def test_pdf_blank_lines_do_not_separate_heading_from_table(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "pagination.pdf"

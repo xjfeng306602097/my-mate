@@ -86,13 +86,10 @@ test("connection verification covers declared models unless a model-specific res
   assert.equal(hasVerifiedProviderModel(connection), true);
 });
 
-test("Provider Connection editor exposes the native OpenAI Responses protocol", async () => {
-  const source = await readFile(new URL("../src/app.js", import.meta.url), "utf8");
-  const protocols = source.slice(
-    source.indexOf("const PROVIDER_PROTOCOLS ="),
-    source.indexOf("const PROVIDER_PRESETS ="),
-  );
-  assert.match(protocols, /"openai-responses": "OpenAI Responses"/u);
+import { PROVIDER_PROTOCOLS } from "../src/provider-presets-model.js";
+
+test("Provider Connection editor exposes the native OpenAI Responses protocol", () => {
+  assert.equal(PROVIDER_PROTOCOLS["openai-responses"], "OpenAI Responses");
 });
 
 test("DeepSeek official endpoints explain and reject unavailable native search even with Responses", () => {

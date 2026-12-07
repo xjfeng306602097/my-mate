@@ -1,0 +1,282 @@
+/* Mid-flight Sub-Agent steering controls (Drawer + Main Task Composer). */
+
+.subagent-steering-host {
+  border-top: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.24));
+  background: var(--surface-elevated, rgba(248, 250, 252, 0.72));
+  padding: 12px 16px;
+}
+
+.subagent-steering-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.subagent-steering-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.subagent-steering-header strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.subagent-steering-header small {
+  color: var(--text-muted, #64748b);
+  font-size: 12px;
+}
+
+.subagent-steering-history {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.subagent-steering-chip {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.25));
+  background: var(--surface-card, rgba(255, 255, 255, 0.85));
+}
+
+.subagent-steering-chip.is-pending {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.subagent-steering-chip.is-applied {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.07);
+}
+
+.subagent-steering-chip-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.subagent-steering-chip-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.subagent-steering-textarea,
+.subagent-steering-input {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 8px;
+  border: 1px solid var(--border-default, rgba(148, 163, 184, 0.35));
+  background: var(--surface-input, #ffffff);
+  color: var(--text-primary, inherit);
+  font: inherit;
+  font-size: 13px;
+  padding: 8px 10px;
+  resize: vertical;
+}
+
+.subagent-steering-textarea:focus,
+.subagent-steering-input:focus {
+  outline: 2px solid var(--accent-ring, rgba(59, 130, 246, 0.35));
+  outline-offset: 1px;
+}
+
+.subagent-steering-context {
+  border: 1px dashed var(--border-subtle, rgba(148, 163, 184, 0.38));
+  border-radius: 8px;
+  padding: 6px 10px;
+  background: rgba(148, 163, 184, 0.05);
+}
+
+.subagent-steering-context > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary, #475569);
+  user-select: none;
+}
+
+.subagent-steering-context-fields {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.subagent-steering-context-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary, #475569);
+}
+
+.subagent-steering-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.subagent-steering-actions-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.subagent-steering-feedback {
+  font-size: 12px;
+  padding: 6px 8px;
+  border-radius: 6px;
+}
+
+.subagent-steering-feedback.is-error {
+  background: rgba(239, 68, 68, 0.1);
+  color: var(--danger-text, #b91c1c);
+}
+
+.subagent-steering-feedback.is-ok {
+  background: rgba(16, 185, 129, 0.1);
+  color: var(--success-text, #047857);
+}
+
+.subagent-steering-blocked-note {
+  font-size: 12px;
+  color: var(--text-muted, #64748b);
+  margin: 0;
+}
+
+/* Main task page composer target bar */
+.main-subagent-steering-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 6px;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
+  background: var(--surface-subtle, rgba(148, 163, 184, 0.07));
+}
+
+.main-subagent-steering-bar.is-targeting-subagent {
+  border-color: rgba(59, 130, 246, 0.45);
+  background: rgba(59, 130, 246, 0.06);
+}
+
+.main-subagent-steering-targets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.main-subagent-steering-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted, #64748b);
+  margin-right: 2px;
+}
+
+.main-subagent-target-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-default, rgba(148, 163, 184, 0.35));
+  background: var(--surface-card, #ffffff);
+  color: var(--text-primary, inherit);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.main-subagent-target-pill:hover {
+  border-color: rgba(59, 130, 246, 0.55);
+}
+
+.main-subagent-target-pill.is-active {
+  border-color: var(--accent, #2563eb);
+  background: rgba(37, 99, 235, 0.12);
+  font-weight: 600;
+}
+
+.main-subagent-target-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: rgba(245, 158, 11, 0.22);
+  color: #b45309;
+}
+
+.main-subagent-steering-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.main-subagent-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.main-subagent-mode-btn {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-default, rgba(148, 163, 184, 0.35));
+  background: transparent;
+  color: var(--text-secondary, inherit);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.main-subagent-mode-btn.is-active {
+  border-color: var(--accent, #2563eb);
+  background: rgba(37, 99, 235, 0.12);
+  color: var(--text-primary, inherit);
+  font-weight: 600;
+}
+
+.main-subagent-mode-btn.is-interrupt.is-active {
+  border-color: rgba(234, 88, 12, 0.7);
+  background: rgba(234, 88, 12, 0.12);
+  color: #c2410c;
+}
+
+.task-runbook-step-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+
+.task-runbook-steer-btn {
+  font-size: 12px;
+  padding: 4px 10px;
+}

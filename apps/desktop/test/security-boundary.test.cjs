@@ -19,6 +19,7 @@ test("quit waits for native browser close and exit-policy cleanup before stoppin
     hasSingleInstanceLock: true, shutdownComplete: false, quitting: false, shutdownPromise: null,
     remoteAccessHost: null, remoteTray: null,
     desktopPhoneLink: { stop: () => events.push("phone-stopped") },
+    lanPhoneLink: { close: async () => events.push("lan-closed") },
     previewSurfaceHost: { closeAll: async () => {} }, workspacePreviewHost: { closeAll: async () => {} },
     browserCapabilityHost: { workspaceData, closeAll: () => new Promise(resolve => { releaseClose = resolve; }) },
     previewHeartbeatTimer: null, clearInterval() {},
@@ -32,10 +33,10 @@ test("quit waits for native browser close and exit-policy cleanup before stoppin
   beforeQuit({ preventDefault() {} });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(workspaceData.suspended, true);
-  assert.deepEqual(events, ["phone-stopped"], "even an expired old quit timer cannot bypass native cleanup");
+  assert.deepEqual(events, ["phone-stopped", "lan-closed"], "even an expired old quit timer cannot bypass native cleanup");
   releaseClose();
   await context.shutdownPromise;
-  assert.deepEqual(events, ["phone-stopped", "cleared", "notifications-stopped", "services-stopped", "quit"]);
+  assert.deepEqual(events, ["phone-stopped", "lan-closed", "cleared", "notifications-stopped", "services-stopped", "quit"]);
 });
 
 test("reconnected renderers share one in-flight capability execution per persisted action", async () => {

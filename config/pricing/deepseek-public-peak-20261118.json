@@ -1,0 +1,22 @@
+{
+  "catalog_id": "deepseek-public-peak-usd",
+  "catalog_version": "2026-11-18",
+  "entries": [
+    {
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "currency": "USD",
+      "input_per_million_tokens": "1.32",
+      "output_per_million_tokens": "3.96",
+      "cache_read_per_million_tokens": "0.044"
+    },
+    {
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "currency": "USD",
+      "input_per_million_tokens": "0.3",
+      "output_per_million_tokens": "1.2",
+      "cache_read_per_million_tokens": "0.006"
+    }
+  ]
+}

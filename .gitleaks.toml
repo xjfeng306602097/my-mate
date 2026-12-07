@@ -4,6 +4,14 @@ title = "My Mate secret scanning"
 useDefault = true
 
 [[allowlists]]
+description = "Synthetic credentials for isolated headless smoke services"
+condition = "AND"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+paths = ['''(?:^|/)scripts/headless\-smoke\.mjs$''']
+regexes = ['''^headless\-smoke\-(?:synthetic\-key\-0001|internal\-secret\-0001|synthetic\-secret\-32\-bytes|memory\-synthetic\-secret)$''']
+
+[[allowlists]]
 description = "Synthetic provider and Memory encryption keys for the isolated server E2E"
 condition = "AND"
 targetRules = ["generic-api-key"]

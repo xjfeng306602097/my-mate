@@ -1,4 +1,5 @@
 import type { ConversationActionRecord } from "./types.js";
+import { BROWSER_DNS_FAILURE } from "./web-network.js";
 
 // Only observation failures qualify. Never automatically replay writes,
 // approvals, private-network denials, or an unknown failure class.
@@ -29,9 +30,10 @@ export function recoverableCompletionObservations(
   for (const id of ids) {
     const action = actions.find(item => item.action_id === id);
     const code = action?.error_code || action?.result?.code;
-    if (!action || action.status !== "failed" || !allowedTools.includes(action.tool_name)
-      || !["web_fetch", "web_search"].includes(action.tool_name)
-      || typeof code !== "string" || !RECOVERABLE_WEB_CODES.has(code)) return [];
+    if (!action || action.status !== "failed" || !allowedTools.includes(action.tool_name) || typeof code !== "string") return [];
+    const webRead = ["web_fetch", "web_search"].includes(action.tool_name) && RECOVERABLE_WEB_CODES.has(code);
+    const browserDns = action.tool_name === "browser_navigate" && code === BROWSER_DNS_FAILURE;
+    if (!webRead && !browserDns) return [];
     observations.push({ action_id: id, tool_name: action.tool_name, error_code: code });
   }
   return observations;

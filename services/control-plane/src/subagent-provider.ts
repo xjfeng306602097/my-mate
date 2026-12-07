@@ -25,8 +25,16 @@ import type {
 } from "./types.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
 import { getSession } from "./session-store.js";
+import { appendAgentRunEvent } from "./agent-run-event-store.js";
 import { nowIso } from "./utils.js";
-import { pendingAgentTaskInstructions, type AgentTaskInstruction } from "./agent-task-instruction-store.js";
+import {
+  normalizeAgentTaskSteeringContext,
+  pendingAgentTaskInstructions,
+  steeringContextItemCount,
+  type AgentTaskInstruction,
+  type AgentTaskSteeringContext,
+  type AgentTaskSteeringMode,
+} from "./agent-task-instruction-store.js";
 
 export interface SubagentTaskSpec {
   name: string;
@@ -74,6 +82,8 @@ export interface SubagentHandle {
   agent_run_id: string | null;
   child_session_id: string | null;
   status: AgentTaskStatus;
+  interrupted?: boolean;
+  queued_instruction?: AgentTaskInstruction;
 }
 
 export interface SubagentSpawnResult extends SubagentHandle {
@@ -88,6 +98,8 @@ export interface SubagentFollowupInput {
   instruction: string;
   idempotencyKey: string;
   reason?: string;
+  mode?: AgentTaskSteeringMode;
+  context?: AgentTaskSteeringContext | null;
   /** Main Agent coordination steering; see AgentTaskInstruction.origin. */
   origin?: "coordination";
 }
@@ -162,6 +174,7 @@ interface AgentDagRunnerControl {
   resume(input: { workspaceId: string; dagId: string; reason: string }): AgentDagRecord;
   cancel(input: { workspaceId: string; dagId: string; reason: string }): AgentDagRecord;
   interruptTask?(input: { workspaceId: string; dagId: string; taskId: string; mode: "pause" | "cancel"; reason: string }): AgentDagRecord;
+  steerInterruptTask?(input: { workspaceId: string; dagId: string; taskId: string; reason: string }): boolean;
   resumeTask?(input: { workspaceId: string; dagId: string; taskId: string; reason: string }): AgentDagRecord;
 }
 
@@ -377,6 +390,8 @@ export class AgentDagSubagentProvider implements SubagentProvider {
     }
     const instruction = assertNonEmpty(input.instruction, "instruction");
     if (instruction.length > 32_000) throw Object.assign(new Error("Subagent instruction exceeds 32000 characters."), { code: "subagent_instruction_too_large" });
+    const mode: AgentTaskSteeringMode = input.mode === "interrupt_now" ? "interrupt_now" : "next_round";
+    const steeringContext = normalizeAgentTaskSteeringContext(input.context);
     const idempotencyKey = assertNonEmpty(input.idempotencyKey, "idempotencyKey");
     const messageIdempotencyKey = `subagent.followup:${idempotencyKey}`;
     const existingInstruction = listAgentMessages(input.workspaceId, dag.dag_id).find(message => message.idempotency_key === messageIdempotencyKey);
@@ -388,6 +403,8 @@ export class AgentDagSubagentProvider implements SubagentProvider {
     }
     if (pendingAgentTaskInstructions(task).length >= 32) throw Object.assign(new Error("Subagent instruction queue is full."), { code: "subagent_instruction_queue_full" });
     let currentDag = dag;
+    let queuedInstruction: AgentTaskInstruction | undefined;
+    let shouldInterruptRunningTask = false;
     runJsonStorageTransaction(() => {
       Object.assign(task, getAgentTask(input.workspaceId, task.task_id));
       const existing = listAgentMessages(input.workspaceId, dag.dag_id).find(message => message.idempotency_key === messageIdempotencyKey);
@@ -404,9 +421,17 @@ export class AgentDagSubagentProvider implements SubagentProvider {
         currentDag = this.runner.resumeTask({ workspaceId: input.workspaceId, dagId: dag.dag_id, taskId: task.task_id, reason: input.reason?.trim() || "Subagent follow-up recovery." });
         Object.assign(task, getAgentTask(input.workspaceId, task.task_id));
       }
+      shouldInterruptRunningTask = mode === "interrupt_now" && (task.status === "running" || task.status === "accepted");
       const receivedAt = nowIso();
-      const queued: AgentTaskInstruction = { instruction, received_at: receivedAt, idempotency_key: idempotencyKey,
-        ...(input.origin === "coordination" ? { origin: "coordination" } : {}) };
+      const queued: AgentTaskInstruction = {
+        instruction,
+        received_at: receivedAt,
+        idempotency_key: idempotencyKey,
+        mode,
+        ...(steeringContext ? { context: steeringContext } : {}),
+        ...(input.origin === "coordination" ? { origin: "coordination" } : {}),
+      };
+      queuedInstruction = queued;
       task.context = {
         ...task.context,
         pending_followups: [...(Array.isArray(task.context.pending_followups) ? task.context.pending_followups : []), queued],
@@ -420,13 +445,55 @@ export class AgentDagSubagentProvider implements SubagentProvider {
         messageType: "task.steer",
         correlationId: task.task_id,
         idempotencyKey: messageIdempotencyKey,
-        payload: { instruction, received_at: receivedAt },
+        payload: {
+          instruction,
+          received_at: receivedAt,
+          mode,
+          ...(steeringContext ? { context: steeringContext } : {}),
+        },
         artifactRefs: [],
       });
+      if (task.assigned_agent_run_id) {
+        const activeRun = getAgentRun(task.assigned_agent_run_id);
+        const preview = instruction.replace(/\s+/gu, " ").trim().slice(0, 140);
+        appendAgentRunEvent({
+          workspaceId: input.workspaceId,
+          dagId: currentDag.dag_id,
+          nodeId: task.node_id,
+          taskId: task.task_id,
+          agentRunId: task.assigned_agent_run_id,
+          childSessionId: activeRun?.session_id || null,
+          type: "agent.progress",
+          status: "info",
+          summary: shouldInterruptRunningTask
+            ? `Interrupting to apply steering: ${preview}`
+            : `Steering queued for next step: ${preview}`,
+          payload: {
+            phase: "steering_queued",
+            instruction_key: idempotencyKey,
+            mode,
+            context_count: steeringContextItemCount(steeringContext),
+            instruction_preview: preview,
+          },
+          idempotencyKey: `agent.steering.queued:${task.assigned_agent_run_id}:${idempotencyKey}`,
+        });
+      }
     });
+    const interrupted = shouldInterruptRunningTask
+      ? Boolean(this.runner.steerInterruptTask?.({
+          workspaceId: input.workspaceId,
+          dagId: currentDag.dag_id,
+          taskId: task.task_id,
+          reason: input.reason?.trim() || "Interrupted to apply mid-flight steering instruction.",
+        }))
+      : false;
     if (currentDag.status !== "paused") void this.runner.run({ workspaceId: input.workspaceId, dagId: currentDag.dag_id })
       .catch((error) => console.error(`Subagent follow-up execution failed for ${currentDag.dag_id}/${task.task_id}:`, error));
-    return handleFor(currentDag, task);
+    return {
+      ...handleFor(currentDag, task),
+      ...(queuedInstruction ? { queued_instruction: queuedInstruction } : {}),
+      interrupted,
+    };
   }
 
   async interrupt(input: SubagentInterruptInput): Promise<SubagentHandle> {

@@ -22,6 +22,7 @@ export class PluginProcess {
   private child: ChildProcessWithoutNullStreams | null = null;
   private starting: Promise<void> | null = null;
   private pending = new Map<string, Pending>();
+  private activeInvocations = 0;
   private seq = 0;
   private buf = "";
   constructor(private readonly o: PluginProcessOptions) {}
@@ -39,14 +40,16 @@ export class PluginProcess {
       this.audit("node permission model enabled: fs read limited to plugin dir, write limited to data dir, no child_process/worker");
     } else {
       this.sandboxed = false;
-      this.audit("node permission model unsupported by this runtime; running with process isolation and scrubbed env only");
+      this.audit("node permission model unavailable; third-party plugin launch refused");
+      throw new PluginRpcError("plugin_isolation_unavailable", "Third-party plugins require Node filesystem permissions.");
     }
     return [...args, "-e", PLUGIN_RUNNER_SOURCE];
   }
 
   private async start(): Promise<void> {
     const launch = wrapNativeLaunch(process.execPath, this.buildArgs());
-    const env = { ...scrubbedPluginEnv(this.o.envAllowlist), MY_MATE_PLUGIN_MAX_MESSAGE_BYTES: String(this.max), ...launch.env };
+    const env = { ...scrubbedPluginEnv(this.o.envAllowlist), MY_MATE_PLUGIN_MAX_MESSAGE_BYTES: String(this.max),
+      ...(process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}), ...launch.env };
     const child = spawn(launch.command, launch.args, { cwd: this.o.dataDir, env, shell: false, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
     this.child = child; this.buf = ""; this.state = "degraded";
     child.stdin.on("error", () => undefined);
@@ -150,9 +153,12 @@ export class PluginProcess {
 
   async invoke(capabilityId: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (!this.o.grantedCapabilities.includes(capabilityId)) throw new PluginRpcError("not_granted", `capability ${capabilityId} not granted`);
-    if (this.pending.size >= (this.o.maxConcurrency ?? 4)) throw new PluginRpcError("busy", "plugin concurrency limit reached");
-    await this.ensureStarted();
-    return (await this.rpc("invoke", { capability_id: capabilityId, input })) as Record<string, unknown>;
+    if (this.activeInvocations >= (this.o.maxConcurrency ?? 4)) throw new PluginRpcError("busy", "plugin concurrency limit reached");
+    this.activeInvocations += 1;
+    try {
+      await this.ensureStarted();
+      return (await this.rpc("invoke", { capability_id: capabilityId, input })) as Record<string, unknown>;
+    } finally { this.activeInvocations -= 1; }
   }
 
   async shutdown(): Promise<void> {

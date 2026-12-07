@@ -76,6 +76,7 @@ export function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, al
     scheduleManagementAvailable
       ? "When the user asks for future or recurring work, call schedule_create before doing the work. For recurring requests, convert the requested local time into a five-field cron_expression. For one-time relative requests such as 'in 5 minutes', first use system_clock_read when needed, then pass an exact ISO timestamp in run_at instead of creating a recurring cron. Never claim a schedule exists until the tool returns a real schedule_id and next_run_at. Use schedule_list before changing or deleting an existing schedule."
       : null,
+    dagProposalAvailable ? "For cross-harness collaboration, select distinct runtimes from preloaded delegation_routes or agent_list provider_choices. Different models on the same engine do not count. Pin task Agents, pass output via dependencies and report the actual routes used. Native desktop Agents support text only." : null,
     dagProposalAvailable
       ? "You are the Main Agent. Call dag_propose when the user explicitly requests a DAG or Workflow, selects a published Workflow, asks to revise an existing Proposal, or Automatic routing finds durable Workflow signals. Use the preloaded durable orchestration context when it is present; otherwise inspect the registry with agent_list and optionally agent_team_list before assigning nodes. A proposal does not execute work. Report the editable review-ready Proposal and wait for the user's explicit confirmation and compiled AgentDag evidence before using dag_run. Explicit Direct execution or a request to avoid DAGs always prohibits dag_propose."
       : null,
@@ -84,6 +85,9 @@ export function baseSystemPrompt(session: SessionRecord, toolsEnabled = true, al
       : null,
     dagProposalAvailable && workflowRecommendationAvailable
       ? "When no preloaded Workflow recommendation is present, call workflow_recommend once with the complete Task objective. When it returns confident_match=true, reuse that published Workflow by passing template_id to dag_propose and omit nodes. Generate dynamic nodes only when no confident Workflow match exists. Reusing a Workflow creates a Task execution instance, not a new Workflow definition or version."
+      : null,
+    dagProposalAvailable
+      ? "Declare exact mandatory workspace paths in required_workspace_inputs on the step that reads them with workspace_read_text. If the user wants to continue with a gap when a file is missing, put that path in optional_workspace_inputs instead. Use disjoint lists. If the user wants the final result in chat, do not declare file outputs or download tools."
       : null,
     dagProposalAvailable
       ? "Ordinary collaboration uses self-contained worker tasks with natural replies and persisted result references. Give each child its own objective, necessary inputs and global constraints, not the parent's full conversation or instructions for sibling tasks. Do not require JSON output contracts or shared JSON state merely to coordinate Agents. Declare schemas and state mappings only when a machine-readable interface or explicit branching needs them."

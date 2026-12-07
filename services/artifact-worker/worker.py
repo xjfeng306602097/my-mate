@@ -208,7 +208,8 @@ def create_pdf(content: str, output_path: Path, title: str) -> None:
                 wide = len(header) > 8
                 tables = [[["字段", f"记录 {index}"], *map(list, zip(header, row))] for index, row in enumerate(table_rows[1:], 1)] if wide else [table_rows]
                 for rows in tables:
-                    paragraphs = [[Paragraph(format_pdf_paragraph(cell, cjk_font), table_style) for cell in row] for row in rows]
+                    paragraphs = [[Paragraph("<br/>".join(format_pdf_paragraph(part, cjk_font)
+                        for part in re.split(r"<br\s*/?>", cell, flags=re.IGNORECASE)), table_style) for cell in row] for row in rows]
                     weights = [min(28, max(8, max(len(row[i]) for row in rows))) for i in range(len(rows[0]))]
                     floor = min(44, document.width / len(weights))
                     widths = [floor + (document.width - floor * len(weights)) * weight / sum(weights) for weight in weights]

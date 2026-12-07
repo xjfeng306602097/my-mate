@@ -3068,6 +3068,7 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
     const gateId = "agent_gate_gateway";
     const nodeId = "agent_node_gateway";
     const editId = "state_edit_gateway";
+    const taskId = "task_gateway";
     const responses = [
       await getJson(`${server.baseUrl}/api/agents`),
       await postJson(`${server.baseUrl}/api/agents`, { name: "Worker" }),
@@ -3085,6 +3086,9 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/state-edits/${editId}/apply`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/state-edits/${editId}/reject`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/tasks`, { name: "Node" }),
+      await getJson(`${server.baseUrl}/api/agent-dags/${dagId}/tasks/${taskId}/steering`),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/tasks/${taskId}/steer`, { instruction: "Focus on 2024 census", mode: "next_round" }),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/tasks/${taskId}/interrupt`, { reason: "Pause before steering" }),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/fork`, { checkpoint_id: "checkpoint-1" }),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/run`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/cancel`, {}),
@@ -3092,11 +3096,12 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/resume`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/retry`, {}),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/aggregate`, {}),
+      await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/continue-partial`, {}),
       await getJson(`${server.baseUrl}/api/agent-dags/${dagId}/gates`),
       await postJson(`${server.baseUrl}/api/agent-dags/${dagId}/gates/${gateId}/resolve`, { approved: true }),
     ];
     assert.equal(responses.every((response) => response.status >= 200 && response.status < 300), true);
-    assert.deepEqual(upstream.requests.slice(-25).map((request) => `${request.method} ${request.path}`), [
+    assert.deepEqual(upstream.requests.slice(-responses.length).map((request) => `${request.method} ${request.path}`), [
       "GET /api/agents",
       "POST /api/agents",
       "GET /api/agent-runs",
@@ -3113,6 +3118,9 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       `POST /api/agent-dags/${dagId}/state-edits/${editId}/apply`,
       `POST /api/agent-dags/${dagId}/state-edits/${editId}/reject`,
       `POST /api/agent-dags/${dagId}/tasks`,
+      `GET /api/agent-dags/${dagId}/tasks/${taskId}/steering`,
+      `POST /api/agent-dags/${dagId}/tasks/${taskId}/steer`,
+      `POST /api/agent-dags/${dagId}/tasks/${taskId}/interrupt`,
       `POST /api/agent-dags/${dagId}/fork`,
       `POST /api/agent-dags/${dagId}/run`,
       `POST /api/agent-dags/${dagId}/cancel`,
@@ -3120,6 +3128,7 @@ test("proxies versioned Agent, Team, DAG protocol, and recovery routes", async (
       `POST /api/agent-dags/${dagId}/resume`,
       `POST /api/agent-dags/${dagId}/retry`,
       `POST /api/agent-dags/${dagId}/aggregate`,
+      `POST /api/agent-dags/${dagId}/continue-partial`,
       `GET /api/agent-dags/${dagId}/gates`,
       `POST /api/agent-dags/${dagId}/gates/${gateId}/resolve`,
     ]);
@@ -4200,6 +4209,40 @@ test("blocks routes outside the gateway allowlist", async () => {
   }
 });
 
+test("proxies conversation interrupt and forwards Change Set apply/reject idempotency keys", async () => {
+  const upstreamApp = express();
+  upstreamApp.use(express.json());
+  const seen: Array<{ path: string; idempotencyKey?: string; body: unknown }> = [];
+  upstreamApp.post(/^\/api\/sessions\/[^/]+\/conversation\/interrupt$/u, (req: Request, res: Response) => {
+    seen.push({ path: req.path, body: req.body });
+    res.status(202).json({ cancel_requested_at: "2026-01-01T00:00:00.000Z" });
+  });
+  upstreamApp.post(/^\/api\/runtime\/workspace-change-sets\/[^/]+\/(?:apply|reject)$/u, (req: Request, res: Response) => {
+    seen.push({ path: req.path, idempotencyKey: req.header("idempotency-key"), body: req.body });
+    res.json({ change_set_id: "wschange_gateway", status: req.path.endsWith("apply") ? "applied" : "rejected" });
+  });
+  const upstream = await new Promise<import("node:http").Server>((resolve) => {
+    const listening = upstreamApp.listen(0, "127.0.0.1", () => resolve(listening));
+  });
+  const address = upstream.address();
+  assert.ok(address && typeof address !== "string");
+  const server = await startTestServer({ controlPlaneBaseUrl: `http://127.0.0.1:${address.port}` });
+  try {
+    const interrupted = await postJson(`${server.baseUrl}/api/sessions/sess_gateway/conversation/interrupt`, { reason: "Stop" });
+    assert.equal(interrupted.status, 202, JSON.stringify(interrupted.body));
+    assert.equal(seen.at(-1)?.path, "/api/sessions/sess_gateway/conversation/interrupt");
+    const applied = await postJson(`${server.baseUrl}/api/runtime/workspace-change-sets/wschange_gateway/apply`, {}, { "idempotency-key": "apply-once" });
+    assert.equal(applied.status, 200);
+    assert.equal(seen.at(-1)?.idempotencyKey, "apply-once");
+    const rejected = await postJson(`${server.baseUrl}/api/runtime/workspace-change-sets/wschange_gateway/reject`, {}, { "idempotency-key": "reject-once" });
+    assert.equal(rejected.status, 200);
+    assert.equal(seen.at(-1)?.idempotencyKey, "reject-once");
+  } finally {
+    await server.close();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
 test("proxies the M12 Skill Host management surface", async () => {
   const upstream = await startUpstreamServer();
   const server = await startTestServer({ controlPlaneBaseUrl: upstream.baseUrl });
@@ -4216,13 +4259,18 @@ test("proxies the M12 Skill Host management surface", async () => {
     const lock = await postJson(`${server.baseUrl}/api/skill-host/lockfile/sync`, {});
     const versions = await getJson(`${server.baseUrl}/api/skill-host/packages/web-research/versions`);
     const sources = await getJson(`${server.baseUrl}/api/skill-host/sources`);
+    const remoteCatalog = await getJson(`${server.baseUrl}/api/skill-host/sources/remote%3Afixture/packages`);
     const scan = await postJson(`${server.baseUrl}/api/skill-host/marketplace/scan`, { source_path: "C:\\fixture" });
     const hermes = await postJson(`${server.baseUrl}/api/skill-host/hermes/inspect`, { source_path: "C:\\fixture" });
     const evaluations = await getJson(`${server.baseUrl}/api/skill-host/evaluations`);
     const observability = await getJson(`${server.baseUrl}/api/skill-host/observability`);
-    const responses = [packages, detail, reload, install, disabled, enabled, invocations, profile, savedProfile, lock, versions, sources, scan, hermes, evaluations, observability];
+    const responses = [packages, detail, reload, install, disabled, enabled, invocations, profile, savedProfile, lock, versions, sources, remoteCatalog, scan, hermes, evaluations, observability];
     assert.ok(responses.every((response) => response.status < 400));
     assert.ok(upstream.requests.slice(-responses.length).every((request) => request.gatewayHeader === "api-gateway"));
+    const before = upstream.requests.length;
+    const privatePlugins = await postJson(`${server.baseUrl}/api/internal/desktop/plugins`, { action: "list" });
+    assert.equal(privatePlugins.status, 404);
+    assert.equal(upstream.requests.length, before);
   } finally {
     await server.close();
     await upstream.close();

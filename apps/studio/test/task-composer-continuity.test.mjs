@@ -40,6 +40,23 @@ function continuityHarness(functions, state, globals = {}) {
   });
 }
 
+test("Local Codex requires an explicit selection and never falls back after sign-out", () => {
+  const cloud = { connection: { connection_id: "cloud" }, model: "cloud-default" };
+  const local = { connection_id: "_desktop-local-codex", default_model: "codex-default", metadata: { desktop_local: true } };
+  const state = createStudioState({ desktop: { localCodexConnection: local, localAgents: [{ id: "codex", status: "signed_in" }] } });
+  const { fns } = continuityHarness(["getConversationTargets", "getSelectedConversationTarget"], state, {
+    verifiedConversationTargets: () => [cloud], visibleProviderConnections: () => [],
+  });
+  assert.equal(fns.getConversationTargets().length, 2);
+  assert.equal(fns.getConversationTargets({ includeLocal: false }).length, 1);
+  assert.equal(fns.getSelectedConversationTarget().connection.connection_id, "cloud");
+  state.planner.conversationProviderConnectionId = local.connection_id;
+  state.planner.conversationModel = local.default_model;
+  assert.equal(fns.getSelectedConversationTarget().connection.connection_id, local.connection_id);
+  state.desktop.localAgents[0].status = "needs_sign_in";
+  assert.equal(fns.getSelectedConversationTarget(), null);
+});
+
 test("task switches restore each session's draft, pending files, references, and queue", () => {
   const state = createStudioState({
     selectedSessionId: "task-a",

@@ -49,17 +49,17 @@ export function createTaskComposerView(dependencies = {}) {
 
   function renderConversationModelPicker(options = {}) {
     const conversationTargets = Array.isArray(options.conversationTargets) ? options.conversationTargets : [];
-    const selectedTarget = options.selectedTarget || conversationTargets[0] || null;
+    const selectedTarget = options.selectedTarget || conversationTargets.find(target => target.connection.metadata?.desktop_local !== true) || null;
     const targetDetail = options.targetDetail || "Model used by the Main Agent for this conversation.";
     if (!conversationTargets.length) return "";
-    const selectedLabel = selectedTarget ? `${selectedTarget.connection.name} / ${selectedTarget.model}` : "Choose a model";
+    const selectedLabel = selectedTarget ? selectedTarget.displayModel || `${selectedTarget.connection.name} / ${selectedTarget.model}` : "Choose a model";
     const planning = getPlanner()?.planning === true;
     return `<details class="task-chat-model-picker">
-      <summary title="${escapeHtml(`${targetDetail} ${selectedLabel}`)}" aria-label="Conversation model: ${escapeHtml(selectedLabel)}"><span class="task-chat-model-label">Model</span><strong>${escapeHtml(selectedTarget?.model || "Choose model")}</strong><span class="task-chat-model-chevron" aria-hidden="true">&#8964;</span></summary>
+      <summary title="${escapeHtml(`${targetDetail} ${selectedLabel}`)}" aria-label="Conversation model: ${escapeHtml(selectedLabel)}"><span class="task-chat-model-label">Model</span><strong>${escapeHtml(selectedTarget?.displayModel || selectedTarget?.model || "Choose model")}</strong><span class="task-chat-model-chevron" aria-hidden="true">&#8964;</span></summary>
       <div class="conversation-model-popover"><header><strong>Conversation model</strong><small>Main Agent replies only</small></header><div class="task-route-menu task-route-option-list" role="menu">
         ${conversationTargets.map((target) => {
           const selected = selectedTarget?.connection.connection_id === target.connection.connection_id && selectedTarget.model === target.model;
-          return `<button type="button" role="menuitem" data-action="select-conversation-model" data-connection-id="${escapeHtml(target.connection.connection_id)}" data-model="${escapeHtml(target.model)}" ${planning ? "disabled" : ""}><span><strong>${escapeHtml(target.model)}</strong><small>${escapeHtml(target.connection.name)}</small></span>${selected ? '<span class="badge success">Selected</span>' : ""}</button>`;
+          return `<button type="button" role="menuitem" data-action="select-conversation-model" data-connection-id="${escapeHtml(target.connection.connection_id)}" data-model="${escapeHtml(target.model)}" ${planning ? "disabled" : ""}><span><strong>${escapeHtml(target.displayModel || target.model)}</strong><small>${escapeHtml(target.connection.name)}</small></span>${selected ? '<span class="badge success">Selected</span>' : ""}</button>`;
         }).join("")}
       </div></div>
     </details>`;

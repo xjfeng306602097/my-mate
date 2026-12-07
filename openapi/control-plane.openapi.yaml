@@ -6851,11 +6851,39 @@ paths:
       summary: Register a governed Skill catalog source
       responses:
         "201": { description: Registered Skill catalog source }
+  /api/skill-host/sources/{sourceId}/packages:
+    get:
+      operationId: getSkillHostCatalogPackages
+      tags: [SkillHost]
+      summary: Browse a signed remote Skill catalog in the active workspace
+      parameters:
+        - { in: path, name: sourceId, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Catalog entries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, version, name, digest]
+                      properties:
+                        id: { type: string }
+                        version: { type: string }
+                        name: { type: string }
+                        digest: { type: string }
+        "400": { description: Catalog unavailable or invalid }
+        "404": { description: Catalog not found in the active workspace }
   /api/skill-host/marketplace/scan:
     post:
       operationId: postSkillHostMarketplaceScan
       tags: [SkillHost]
-      summary: Quarantine-scan a Skill package
+      summary: Quarantine-scan a local package or a signed catalog package
       requestBody:
         required: true
         content:
@@ -6863,7 +6891,7 @@ paths:
             schema:
               type: object
               properties:
-                source_path: { type: string }
+                source_path: { type: string, description: "Local package directory or remote id@version." }
                 source_id: { type: string }
               required: [source_path]
       responses:
@@ -13033,6 +13061,27 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/agent-dags/{dagId}/continue-partial:
+    post:
+      operationId: continuePartialAgentDag
+      tags: [Agents]
+      summary: Resume a partial delivery after missing inputs become available
+      parameters:
+        - { in: path, name: dagId, required: true, schema: { type: string } }
+      responses:
+        "202":
+          description: Identifies the new or already queued continuation
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dag_id, source_dag_id, status]
+                properties:
+                  dag_id: { type: string }
+                  source_dag_id: { type: string }
+                  status: { type: string }
+        "404": { description: Workflow not found }
+        "409": { description: Continuation cannot proceed }
   /api/agent-dags/{dagId}/aggregate:
     parameters:
       - in: path
@@ -13195,6 +13244,30 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/internal/desktop/plugins:
+    post:
+      operationId: postInternalDesktopPlugins
+      tags: [InternalOps]
+      summary: Manage plugin packages using the private Desktop bridge
+      x-contract-scope: internal
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action: { type: string, enum: [list, install, enable, disable, rollback] }
+                plugin_id: { type: string }
+                source_path: { type: string }
+                workspace_id: { type: string }
+                expected_current_digest: { type: [string, "null"] }
+                digest: { type: string }
+      responses:
+        "200": { description: Inventory or operation result }
+        "201": { description: Imported disabled package }
+        "4XX": { description: Request rejected }
   /api/internal/desktop/registry/mcp-servers:
     post:
       operationId: postInternalDesktopRegistryMcpServers
@@ -13521,6 +13594,31 @@ paths:
       responses:
         "200":
           description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/internal/desktop/workspace-change-sets/{changeSetId}/pull-request:
+    parameters:
+      - in: path
+        name: changeSetId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postInternalDesktopWorkspaceChangeSetsByChangeSetIdPullRequest
+      tags: [InternalOps]
+      summary: Preview or publish a reviewed task to a GitHub pull request
+      x-contract-scope: internal
+      responses:
+        "200":
+          description: Confirmable Git destination or published pull request receipt
           content:
             application/json:
               schema:
@@ -13961,6 +14059,343 @@ paths:
       tags: [Sessions]
       summary: Post Api Sessions Bulk Archive
       x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/terminal/history:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    get:
+      operationId: getSessionsBySessionIdTerminalHistory
+      tags: [Sessions]
+      summary: Get Workspace Terminal History
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/terminal/exec:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdTerminalExec
+      tags: [Sessions]
+      summary: Execute Command In Workspace Terminal
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/sessions/{sessionId}/terminal/close:
+    parameters:
+      - in: path
+        name: sessionId
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postSessionsBySessionIdTerminalClose
+      tags: [Sessions]
+      summary: Close Workspace Terminal Session
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/im/channels:
+    get:
+      operationId: getImChannels
+      tags: [IM]
+      summary: List Configured Enterprise IM Channels
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/im/channels/{platform}:
+    parameters:
+      - in: path
+        name: platform
+        required: true
+        schema: { type: string }
+    put:
+      operationId: putImChannelsByPlatform
+      tags: [IM]
+      summary: Configure Enterprise IM Channel
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/im/channels/{platform}/pairing-code:
+    parameters:
+      - in: path
+        name: platform
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postImChannelsByPlatformPairingCode
+      tags: [IM]
+      summary: Issue One-Time IM Pairing Code
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/im/channels/{platform}/bindings/{externalUserId}:
+    parameters:
+      - in: path
+        name: platform
+        required: true
+        schema: { type: string }
+      - in: path
+        name: externalUserId
+        required: true
+        schema: { type: string }
+    delete:
+      operationId: deleteImChannelsByPlatformBindingsByExternalUserId
+      tags: [IM]
+      summary: Revoke Paired IM User Binding
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/im/channels/{platform}/test:
+    parameters:
+      - in: path
+        name: platform
+        required: true
+        schema: { type: string }
+    post:
+      operationId: postImChannelsByPlatformTest
+      tags: [IM]
+      summary: Test Enterprise IM Channel Connection
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/im/webhooks/feishu:
+    post:
+      operationId: postImWebhooksFeishu
+      tags: [IM]
+      summary: Receive Feishu Event Or Card Webhook
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/im/webhooks/wecom:
+    get:
+      operationId: getImWebhooksWecom
+      tags: [IM]
+      summary: Verify WeCom Callback URL
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            text/plain:
+              schema:
+                type: string
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+    post:
+      operationId: postImWebhooksWecom
+      tags: [IM]
+      summary: Receive WeCom Callback Event
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/computer-use/status:
+    get:
+      operationId: getComputerUseStatus
+      tags: [ComputerUse]
+      summary: Probe Zero-Python Native Computer Use Readiness
+      x-contract-scope: public
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/computer-use/consent:
+    put:
+      operationId: putComputerUseConsent
+      tags: [ComputerUse]
+      summary: Update Global Native Computer Use Consent
+      x-contract-scope: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                granted:
+                  type: boolean
+              required: [granted]
+      responses:
+        "200":
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "4XX":
+          description: Request rejected
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/computer-use/release-lock:
+    post:
+      operationId: postComputerUseReleaseLock
+      tags: [ComputerUse]
+      summary: Release Exclusive Desktop Control Lock
+      x-contract-scope: public
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                session_id:
+                  type: string
+              required: [session_id]
       responses:
         "200":
           description: Successful response

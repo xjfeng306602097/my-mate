@@ -350,6 +350,17 @@ export function listPrimaryConversationActions(sessionId: string, limit?: number
   });
 }
 
+export function listPrimaryConversationActionsByStatuses(statuses: readonly string[]): ConversationActionRecord[] | undefined {
+  if (!statuses.length) return [];
+  return withConversationRelationalPrimary((database) => {
+    const placeholders = statuses.map(() => "?").join(", ");
+    const values = database.prepare(`SELECT a.action_id, a.session_id, a.action_kind, r.record_json
+      FROM conversation_actions a JOIN conversation_action_records r ON r.action_id = a.action_id
+      WHERE a.status IN (${placeholders}) ORDER BY a.created_at ASC, a.action_id ASC`).all(...statuses);
+    return values.map(readActionRow);
+  });
+}
+
 function readEventRow(value: unknown): ConversationEventRecord {
   const source = row(value);
   if (!source) throw new Error("Conversation relational event query returned an invalid row.");
@@ -754,6 +765,22 @@ export function readPrimaryConversationCodingTransaction(sessionId: string): Con
     const record = parseEnvelope<ConversationCodingTransaction>(value.record_json, "conversation coding transaction");
     if (record.session_id !== sessionId) throw new Error("Conversation relational coding transaction envelope does not match identity columns.");
     return record;
+  });
+}
+
+export function listPrimaryConversationCodingTransactionsWithUnknownOperations(
+  workspaceId: string,
+): ConversationCodingTransaction[] | undefined {
+  return withConversationRelationalPrimary((database) => {
+    const values = database.prepare(`SELECT DISTINCT t.session_id, t.record_json
+      FROM conversation_coding_transactions t
+      INNER JOIN conversation_coding_operation_ledger l ON l.transaction_id = t.transaction_id
+      WHERE t.workspace_id = ? AND l.status = 'unknown'`).all(workspaceId);
+    return values.map((entry) => {
+      const source = row(entry);
+      if (!source) throw new Error("Conversation relational coding transaction query returned an invalid row.");
+      return parseEnvelope<ConversationCodingTransaction>(source.record_json, "conversation coding transaction");
+    });
   });
 }
 

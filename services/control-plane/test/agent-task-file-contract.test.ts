@@ -347,3 +347,42 @@ for (const filePolicyTarget of ["file-reader", "file-reviewer"]) {
     } finally { configureAgentDagExecutionHandler(null); }
   });
 }
+
+test("unrestricted Agent with no node tools inherits available tools within denials and parent ceilings", () => {
+  const { main, reader } = fixture();
+  const open = structuredClone(reader);
+  open.tool_policy.allowed_tools = [];
+  const available = ["web_search", "web_fetch", "pdf_create", "workspace_read_text"];
+  const base = { name: "Research", objective: "Create report.pdf for download from upstream.", binding: open, orchestratorBinding: main, availableToolNames: available };
+  assert.deepEqual(prepareAgentTaskFileContract(base).effectiveTools, available);
+  assert.deepEqual(prepareAgentTaskFileContract(base).executionTools, []);
+  // Explicit tools stay authoritative.
+  assert.deepEqual(prepareAgentTaskFileContract({ ...base, allowedTools: ["pdf_create"] }).effectiveTools, ["pdf_create"]);
+  // Denied tools are never inherited.
+  const denied = structuredClone(open);
+  denied.tool_policy.denied_tools = ["web_fetch", "pdf_create"];
+  assert.deepEqual(effectiveAgentTaskTools({ binding: denied, orchestratorBinding: main, availableToolNames: available, inheritUnrestrictedDefaults: true }), ["web_search", "workspace_read_text"]);
+  assert.throws(() => prepareAgentTaskFileContract({ ...base, binding: denied }), AgentTaskFileCapabilityError);
+  // A strict parent ceiling without web bounds the inherited set.
+  const parent = structuredClone(main);
+  parent.capability_policy = { ...parent.capability_policy!, delegation_tools: ["workspace_read_text"] };
+  assert.deepEqual(effectiveAgentTaskTools({ binding: open, orchestratorBinding: parent, availableToolNames: available, inheritUnrestrictedDefaults: true }), ["workspace_read_text"]);
+  // Without opt-in the legacy empty marker is unchanged.
+  assert.deepEqual(effectiveAgentTaskTools({ binding: open, orchestratorBinding: main, availableToolNames: available }), []);
+});
+
+test("inherited unrestricted defaults never grant Workspace write to a node that requested no write tools", () => {
+  const { main } = fixture();
+  const available = ["web_search", "web_fetch", "pdf_create", "workspace_read_text", "workspace_apply_operations", "workspace_run_command"];
+  const contract = prepareAgentTaskFileContract({
+    name: "Research", objective: "Research Hangzhou salaries with readable sources.",
+    binding: main, orchestratorBinding: main, availableToolNames: available,
+  });
+  assert.ok(contract.effectiveTools.includes("web_fetch"), "inherits Web reading for capability checks");
+  assert.equal(contract.workspaceWrite, false, "inheritance must not widen the persisted write ceiling");
+  const explicit = prepareAgentTaskFileContract({
+    name: "Edit", objective: "Update notes.md.", binding: main, orchestratorBinding: main,
+    allowedTools: ["workspace_read_text", "workspace_apply_operations"], availableToolNames: available,
+  });
+  assert.equal(explicit.workspaceWrite, true, "explicitly requested write tools still authorize writes");
+});

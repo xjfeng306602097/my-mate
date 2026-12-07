@@ -1,0 +1,283 @@
+/*
+ * Linear / Codex / Geist Control Primitives:
+ * - Unified button scale, borders, subtle top-edge sheen, tactile active press
+ * - Eliminates glaring pure-white button bricks in Dark Mode
+ * - Custom Radix-style Select dropdowns (.hx-select) replacing native OS popups
+ * - Clean SVG chevrons & smooth floating popovers for <details> menus
+ * - Refined inputs, switches, and Composer bottom toolbar alignment
+ */
+
+/* 1. Native <select> defensive fallback (zero double-arrows even before JS) */
+:root:not([data-ui-theme="classic"]) select:not([multiple]):not(.hx-select-native) {
+  -webkit-appearance: none !important;
+  -moz-appearance: none !important;
+  appearance: none !important;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 30px 0 10px;
+  border: 1px solid var(--hx-border, #e4e4e9);
+  border-radius: 7px;
+  background-color: var(--hx-bg-elevated, #ffffff);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 16 16'%3E%3Cpath d='M4.5 6.25 8 9.75 11.5 6.25' fill='none' stroke='%23787f8e' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: right 9px center;
+  background-repeat: no-repeat;
+  background-size: 13px;
+  color: var(--hx-ink, #111114);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 32px;
+}
+
+:root:not([data-ui-theme="classic"]) select::picker-icon {
+  display: none !important;
+}
+
+/* 2. Custom Linear/Codex Select Dropdown (.hx-select) --------------------- */
+.hx-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 112px;
+  max-width: 100%;
+  flex: 0 0 auto;
+}
+
+.memory-browser-filters > .hx-select {
+  width: 132px;
+  min-width: 120px;
+}
+
+.task-preview-toolbar .hx-select,
+.dashboard-toolbar .hx-select {
+  min-width: 100px;
+}
+
+.task-preview-toolbar .hx-select-trigger,
+.dashboard-toolbar .hx-select-trigger {
+  height: 30px;
+  min-height: 30px;
+  font-size: 12px;
+}
+
+.memory-filter-popover .hx-select,
+.settings-panel .hx-select,
+.agent-editor .hx-select,
+.setup-modal .hx-select,
+.field .hx-select,
+label .hx-select {
+  width: 100%;
+}
+
+.hx-select-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  min-height: 0 !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+  pointer-events: none !important;
+}
+
+.hx-select-trigger {
+  width: 100%;
+  height: 34px;
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 9px 0 11px;
+  border: 1px solid var(--hx-border, #e4e4e9);
+  border-radius: 7px;
+  background: var(--hx-bg-elevated, #ffffff);
+  color: var(--hx-ink, #111114);
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 0 1px 1px rgba(17, 17, 20, 0.03);
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.hx-select-trigger:hover:not(:disabled) {
+  border-color: var(--hx-border-strong, #cfcdd8);
+  background: var(--hx-bg-sunken, #f8f8fa);
+}
+
+.hx-select.is-open .hx-select-trigger,
+.hx-select-trigger:focus-visible {
+  border-color: var(--hx-accent, #2563eb);
+  box-shadow: 0 0 0 3px var(--hx-accent-soft, rgba(37, 99, 235, 0.12));
+  outline: none;
+}
+
+.hx-select-trigger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.hx-select-value {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hx-select-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--hx-subtle, #8c8c98);
+  flex: 0 0 auto;
+  transition: transform 150ms cubic-bezier(0.2, 0, 0, 1), color 120ms ease;
+}
+
+.hx-select.is-open .hx-select-icon {
+  transform: rotate(180deg);
+  color: var(--hx-ink, #111114);
+}
+
+.hx-select-chevron {
+  width: 13px;
+  height: 13px;
+}
+
+.hx-select-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  left: 0;
+  min-width: 100%;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 24px));
+  max-height: 260px;
+  overflow-y: auto;
+  z-index: 160;
+  padding: 4px;
+  border: 1px solid var(--hx-border, #e2e2e8);
+  border-radius: 9px;
+  background: var(--hx-bg-elevated, #ffffff);
+  box-shadow: 0 12px 32px rgba(17, 17, 20, 0.12), 0 2px 6px rgba(17, 17, 20, 0.05);
+  animation: hxPopoverIn 110ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.hx-select-menu.is-upward {
+  top: auto;
+  bottom: calc(100% + 5px);
+}
+
+.hx-select-menu.is-align-right {
+  left: auto;
+  right: 0;
+}
+
+.hx-select-menu[hidden] {
+  display: none;
+}
+
+.hx-select-option {
+  width: 100%;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--hx-ink-soft, #26262c);
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 12.5px;
+  font-weight: 450;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 90ms ease, color 90ms ease;
+}
+
+.hx-select-option:hover:not(:disabled),
+.hx-select-option:focus-visible {
+  background: var(--hx-bg-hover, rgba(17, 17, 20, 0.05));
+  color: var(--hx-ink, #111114);
+  outline: none;
+}
+
+.hx-select-option.is-selected {
+  color: var(--hx-ink, #111114);
+  font-weight: 550;
+  background: var(--hx-accent-soft, rgba(37, 99, 235, 0.08));
+}
+
+.hx-select-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.hx-select-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hx-select-option-mark {
+  display: inline-flex;
+  align-items: center;
+  color: var(--hx-accent, #2563eb);
+  flex: 0 0 auto;
+}
+
+.hx-select-check {
+  width: 13px;
+  height: 13px;
+}
+
+@keyframes hxPopoverIn {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* Dark mode Custom Select refinement */
+:root:not([data-ui-theme="classic"])[data-color-scheme="dark"] .hx-select-trigger {
+  background: #1b1e27;
+  border-color: #2d3342;
+  color: #eceef3;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+:root:not([data-ui-theme="classic"])[data-color-scheme="dark"] .hx-select-trigger:hover:not(:disabled) {
+  background: #222633;
+  border-color: #3d4559;
+}
+
+:root:not([data-ui-theme="classic"])[data-color-scheme="dark"] .hx-select-menu {
+  background: #1a1d25;
+  border-color: #2f3545;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.32);
+}
+
+:root:not([data-ui-theme="classic"])[data-color-scheme="dark"] .hx-select-option {
+  color: #c8cdd8;
+}
+
+:root:not([data-ui-theme="classic"])[data-color-scheme="dark"] .hx-select-option:hover:not(:disabled),
+:root:not([data-ui-theme="classic"])[data-color-scheme="dark"] .hx-select-option:focus-visible {
+  background: rgba(255, 255, 255, 0.07);
+  color: #f3f5f8;
+}
+
+:root:not([data-ui-theme="classic"])[data-color-scheme="dark"] .hx-select-option.is-selected {
+  background: rgba(93, 142, 255, 0.14);
+  color: #f3f5f8;
+}

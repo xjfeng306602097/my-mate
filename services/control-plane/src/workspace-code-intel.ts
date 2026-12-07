@@ -1,8 +1,10 @@
 import path from "node:path";
+import fs from "node:fs";
 import type tsTypes from "typescript";
 import { CodeToolError, createCodeFileView, requireTypeScript, type CodeFileView } from "./workspace-code-files.js";
 import { ensureRootFile, openCodeIntelProject, timeBoxed, TS_EXTENSIONS, type CodeIntelProject } from "./workspace-code-intel-host.js";
 import type { WorkspacePathScope } from "./workspace-scope-policy.js";
+import { resolveForRead } from "./workspace-path-guard.js";
 
 export const CODE_INTEL_OPERATIONS = ["diagnostics", "definition", "references", "hover"] as const;
 const MAX_DIAGNOSTIC_FILES = 10;
@@ -108,9 +110,13 @@ export function runCodeIntel(input: CodeIntelInput): Record<string, unknown> {
   for (const file of files) {
     if (!view.stat(file)) throw new CodeToolError("workspace_file_not_found", `File ${file} is not readable in the Workspace.`);
   }
-  const project = openCodeIntelProject(view, input.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  const subtree = input.args.project_root === undefined ? undefined : input.normalizePath(input.args.project_root);
+  if (subtree && (!files.every(file => file.startsWith(`${subtree}/`)) || !fs.statSync(resolveForRead(view.root, subtree)).isDirectory())) {
+    throw new CodeToolError("invalid_arguments", "project_root must be a Workspace directory containing all requested files.");
+  }
+  const project = openCodeIntelProject(view, input.timeoutMs ?? DEFAULT_TIMEOUT_MS, subtree);
   const result = operation === "diagnostics" ? diagnostics(project, files) : navigate(project, operation, files[0], input.args);
-  return project.truncated ? { ...result, project_truncated: true } : result;
+  return project.truncated ? { ...result, project_truncated: true, hint: "Set project_root to a smaller directory for more complete references." } : result;
 }
 
 function navigate(project: CodeIntelProject, operation: string, file: string, args: Record<string, unknown>): Record<string, unknown> {

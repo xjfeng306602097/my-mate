@@ -5,7 +5,7 @@ import type { EventEmitter } from "node:events";
 import type { MissionSpecContract, RunRecord, MissionListItem, SessionRecord, SessionMessageRecord, MissionView, ArtifactRecord, AgentDagRecord, AgentDagGateRecord, AgentDelegationProjection, ConversationActionRecord, SessionWorkspaceChangeSetProjection, SessionWorkspaceFileProjection, ApprovalRecord, HumanInputRecord, DagPatchRecord, AutopilotControllerRecord, SessionWorkspaceDetailResponse } from "../types.js";
 import { AgentDagSubagentProvider } from "../subagent-provider.js";
 import { getSession } from "../session-store.js";
-import { queueSessionAgentInstruction } from "../agent-task-instruction-store.js";
+import { normalizeAgentTaskSteeringContext, queueSessionAgentInstruction } from "../agent-task-instruction-store.js";
 import { getActiveWorkspaceId } from "../request-security.js";
 import { randomUUID } from "node:crypto";
 import { listSessionMessages } from "../session-message-store.js";
@@ -18,9 +18,9 @@ import type { Express, Request, Response } from "express";
 
 export interface SessionStreamMessageRoutesDependencies {
   resolveSessionWorkspaceRun: (sessionId: string, requestedRunId: string | null, sessionOverride?: { session_id: string; title: string; status: "failed" | "draft" | "running" | "waiting_human" | "completed" | "cancelled" | "planning" | "ready_to_run"; created_by: string; created_at: string; updated_at: string; current_goal: string | null; current_plan_summary: string | null; latest_run_id: string | null; active_run_ids: string[]; last_orchestrator_message_id: string | null; confirmed_plan_revision: number | null; confirmed_plan_option: "primary" | "alternative" | null; confirmed_proposal_id: string | null; archived: boolean; archived_at: string | null; archived_by: string | null; hidden: boolean; hidden_at: string | null; hidden_by: string | null; metadata: { workspace_state: Record<string, unknown>; mission_route_state: PersistedMissionRouteState; mission_requested_outputs: string[]; mission_revision_lineage: PersistedMissionRevisionLineage; mission_spec_contract: MissionSpecContract; }; mission_spec: MissionSpecSummary; mission_spec_contract: MissionSpecContract; mission_snapshot: MissionSnapshot; working_goal: string | null; constraints_summary: string | null; open_question_count: number; pending_decision: string | null; latest_orchestrator_intent: string | null; workspace_state: Record<string, unknown>; message_count: number; }) => RunRecord | null;
-  buildSessionWorkspaceStreamSnapshot: (sessionId: string, selectedRunId?: string | null) => { mission: MissionListItem; session: SessionRecord; messages: SessionMessageRecord[]; latest_run: RunRecord | null; selected_run_id: string | null; workspace_state: Record<string, unknown>; next_actions: string[]; wait_state: TaskAttentionProjection; mission_projection: MissionProjection; mission_snapshot: MissionSnapshot | null; mission_spec: MissionSpecSummary | null; mission_spec_contract: MissionSpecContract | null; workspace_contract_version: number | null; mission_view: MissionView; attachments: SessionAttachmentRecord[]; artifacts: ArtifactRecord[]; agent_dag: AgentDagRecord | null; agent_dags: AgentDagRecord[]; agent_dag_gates: AgentDagGateRecord[]; agent_dag_artifacts: AgentArtifactReference[]; agent_delegations: AgentDelegationProjection[]; conversation_actions: ConversationActionRecord[]; task_guide: TaskGuideStepProjection[]; workspace_change_set: SessionWorkspaceChangeSetProjection | null; workspace_change_sets: SessionWorkspaceChangeSetProjection[]; workspace_files: SessionWorkspaceFileProjection[]; workspace_sandbox_files: { relative_path: string; size_bytes: number; updated_at: string; transaction_id: string; }[]; pending_approvals: ApprovalRecord[] | undefined; pending_human_inputs: HumanInputRecord[]; interventions: SessionInterventionRecord[]; dag_patches: DagPatchRecord[]; supervision_alerts: SupervisionAlertRecord[]; autopilot: AutopilotControllerRecord | null; ui_plan: MissionUiPlan | undefined; workspace_binding: PublicWorkspaceBinding | null; task_workspace: PublicTaskWorkspace | null; } | null;
+  buildSessionWorkspaceStreamSnapshot: (sessionId: string, selectedRunId?: string | null) => { mission: MissionListItem; session: SessionRecord; messages: SessionMessageRecord[]; latest_run: RunRecord | null; selected_run_id: string | null; workspace_state: Record<string, unknown>; next_actions: string[]; wait_state: TaskAttentionProjection; mission_projection: MissionProjection; mission_snapshot: MissionSnapshot | null; mission_spec: MissionSpecSummary | null; mission_spec_contract: MissionSpecContract | null; workspace_contract_version: number | null; mission_view: MissionView; attachments: SessionAttachmentRecord[]; artifacts: ArtifactRecord[]; agent_dag: AgentDagRecord | null; agent_dag_partial_repair: { paths: string[]; rerun_node_ids: string[] } | null; agent_dags: AgentDagRecord[]; agent_dag_gates: AgentDagGateRecord[]; agent_dag_artifacts: AgentArtifactReference[]; agent_delegations: AgentDelegationProjection[]; conversation_actions: ConversationActionRecord[]; task_guide: TaskGuideStepProjection[]; workspace_change_set: SessionWorkspaceChangeSetProjection | null; workspace_change_sets: SessionWorkspaceChangeSetProjection[]; workspace_files: SessionWorkspaceFileProjection[]; workspace_sandbox_files: { relative_path: string; size_bytes: number; updated_at: string; transaction_id: string; }[]; pending_approvals: ApprovalRecord[] | undefined; pending_human_inputs: HumanInputRecord[]; interventions: SessionInterventionRecord[]; dag_patches: DagPatchRecord[]; supervision_alerts: SupervisionAlertRecord[]; autopilot: AutopilotControllerRecord | null; ui_plan: MissionUiPlan | undefined; workspace_binding: PublicWorkspaceBinding | null; task_workspace: PublicTaskWorkspace | null; } | null;
   buildSessionWorkspaceStreamEvent: (input: { sessionId: string; type: SessionWorkspaceStreamEvent["type"]; data: Record<string, unknown>; }) => SessionWorkspaceStreamEvent;
-  buildSessionWorkspaceStreamSignature: (snapshot: ReturnType<(sessionId: string, selectedRunId?: string | null) => { mission: MissionListItem; session: SessionRecord; messages: SessionMessageRecord[]; latest_run: RunRecord | null; selected_run_id: string | null; workspace_state: Record<string, unknown>; next_actions: string[]; wait_state: TaskAttentionProjection; mission_projection: MissionProjection; mission_snapshot: MissionSnapshot | null; mission_spec: MissionSpecSummary | null; mission_spec_contract: MissionSpecContract | null; workspace_contract_version: number | null; mission_view: MissionView; attachments: SessionAttachmentRecord[]; artifacts: ArtifactRecord[]; agent_dag: AgentDagRecord | null; agent_dags: AgentDagRecord[]; agent_dag_gates: AgentDagGateRecord[]; agent_dag_artifacts: AgentArtifactReference[]; agent_delegations: AgentDelegationProjection[]; conversation_actions: ConversationActionRecord[]; task_guide: TaskGuideStepProjection[]; workspace_change_set: SessionWorkspaceChangeSetProjection | null; workspace_change_sets: SessionWorkspaceChangeSetProjection[]; workspace_files: SessionWorkspaceFileProjection[]; workspace_sandbox_files: { relative_path: string; size_bytes: number; updated_at: string; transaction_id: string; }[]; pending_approvals: ApprovalRecord[] | undefined; pending_human_inputs: HumanInputRecord[]; interventions: SessionInterventionRecord[]; dag_patches: DagPatchRecord[]; supervision_alerts: SupervisionAlertRecord[]; autopilot: AutopilotControllerRecord | null; ui_plan: MissionUiPlan | undefined; workspace_binding: PublicWorkspaceBinding | null; task_workspace: PublicTaskWorkspace | null; } | null>) => string;
+  buildSessionWorkspaceStreamSignature: (snapshot: ReturnType<(sessionId: string, selectedRunId?: string | null) => { mission: MissionListItem; session: SessionRecord; messages: SessionMessageRecord[]; latest_run: RunRecord | null; selected_run_id: string | null; workspace_state: Record<string, unknown>; next_actions: string[]; wait_state: TaskAttentionProjection; mission_projection: MissionProjection; mission_snapshot: MissionSnapshot | null; mission_spec: MissionSpecSummary | null; mission_spec_contract: MissionSpecContract | null; workspace_contract_version: number | null; mission_view: MissionView; attachments: SessionAttachmentRecord[]; artifacts: ArtifactRecord[]; agent_dag: AgentDagRecord | null; agent_dag_partial_repair: { paths: string[]; rerun_node_ids: string[] } | null; agent_dags: AgentDagRecord[]; agent_dag_gates: AgentDagGateRecord[]; agent_dag_artifacts: AgentArtifactReference[]; agent_delegations: AgentDelegationProjection[]; conversation_actions: ConversationActionRecord[]; task_guide: TaskGuideStepProjection[]; workspace_change_set: SessionWorkspaceChangeSetProjection | null; workspace_change_sets: SessionWorkspaceChangeSetProjection[]; workspace_files: SessionWorkspaceFileProjection[]; workspace_sandbox_files: { relative_path: string; size_bytes: number; updated_at: string; transaction_id: string; }[]; pending_approvals: ApprovalRecord[] | undefined; pending_human_inputs: HumanInputRecord[]; interventions: SessionInterventionRecord[]; dag_patches: DagPatchRecord[]; supervision_alerts: SupervisionAlertRecord[]; autopilot: AutopilotControllerRecord | null; ui_plan: MissionUiPlan | undefined; workspace_binding: PublicWorkspaceBinding | null; task_workspace: PublicTaskWorkspace | null; } | null>) => string;
   sessionWorkspaceProjectionIsQuiescent: (workspace: Pick<SessionWorkspaceDetailResponse, "session" | "agent_dag" | "agent_dags" | "agent_delegations" | "agent_dag_gates" | "pending_approvals" | "pending_human_inputs">) => boolean;
   SESSION_WORKSPACE_STREAM_BACKSTOP_JITTER_MS: number;
   SESSION_WORKSPACE_STREAM_BACKSTOP_INTERVAL_MS: number;
@@ -196,8 +196,21 @@ export function registerSessionStreamMessageRoutes(app: Express, dependencies: S
 
     if (session.metadata.subagent === true && typeof session.metadata.agent_dag_id === "string" && typeof session.metadata.agent_task_id === "string") {
       try {
-        const handle = await queueSessionAgentInstruction({ session, workspaceId: getActiveWorkspaceId() || "default",
-          instruction: req.body.content.trim(), idempotencyKey: `human:${req.get("x-request-id") || randomUUID()}` }, subagentProvider);
+        const body = req.body as unknown as Record<string, unknown>;
+        const mode = body.mode === "interrupt_now" ? "interrupt_now" : "next_round";
+        const context = normalizeAgentTaskSteeringContext(body.context);
+        const handle = await queueSessionAgentInstruction({
+          session,
+          workspaceId: getActiveWorkspaceId() || "default",
+          instruction: req.body.content.trim(),
+          idempotencyKey: `human:${req.get("x-request-id") || randomUUID()}`,
+          mode,
+          ...(context ? { context } : {}),
+        }, subagentProvider);
+        sessionWorkspaceInvalidations.emit(session.session_id);
+        if (typeof session.metadata.parent_session_id === "string") {
+          sessionWorkspaceInvalidations.emit(session.metadata.parent_session_id);
+        }
         return res.status(202).json({ accepted: true, kind: "subagent_instruction", ...handle });
       } catch (error) {
         return res.status(409).json({ code: (error as { code?: string }).code || "subagent_instruction_failed",
@@ -206,6 +219,17 @@ export function registerSessionStreamMessageRoutes(app: Express, dependencies: S
     }
 
     let unifiedBaselineMessageCount = 0;
+    // A caller that disconnects before the turn finishes (including a Gateway
+    // that observed its own client leave) must not keep a Provider turn running.
+    const clientAbort = new AbortController();
+    let clientGone = false;
+    res.on("close", () => {
+      if (res.writableFinished) return;
+      clientGone = true;
+      clientAbort.abort(Object.assign(new Error("The HTTP client disconnected before the turn finished."), {
+        code: "client_disconnected",
+      }));
+    });
     try {
 
     // HTTP and WebSocket/SSE turns share the same protected executor. Keep
@@ -227,6 +251,7 @@ export function registerSessionStreamMessageRoutes(app: Express, dependencies: S
       model: unifiedConversationSelection.selection?.model,
       targetArtifactId: typeof req.body.target_artifact_id === "string" ? req.body.target_artifact_id : undefined,
       turnRequestId: req.get("x-request-id") || undefined,
+      signal: clientAbort.signal,
       onDelta: async () => {},
       onReasoningDelta: async () => {},
       onToolProgress: async () => {},
@@ -246,6 +271,7 @@ export function registerSessionStreamMessageRoutes(app: Express, dependencies: S
     }));
 
     } catch (error) {
+      if (clientGone || res.headersSent) return;
       if ((error as { code?: unknown })?.code === "conversation_turn_in_progress") {
         return res.status(409).json({
           code: "conversation_turn_in_progress",

@@ -1,3 +1,4 @@
+import { markdownPreviewText } from "./task-panel-view.js";
 const INTERNAL_CONTEXT_MARKERS = [
   "Mission inputs (authoritative user-supplied workflow inputs):",
   "DAG state input:",
@@ -275,4 +276,36 @@ export function buildSubAgentConversationPresentation(input = {}) {
       message: latestReply,
     } : null,
   };
+}
+
+export function subAgentResultPreview(presentation) {
+  const result = presentation.result;
+  if (!result) return "Waiting for this Agent to start.";
+  const compact = (value) => {
+    const raw = String(value || "").trim();
+    let text = markdownPreviewText(raw);
+    if (text.length <= 360) return text;
+    const heading = [...raw.matchAll(/^\s*(?:#{1,6}[ \t]+)?(?:[\d一二三四五六七八九十]+[.、][ \t]*)?(?:\*\*)?(?:最终判断|最终结论|一句话交付结论|核心交付结论|结论与下一步建议|结论|综合判断|(?:final )?(?:findings|conclusion|summary))(?=[ \t]*[:：\n]|\*\*|$)/gimu)].at(-1);
+    const tagged = text.match(/(?:一句话交付结论|核心交付结论|结论与下一步建议)\s*[:：]/u);
+    if (heading) text = markdownPreviewText(raw.slice(heading.index));
+    else if (tagged) text = text.slice(tagged.index);
+    return text.length > 360 ? `${text.slice(0, 357).trimEnd()}...` : text;
+  };
+  const data = result.structured;
+  if (!data) return compact(result.text);
+  const review = data.review?.verdict ? data.review : data;
+  if (typeof review.verdict === "string" && review.verdict.trim()) {
+    const criteria = Array.isArray(review.criteria) ? review.criteria : [];
+    const failed = criteria.find(item => item?.passed === false && typeof item.detail === "string");
+    const reason = [failed?.detail, ...(Array.isArray(review.required_revisions) ? review.required_revisions : []),
+      ...(Array.isArray(review.issues) ? review.issues : []), review.summary, data.summary,
+      ...criteria.map(item => item?.detail)].find(item => typeof item === "string" && item.trim());
+    return compact([agentFieldLabel(review.verdict), reason && markdownPreviewText(reason)].filter(Boolean).join(" · "));
+  }
+  for (const key of ["summary", "conclusion", "text", "result", "message", "content", "answer", "output", "narrative_reply"]) {
+    if (typeof data[key] === "string" && data[key].trim()) return compact(data[key]);
+  }
+  if (result.narrative?.trim()) return compact(result.narrative);
+  const facts = visibleAgentResultEntries(data).filter(([, value]) => ["string", "number", "boolean"].includes(typeof value));
+  return facts.length ? compact(facts.slice(0, 3).map(([key, value]) => `${agentFieldLabel(key)}: ${value}`).join(" · ")) : "Open the Agent result for details.";
 }

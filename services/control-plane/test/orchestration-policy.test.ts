@@ -6,6 +6,39 @@ import { parseParallelJoinIntent } from "../src/dag-intent-topology.js";
 import { ORCHESTRATION_CORE_TOOL_NAMES, projectConversationCapabilities } from "../src/conversation-capability-projection.js";
 import { hasCountedAgentAssignmentRequest, hasExplicitAgentFanOutRequest, hasFocusedAgentDelegationRequest, withoutNegatedReviewRequests } from "../src/orchestration-signals.js";
 
+test("parallel specialist requests select delegation without promoting quoted or negative wording", () => {
+  for (const userText of [
+    "Use parallel specialist help on the supplied notes with selected capabilities.",
+    "Ask specialists to work in parallel on the selected files.",
+    "帮我并行找几位专家分别看这些资料。",
+    "请找几位专业助手并行检查这些数据。",
+  ]) {
+    const result = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+    assert.equal(result.turn_execution_shape, "delegated", userText);
+    assert.equal(result.requires_dag, false, userText);
+  }
+  for (const userText of [
+    "Don't use parallel specialists. Read the file yourself.",
+    "Summarize this excerpt:\nUse parallel specialists to read the file.",
+    "解释下面的句子：帮我并行找专家。",
+  ]) assert.equal(evaluateOrchestrationPolicy({ missionSpec: null, userText }).turn_execution_shape, "direct", userText);
+});
+
+test("explicit cross-harness execution uses durable handoffs under Auto", () => {
+  for (const userText of [
+    "请用不同执行引擎协作完成这次试销评估：请复核两组的差异。",
+    "Use different harnesses to verify the trial results.",
+  ]) {
+    const result = evaluateOrchestrationPolicy({ missionSpec: null, userText });
+    assert.equal(result.turn_execution_shape, "durable_dag");
+    assert.ok(result.evidence?.signals.includes("explicit_cross_harness_execution"));
+  }
+  for (const userText of [
+    "不要用不同执行引擎协作完成这次评估。",
+    "Explain this excerpt:\nUse different harnesses to verify the trial results.",
+  ]) assert.equal(evaluateOrchestrationPolicy({ missionSpec: null, userText }).turn_execution_shape, "direct");
+});
+
 test("a request to implement development with a DAG is execution intent, not a discussion of workflows", () => {
   for (const userText of [
     "整个开发流程你需要结合DAG流程来做，设计agent进行UXUI设计，架构agent进行后端设计，然后两个节点可以同时并发执行，开发后交给review，再交给human node人工审核。",

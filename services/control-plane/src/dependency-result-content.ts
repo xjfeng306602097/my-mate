@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import type { AgentDagNode, AgentResultRecord } from "./types.js";
 
-export type DependencyResultFieldName = "summary" | "typed_output" | "artifact_refs";
+export const DEPENDENCY_RESULT_FIELDS = ["summary", "typed_output", "artifact_refs", "sources", "workspace_receipts"] as const;
+export type DependencyResultFieldName = typeof DEPENDENCY_RESULT_FIELDS[number];
+
+export const DEPENDENCY_SOURCE_READ_GUIDANCE = "Use field=sources only when that exact result supplies sources_manifest.content_digest. When sources are inline, use them as given. When there is no sources_manifest and no inline entries, there are no citations to fetch. Copy the digest from the requested field's own reference; never guess it or reuse a digest from a different field.";
+export const DEPENDENCY_WORKSPACE_RECEIPT_GUIDANCE = "For a review of a code change, open field=workspace_receipts with its workspace_receipts_manifest.content_digest using agent_dependency_result_read. It contains the persisted diff and command/test receipts, including exit codes and captured logs. Use this before relying on the producer's narrative. If artifact_refs is inline, use it as given; only fetch artifact_refs with artifact_refs_manifest.content_digest. Do not call dag_status to read the parent session from a child.";
 
 export function dependencyResultDigest(result: AgentResultRecord): string {
   const payload = {

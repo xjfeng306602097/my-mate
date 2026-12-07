@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { runWorkspaceGitWrite } from "../src/workspace-git-write.js";
+import { withReviewedTaskWorktree } from "../src/task-pull-request.js";
+import type { RuntimeWorkspaceChangeSet } from "../src/runtime/workspace-change-set.js";
 
 const gitAvailable = (() => { try { execFileSync("git", ["--version"], { stdio: "ignore" }); return true; } catch { return false; } })();
 const trusted = { NODE_ENV: "development", MY_MATE_EXECUTION_PROFILE: "trusted-local" } as NodeJS.ProcessEnv;
@@ -17,6 +20,44 @@ function repo(withIdentity: boolean): string {
   fs.writeFileSync(path.join(root, "a.txt"), "one\n");
   return root;
 }
+
+test("task worktrees isolate parallel reviews and roll back an invalid publication", { skip: !gitAvailable }, async () => {
+  const source = repo(true);
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-review-"));
+  const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+  try {
+    out(source, "add", "a.txt");
+    out(source, "commit", "-qm", "base");
+    const base = out(source, "rev-parse", "HEAD");
+    const reviewed = (id: string, text: string, reviewedText = text): RuntimeWorkspaceChangeSet => {
+      const sandbox = path.join(scratch, id);
+      fs.mkdirSync(sandbox);
+      fs.writeFileSync(path.join(sandbox, "a.txt"), text);
+      return { schema_version: 1, change_set_id: id, run_id: id, node_run_id: id, job_id: id, source_root: source, sandbox_root: sandbox,
+        status: "pending", blocked_reason: null, created_at: new Date().toISOString(), resolved_at: null, resolved_by: null, resolution_comment: null,
+        changes: [{ relative_path: "a.txt", kind: "modified", before_sha256: hash("one\n"), after_sha256: hash(reviewedText),
+          before_size_bytes: 4, after_size_bytes: Buffer.byteLength(reviewedText), mode: null, diff: { status: "available", truncated: false, lines: [] } }] };
+    };
+    const results = await Promise.allSettled(["alpha\n", "beta\n"].map(text =>
+      withReviewedTaskWorktree(reviewed(text.trim(), text), base, async worktree => ({
+        worktree, actual: fs.readFileSync(path.join(worktree, "a.txt"), "utf8"),
+      }))));
+    const [first, second] = results.map(result => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
+    assert.notEqual(first!.worktree, second!.worktree);
+    assert.deepEqual([first!.actual, second!.actual], ["alpha\n", "beta\n"]);
+    await assert.rejects(withReviewedTaskWorktree(reviewed("changed", "mismatch\n", "reviewed\n"), base,
+      async () => assert.fail("mismatched content reached publication")), /reviewed bytes/u);
+    assert.equal(out(source, "status", "--porcelain"), "");
+    assert.equal(out(source, "rev-parse", "HEAD"), base);
+    assert.equal(out(source, "worktree", "list", "--porcelain").split(/^worktree /mu).length - 1, 1);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
+    fs.rmSync(source, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 });
+  }
+});
 
 test("commit stages listed paths, refuses empty commits, uses fixed author without config", { skip: !gitAvailable }, async () => {
   const root = repo(false);

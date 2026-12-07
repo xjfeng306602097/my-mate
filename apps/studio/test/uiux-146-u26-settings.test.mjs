@@ -104,9 +104,10 @@ test("Advanced pages drop the Mission rail, the Sync Missions header, and the Go
   assert.match(source, /state\.activeNav === "settings" \|\| state\.activeNav === "registry" \|\| state\.activeNav === "dashboard" \|\| state\.activeNav === "operations"\s*\? ""/u);
   assert.doesNotMatch(source, /Registry Workspace|Run setup<\/button>|"Unified Dashboard"/u);
   assert.doesNotMatch(source, /\["governance", "Governance"/u);
-  assert.match(source, /<summary><span>Change governance<\/span>[\s\S]{0,200}renderGovernancePanel\(true\)/u);
-  assert.match(source, /<summary><span>Team and security<\/span>/u);
-  assert.match(source, /<summary><span>Legacy Skill Registry<\/span>/u);
+  const settingsSource = read("src/settings-panel-view.js");
+  assert.match(settingsSource, /<summary><span>Change governance<\/span>[\s\S]{0,200}renderGovernancePanel\(true\)/u);
+  assert.match(settingsSource, /<summary><span>Team and security<\/span>/u);
+  assert.match(read("src/skill-manager-view.js"), /<summary><span>Legacy Skill Registry<\/span>/u);
   assert.match(read("src/memory-workspace-view.js"), /<summary>Diagnostics and history<\/summary>/u);
 });
 

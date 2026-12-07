@@ -33,11 +33,30 @@ export const ARTIFACT_AUTHORIZATION_ERRORS = new Set([
   "workspace_write_not_authorized",
 ]);
 
+/** Deterministic pre-render Artifact Worker environment failures (no file side effect occurred). */
+export const ARTIFACT_WORKER_UNAVAILABLE_ERRORS = new Set([
+  "artifact_worker_docker_unavailable",
+  "artifact_worker_image_unavailable",
+  "artifact_worker_registry_unavailable",
+]);
+
+export function isArtifactWorkerUnavailableErrorCode(code: unknown): code is string {
+  return typeof code === "string" && ARTIFACT_WORKER_UNAVAILABLE_ERRORS.has(code);
+}
+
+export function isArtifactWorkerUnavailableAction(action: ConversationActionRecord | null | undefined): boolean {
+  return Boolean(action && action.status === "failed" && isArtifactWorkerUnavailableErrorCode(action.error_code));
+}
+
 /** Only failures before rendering are safe to retry without reconciling a file side effect. */
 export function isUnexecutedArtifactAction(action: ConversationActionRecord): boolean {
-  return ["pdf_create", "document_create"].includes(action.tool_name) && action.status === "failed" &&
-    ARTIFACT_AUTHORIZATION_ERRORS.has(action.error_code || "") && !action.workspace_authorization && action.result?.approved !== true &&
-    typeof action.arguments.content_markdown === "string" && Boolean(action.arguments.content_markdown.trim()) &&
+  if (!["pdf_create", "document_create"].includes(action.tool_name) || action.status !== "failed") return false;
+  const code = action.error_code || "";
+  const preRenderAuthorizationFailure = ARTIFACT_AUTHORIZATION_ERRORS.has(code) &&
+    !action.workspace_authorization && action.result?.approved !== true;
+  const preRenderWorkerEnvironmentFailure = ARTIFACT_WORKER_UNAVAILABLE_ERRORS.has(code);
+  if (!preRenderAuthorizationFailure && !preRenderWorkerEnvironmentFailure) return false;
+  return typeof action.arguments.content_markdown === "string" && Boolean(action.arguments.content_markdown.trim()) &&
     conversationActionArgumentsDigest(action.arguments) === action.arguments_digest;
 }
 

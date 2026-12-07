@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { authorizeBootstrapWorkspaceTools, createAgentBindingSnapshot, ensureBootstrapAgentTools, getPublishedAgentVersion, rebindAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
-import { providerModelConfigurationRevision, recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { providerModelConfigurationRevision, recordProviderConnectionVerification, snapshotProviderConnection, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { normalizeModelRequirement } from "../src/provider-model-resolution.js";
 import { getCapabilityRegistry } from "../src/capability-registry.js";
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
@@ -13,6 +13,7 @@ import { compileDagProposalToAgentDag } from "../src/orchestration-protocol.js";
 import { listAgentTasks } from "../src/agent-orchestration-store.js";
 import { requiredSkillTools, resolveAgentCapabilities } from "../src/agent-capability-resolver.js";
 import { getSkillHost } from "../src/skill-host.js";
+import { createConversationTurnCoordinator } from "../src/conversation-turn-coordinator.js";
 
 function seed() {
   resetTestRoot();
@@ -27,6 +28,47 @@ function seed() {
   const bootstrap = createAgentBindingSnapshot({ providerConnectionId: connections[0]!.connection_id });
   return { bootstrap, connections };
 }
+
+test("native executor pins survive reload and explicit migrations and reject changed model endpoints", async () => {
+  const { connections } = seed();
+  const [alpha, beta] = connections;
+  const address = (connection: typeof alpha) => ({ providerConnectionId: connection.connection_id, model: connection.default_model });
+  const { version } = upsertAgentDefinition({ agentId: "native-analysis", name: "Native analysis", createdBy: "test", version: {
+    role: "worker", model_policy: { provider_connection_id: alpha.connection_id, model: alpha.default_model,
+      routing_mode: "pinned", deployment_id: null, allow_runtime_override: false },
+    runtime_policy: { runtime: "native", executor: "deepseek-harness", sandbox: "docker", timeout_seconds: 60 },
+    tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 0 },
+    workspace_policy: { read: false, write: false, allowed_project_ids: [] },
+    skill_policy: { locked_skills: [], denied_skills: [], dynamic_activation: false },
+  } });
+  assert.equal(getPublishedAgentVersion(version.agent_id)!.runtime_policy.executor, "deepseek-harness");
+  assert.throws(() => upsertAgentDefinition({ agentId: version.agent_id, name: "Native analysis",
+    version: { ...version, runtime_policy: { ...version.runtime_policy, sandbox: "local" } } }), { code: "deepseek_harness_isolation_required" });
+  const binding = createAgentBindingSnapshot({ agentId: version.agent_id });
+  const session = createSession({ title: "Draft DSH conversation", agent_id: version.agent_id });
+  session.metadata.agent_binding_snapshot = null;
+  saveSession(session);
+  const coordinator = createConversationTurnCoordinator({
+    requiredBoundary: () => "control-plane-in-process", workerDispatcher: () => null,
+    captureCoordination() {}, afterTurn() {},
+    consumeCoordination: async () => { throw new Error("Unexpected coordination."); },
+    runAttempt: async () => { throw new Error("A draft DSH session reached Direct execution."); },
+  });
+  await assert.rejects(coordinator.streamSessionConversationTurn({ sessionId: session.session_id, content: "Explain this text", onDelta() {} }),
+    { code: "runtime_worker_recovery_dispatcher_unavailable" });
+  const pin = { binding, workspaceId: "default" };
+  assert.equal(snapshotProviderConnection(alpha.connection_id, binding.model, pin)!.agent_runtime, "glm");
+  assert.throws(() => createAgentBindingSnapshot({ agentId: version.agent_id, allowProviderOverride: true, ...address(beta) }), { code: "agent_provider_override_forbidden" });
+  const migrated = rebindAgentBindingSnapshot(binding, address(beta));
+  assert.equal(migrated.runtime_policy.executor, "deepseek-harness");
+  assert.equal(snapshotProviderConnection(beta.connection_id, migrated.model, { ...pin, binding: migrated })!.model, beta.default_model);
+  assert.throws(() => snapshotProviderConnection(beta.connection_id, migrated.model, pin), { code: "agent_model_route_changed" });
+  recordProviderConnectionVerification(beta.connection_id, { status: "failed", model: beta.default_model,
+    tested_at: new Date().toISOString(), detail: "Endpoint verification failed", duration_ms: 1 });
+  assert.throws(() => snapshotProviderConnection(beta.connection_id, migrated.model, { ...pin, binding: migrated }), { code: "agent_model_route_changed" });
+  upsertProviderConnection({ ...alpha, base_url: "https://changed.invalid/v1" });
+  assert.throws(() => snapshotProviderConnection(alpha.connection_id, binding.model, pin), { code: "agent_model_route_changed" });
+});
 
 test("already-upgraded system bootstrap discovers models without rewriting pinned or user versions", () => {
   const { bootstrap } = seed();
@@ -345,14 +387,16 @@ test("source PDF research followed by offline synthesis preserves node-local evi
   } });
   const source = "https://official.example/population.pdf";
   const session = createSession({ title: "Research and synthesis", provider_connection_id: bootstrap.provider_connection_id, model: bootstrap.model });
-  session.current_goal = `创建恰好两个节点的 DAG，节点一读取官方 PDF ${source}，节点二消费依赖成果，不再次联网、不创建文件。`;
+  session.current_goal = `创建恰好两个节点的 DAG，节点一读取官方 PDF ${source} 并提取2025年供水总量，节点二消费依赖成果，不再次联网、不创建文件。`;
+  const requirements = [{ id: "annual_water_volume", scope: "供水企业", metric: "供水总量", period: "2025", required: true }];
   saveSession(session);
   const result = await executeConversationTool({ session, call: { id: "pdf-plan", name: "dag_propose", arguments: {
     title: session.title, objective: session.current_goal, idempotency_key: "pdf-local-evidence",
     nodes: [
       { node_id: "research", name: "Read official PDF", kind: "agent_task", agent_id: worker.definition.agent_id, role: "worker",
         objective: `联网读取官方 PDF ${source}，提取实际统计数字及来源。`, evidence_mode: "live_verified",
-        allowed_tools: ["web_search", "web_fetch"], depends_on: [], acceptance_criteria: ["Return verified figures from the retrieved source."] },
+        allowed_tools: ["web_search", "web_fetch"], depends_on: [], acceptance_criteria: ["Return verified figures from the retrieved source."],
+        output_contract: { research_requirements: requirements } },
       { node_id: "synthesis", name: "Synthesis", kind: "agent_task", agent_id: bootstrap.agent_id, role: "orchestrator",
         objective: "消费已验证依赖成果，生成中文 Markdown 结论，不再次联网、不创建文件。", allowed_tools: ["agent_dependency_result_read"],
         depends_on: ["research"], execution_purpose: "synthesis", final_aggregate: true, requires_upstream_evidence: true,
@@ -362,11 +406,13 @@ test("source PDF research followed by offline synthesis preserves node-local evi
   assert.equal(result.is_error, false, JSON.stringify(result.content));
   const proposal = getDagProposal(session.session_id, String((result.content.proposal as Record<string, unknown>).proposal_id))!;
   assert.equal(proposal.status, "review_ready", JSON.stringify(proposal.metadata));
+  assert.deepEqual(proposal.dag_definition!.nodes.find(node => node.node_id === "research")?.output_contract.research_requirements, requirements);
   assert.deepEqual((proposal.metadata.intent_conformance as { required_artifacts: string[] }).required_artifacts, []);
   assert.equal(proposal.dag_definition!.nodes.find(node => node.node_id === "synthesis")!.metadata.evidence_mode, "mixed");
   const compiled = compileDagProposalToAgentDag({ workspaceId: "default", proposal, orchestratorBinding: bootstrap, createdBy: "test" });
   const tasks = listAgentTasks("default", compiled.dag_id);
   assert.equal(tasks.length, 2);
+  assert.deepEqual(tasks.find(task => task.title === "Read official PDF")?.expected_output.research_requirements, requirements);
   assert.deepEqual(tasks.map(task => task.binding_snapshot.model).sort(), ["alpha", "beta"]);
   assert.ok(tasks.every(task => !Array.isArray(task.expected_output.expected_artifacts) || task.expected_output.expected_artifacts.length === 0));
   assert.deepEqual(tasks.find(task => task.title === "Synthesis")!.permission_ceiling.allowed_tools, ["agent_dependency_result_read"]);

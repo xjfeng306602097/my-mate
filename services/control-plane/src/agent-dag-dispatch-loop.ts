@@ -1,9 +1,11 @@
 // Owned DAG dispatch loop: lease, frontier scheduling, concurrency and wakeups.
 import type { AgentDagRunnerHost } from "./agent-dag-host.js";
 import { setImmediate as yieldToEventLoop } from "node:timers/promises";
-import { appendAgentMessage, assertAgentDagGraphAcyclic, assertAgentDagReworkPolicies, cancelAgentDag, getAgentDag, getAgentTask, listAgentDagGates, reconcileInterruptedAgentDagNodes, recoverInterruptedAgentDags, saveAgentDag, saveAgentTask } from "./agent-orchestration-store.js";
+import { appendAgentMessage, assertAgentDagGraphAcyclic, assertAgentDagReworkPolicies, cancelAgentDag, getAgentDag, getAgentTask, listAgentDagGates, listAgentResults, reconcileInterruptedAgentDagNodes, recoverInterruptedAgentDags, saveAgentDag, saveAgentTask } from "./agent-orchestration-store.js";
 import { createAgentRun, listAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
 import { listConversationActions } from "./conversation-action-store.js";
+import { isQuorumAbsorbedFailure } from "./agent-dag-quorum-policy.js";
+import { artifactWorkerErrorCodeForDag, hasPendingArtifactWorkerPreflightBlock, runDagArtifactWorkerPreflight } from "./agent-dag-artifact-preflight.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
 import { withWorkflowRuntimeRelationalTransaction } from "./relational/workflow/primary-store.js";
 import type { AgentDagRecord } from "./types.js";
@@ -18,7 +20,7 @@ import { waitForRetryWindow } from "./agent-dag-completion.js";
 import { appendAgentDagEvent } from "./agent-dag-event-store.js";
 import { fanoutConcurrency, latestMainAgentRun, rootSessionIdForDag } from "./agent-dag-fanout.js";
 import { computeFrontier } from "./agent-dag-frontier.js";
-import { workspaceAuthorizationHoldApplies, ensureWorkspaceAuthorizationGate, blockAmbiguousDispatches, ensureReviewRejectionGates, applyResolvedHumanGates } from "./agent-dag-gates.js";
+import { workspaceAuthorizationHoldApplies, ensureWorkspaceAuthorizationGate, blockAmbiguousDispatches, ensureReviewRejectionGates, applyResolvedHumanGates, hasActionableWaitingHumanWakeup } from "./agent-dag-gates.js";
 import { AgentDagExecutionLease, renewAgentDagLease, releaseAgentDagLease } from "./agent-dag-lease-store.js";
 import { pendingBusinessRework, applyBusinessRework, requeueRetryableFailures, requeueRejectedReviews } from "./agent-dag-recovery.js";
 import { assignAtPath, reconcileCompletedNodeState, evaluateCondition, persistResolvedRoutes, explicitRouteState, unmatchedRouteSources, retryNotBefore } from "./agent-dag-routing.js";
@@ -30,6 +32,7 @@ import { projectedAgentRunUsage, reconcileAgentDagUsage } from "./agent-dag-usag
 export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId: string; dagId: string }, dag: AgentDagRecord,
   lease: AgentDagExecutionLease, authority: WorkflowAuthorityClaim): Promise<Record<string, unknown>> {
   host.running.add(dag.dag_id);
+  host.activeDags.set(dag.dag_id, dag);
   const controller = new AbortController();
   host.controllers.set(dag.dag_id, controller);
   activeControllerByDagId.set(dag.dag_id, controller);
@@ -156,6 +159,22 @@ export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId
     assertAgentDagReworkPolicies(dag);
     reconcileCompletedNodeState(dag);
     reconcileAgentDagUsage(dag);
+    if (
+      dag.status === "waiting_human" &&
+      Boolean(dag.blocking_reason) &&
+      !hasActionableWaitingHumanWakeup(dag) &&
+      hasPendingArtifactWorkerPreflightBlock(dag)
+    ) {
+      return {
+        ok: true,
+        dag_id: dag.dag_id,
+        status: dag.status,
+        nodes: dag.nodes,
+        state: dag.state,
+        state_revision: dag.state_revision,
+        budget_usage: dag.budget_usage,
+      };
+    }
     runJsonStorageTransaction(() => {
       let mainAgentRun = latestMainAgentRun(dag);
       const historicalReviewRepair = dag.nodes.some((node) => node.metadata.historical_review_repair !== undefined);
@@ -218,6 +237,10 @@ export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId
         applyBusinessRework(host, dag);
         host.saveDag(dag, { recovery: true });
       });
+      const artifactPreflight = await runDagArtifactWorkerPreflight(host, dag);
+      if (artifactPreflight.blocked) {
+        break;
+      }
       if (Date.now() >= dagDeadlineMs) {
         budgetLimitReason = "The DAG exhausted its runtime budget before all required work completed.";
         break;
@@ -723,15 +746,39 @@ export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId
       if (!["failed", "blocked", "cancelled"].includes(node.status)) continue;
       const durableTask = getAgentTask(dag.workspace_id, node.task_id);
       if (durableTask && ["completed", "skipped"].includes(durableTask.status)) {
+        const durableResult = durableTask.status === "completed" && typeof node.metadata.completed_result_id !== "string"
+          ? [...listAgentResults(node.task_id)].reverse().find((item) =>
+              item.status === "completed" || (item.status === "partial" && Boolean(item.verification?.evidence?.partial_acceptance)),
+            ) || null
+          : null;
         node.status = durableTask.status;
-        node.metadata = { ...node.metadata, stale_runner_reconciled_at: nowIso() };
+        node.metadata = {
+          ...node.metadata,
+          ...(durableResult ? {
+            completed_result_id: durableResult.result_id,
+            ...(durableResult.status === "partial" ? { completion_partial_accepted: true } : {}),
+          } : {}),
+          stale_runner_reconciled_at: nowIso(),
+        };
       }
     }
     const routeFailureNodes = dag.nodes.filter((node) => node.metadata.route_failure === true);
     const routeFailureReason = routeFailureNodes.length
       ? `No outgoing route matched the completed upstream node for ${routeFailureNodes.map((node) => node.name).join(", ")}.`
       : null;
-    const hasFailed = dag.nodes.some((node) => node.status === "failed" && node.metadata.failure_routed !== true);
+    const quorumAbsorbedFailureIds = dag.nodes
+      .filter((node) => node.status === "failed" && node.metadata.failure_routed !== true && isQuorumAbsorbedFailure(dag, node))
+      .map((node) => node.node_id);
+    if (quorumAbsorbedFailureIds.length) {
+      assignAtPath(dag.state, "_control.quorum_coverage", {
+        absorbed_failed_node_ids: quorumAbsorbedFailureIds,
+        recorded_at: nowIso(),
+      });
+    }
+    const quorumAbsorbedSet = new Set(quorumAbsorbedFailureIds);
+    const hasFailed = dag.nodes.some((node) =>
+      node.status === "failed" && node.metadata.failure_routed !== true && !quorumAbsorbedSet.has(node.node_id),
+    );
     const allTerminal = dag.nodes.length > 0 && dag.nodes.every((node) => ["completed", "skipped", "failed", "cancelled", "blocked"].includes(node.status));
     const hasBlocked = dag.nodes.some((node) => node.status === "blocked" && node.metadata.block_routed !== true);
     ensureReviewRejectionGates(host, dag);
@@ -838,6 +885,7 @@ export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId
               : budgetBlocksRemainingWork ? "budget_exhausted"
               : completionIssues.length ? "completion_contract"
                 : hasBlocked ? "runtime_unavailable" : "unknown";
+      const artifactWorkerErrorCode = artifactWorkerErrorCodeForDag(dag);
       dag.blocking_reason = {
         code,
         message: gate?.prompt || budgetLimitReason || (completionIssues.length
@@ -849,7 +897,8 @@ export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId
         retryable: true,
         resume_token: `${dag.dag_id}:${dag.revision}:${dag.state_revision}`,
         details: { pending_gate_id: gate?.gate_id || null, budget_usage: dag.budget_usage,
-          budget_limit: budgetLimitReason, completion_issues: completionIssues },
+          budget_limit: budgetLimitReason, completion_issues: completionIssues,
+          ...(artifactWorkerErrorCode ? { artifact_worker_error_code: artifactWorkerErrorCode } : {}) },
       };
     } else {
       dag.blocking_reason = null;
@@ -937,6 +986,7 @@ export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId
     if (host.activeAuthorities.get(dag.dag_id)?.claim_id === activeAuthority?.claim_id) host.activeAuthorities.delete(dag.dag_id);
     if (activeAuthority) releaseWorkflowAuthorityClaim(activeAuthority, "agent_dag_run_finished");
     host.running.delete(dag.dag_id);
+    if (host.activeDags.get(dag.dag_id) === dag) host.activeDags.delete(dag.dag_id);
     host.wakeups.delete(dag.dag_id);
     const pendingWakeup = host.pendingWakeups.delete(dag.dag_id);
     host.controllers.delete(dag.dag_id);
@@ -953,9 +1003,17 @@ export async function runOwnedDag(host: AgentDagRunnerHost, input: { workspaceId
         host.reportBackgroundRunError(error, input);
       }
     }
-    if (host.resumeAfterStop.delete(dag.dag_id) || pendingWakeup) {
+    const resumeRequested = host.resumeAfterStop.delete(dag.dag_id);
+    if (resumeRequested || pendingWakeup) {
       const latest = getAgentDag(input.workspaceId, input.dagId);
-      if (latest && (latest.status === "ready" || pendingWakeup && ["running", "waiting_human"].includes(latest.status))) {
+      const shouldWake = Boolean(
+        latest && (
+          latest.status === "ready" ||
+          (pendingWakeup && latest.status === "running") ||
+          (pendingWakeup && latest.status === "waiting_human" && hasActionableWaitingHumanWakeup(latest, dag))
+        ),
+      );
+      if (shouldWake) {
         host.resumeInBackground({ workspaceId: input.workspaceId, dagId: input.dagId });
       }
     }

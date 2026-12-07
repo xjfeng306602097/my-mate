@@ -11,7 +11,8 @@ import {
 import { describeRuntimeWorkerImage } from "../runtime-worker-image.js";
 import { getProviderConnection } from "../provider-connection-store.js";
 import { getManagedProviderCredential } from "../provider-secret-store.js";
-import { searchWeb } from "../web-capabilities.js";
+import { searchProviderConfigurationSummary, searchWeb } from "../web-capabilities.js";
+import { fakeIpRemediationHint, getWebNetworkDiagnostics } from "../web-network.js";
 import {
   getJsonStorageBackend,
   getJsonStorageBackendKind,
@@ -236,6 +237,27 @@ export async function runDoctor(
         : "Relational cutover is not primary; JSON/KV compatibility remains authoritative.",
     detail: relational.failure || `phases=${relational.domains.map((entry) => `${entry.domain}:${entry.phase}`).join(",") || "none"}; unknown_roots=${relational.unknown_roots.length}`,
     remediation: relationalPrimaryBlocked ? "Repair the relational schema/adapter or roll back the affected domain to json_primary before restarting." : null,
+    duration_ms: 0,
+  });
+
+  const webSearchConfig = searchProviderConfigurationSummary(env);
+  const webNetDiag = getWebNetworkDiagnostics();
+  add({
+    id: "web.search_configuration",
+    category: "web",
+    status: webSearchConfig.keyed_api_configured && webNetDiag.fake_ip_detections_total === 0 ? "pass" : "warn",
+    required_for: [],
+    summary: webSearchConfig.keyed_api_configured
+      ? `Keyed Web Search API is configured (${webSearchConfig.keyed_providers.join(", ")}).`
+      : "Web Search is running on keyless HTML engines only (so360/bing/duckduckgo).",
+    detail: `provider=${webSearchConfig.configured_provider}; keyed=${webSearchConfig.keyed_providers.join(",") || "none"}; fake_ip_detections=${webNetDiag.fake_ip_detections_total}${webNetDiag.fake_ip_sample_hosts.length ? ` (${webNetDiag.fake_ip_sample_hosts.slice(0, 4).join(", ")})` : ""}`,
+    remediation: !webSearchConfig.keyed_api_configured && webNetDiag.fake_ip_detections_total > 0
+      ? `Configure TAVILY_API_KEY or BRAVE_SEARCH_API_KEY for stable parallel DAG web search. ${fakeIpRemediationHint()}`
+      : !webSearchConfig.keyed_api_configured
+        ? "Configure TAVILY_API_KEY or BRAVE_SEARCH_API_KEY to prevent keyless anti-bot challenges (web_search_challenge / web_redirect_limit) during parallel DAG research."
+        : webNetDiag.fake_ip_detections_total > 0
+          ? fakeIpRemediationHint()
+          : null,
     duration_ms: 0,
   });
 

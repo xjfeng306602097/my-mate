@@ -5,7 +5,12 @@ import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { buildConversationUsageModel } from "../src/conversation-usage-model.js";
-const { chromium } = await import(process.env.MY_MATE_PLAYWRIGHT_MODULE || "playwright");
+// Prefer a real Playwright install when one is configured; otherwise fall back
+// to the repository's dependency-free CDP adapter (same API subset).
+const { chromium } = await (async () => {
+  if (process.env.MY_MATE_PLAYWRIGHT_MODULE) return import(process.env.MY_MATE_PLAYWRIGHT_MODULE);
+  try { return await import("playwright"); } catch { return import("./cdp-playwright-lite.mjs"); }
+})();
 
 const root = path.resolve(import.meta.dirname, "../../..");
 const stamp = new Date().toISOString().replace(/[:.]/gu, "-");
@@ -98,6 +103,8 @@ async function startProvider() {
           phase = "frontend"; content = "前端设计完成：三列任务看板、清晰的创建入口和可访问的键盘操作。";
         } else if (isChild && text.includes("JOIN_NODE")) {
           phase = "join"; content = "前后端成果已整合，API 设计文件 backend-report.md 随交付保留。";
+        } else if (tools.includes("subagent_followup") || tools.includes("subagent_interrupt")) {
+          phase = "coordination"; content = "已收到子任务进度更新，继续按计划推进。";
         } else if (text.includes("RELIABILITY_UI_TASK")) {
           phase = "planning";
           if (!results.some((message) => message.content.includes("proposal_id"))) action = call("dag_propose", proposal(), "reliability-proposal");
@@ -219,7 +226,11 @@ try {
   assert.equal(longworkWrites, 10);
   assert.equal(completed.detail.dag.budget_usage.tool_rounds, 11);
   assert.equal(completed.detail.dag.budget_usage.aggregation_tokens, 114);
-  assert.equal(completed.detail.dag.budget_usage.tokens, 2166);
+  assert.equal(completed.detail.dag.budget_usage.node_tokens + completed.detail.dag.budget_usage.aggregation_tokens, 2166);
+  assert.equal(
+    completed.detail.dag.budget_usage.tokens,
+    completed.detail.dag.budget_usage.node_tokens + completed.detail.dag.budget_usage.coordination_tokens + completed.detail.dag.budget_usage.aggregation_tokens,
+  );
   evidence.budget_usage = completed.detail.dag.budget_usage;
   evidence.longwork_writes = longworkWrites;
   evidence.provider_kind = "local deterministic fixture; real Edge UI and Control Plane";
@@ -242,9 +253,10 @@ try {
     evidence.timing = diagnostic;
     const messages = await json(`${gateway}/api/sessions/${sessionId}/messages?limit=100`);
     evidence.usage_display = buildConversationUsageModel({ ...completed.session, messages: messages.items, agent_dag: completed.detail.dag });
-    evidence.expected_task_receipt_tokens = evidence.calls.filter(item => ["planning", "frontend", "backend", "longwork", "join", "aggregation"].includes(item.phase)).length * 114;
+    evidence.expected_task_receipt_tokens = evidence.calls.filter(item => ["planning", "frontend", "backend", "longwork", "join", "coordination", "aggregation"].includes(item.phase)).length * 114;
     assert.equal(evidence.usage_display.combinedTotalTokens, evidence.expected_task_receipt_tokens);
-    const { historicalExecutionUsageSamples, estimateDagCost } = await import("../../../services/control-plane/src/agent-execution-cost.ts");
+    const { historicalExecutionUsageSamples, estimateDagCost } = await import("../../../services/control-plane/dist/src/agent-execution-cost.js")
+      .catch(() => import("../../../services/control-plane/src/agent-execution-cost.ts"));
     assert.ok(completed.detail.agent_runs.every(run => run.metadata.cost_calibration?.task_type && Number.isFinite(run.metadata.cost_calibration.input_tokens)));
     const allRuns = await json(`${gateway}/api/agent-runs?limit=100`);
     const aggregation = allRuns.items.find(run => run.agent_run_id === completed.detail.aggregation.latest_run_id);

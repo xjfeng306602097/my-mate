@@ -1,12 +1,12 @@
 // Dependency result bundles and reviewer input binding.
 import { getAgentDagGate, getAgentTask, listAgentResults, saveAgentDag, saveAgentResult } from "./agent-orchestration-store.js";
 import { createAgentRun, listAgentRuns, saveAgentRun } from "./agent-runtime-store.js";
-import { listWebSources, rootSessionFor } from "./web-source-store.js";
+import { dependencyWebSources, rootSessionFor } from "./web-source-store.js";
 import { getSession } from "./session-store.js";
 import { runJsonStorageTransaction } from "./storage-backend.js";
 import type { AgentArtifactReference, AgentDagNode, AgentDagRecord, AgentDependencyResult, AgentDependencyResultBinding, AgentDependencyResultBundle, AgentDependencyTruncation, AgentResultRecord, AgentTaskRecord } from "./types.js";
 import { isPlainObject, nowIso } from "./utils.js";
-import { isAuthorizedAgentReviewTarget } from "./agent-dependency-result-reader.js";
+import { dependencyWorkspaceReceipts, isAuthorizedAgentReviewTarget } from "./agent-dependency-result-reader.js";
 import { dependencyResultContentDigest, dependencyResultFieldDigest, dependencyResultDigest, dependencySummaryDuplicatePath, dependencyTextPaths, validateDependencyResultBinding } from "./dependency-result-content.js";
 import { isConsumableAgentResult, partialResultPolicy } from "./agent-result-contract.js";
 import { activeLeaseFence } from "./agent-dag-runtime-shared.js";
@@ -228,7 +228,9 @@ export function bindReviewerResults(dag: AgentDagRecord, node: AgentDagNode, rev
   return selected;
 }
 
-export function reviewerEvidenceBundle(dag: AgentDagRecord, node: AgentDagNode, selections: ReviewerInputSelection[]): Record<string, unknown> {
+export function reviewerEvidenceBundle(dag: AgentDagRecord, node: AgentDagNode, selections: ReviewerInputSelection[],
+  projectTargets: (bundle: AgentDependencyResultBundle) => unknown = limitDependencyResultBundle,
+): Record<string, unknown> {
   const reviewTargets: AgentDependencyResultBundle = {
     schema_version: 1,
     dag_id: dag.dag_id,
@@ -255,11 +257,11 @@ export function reviewerEvidenceBundle(dag: AgentDagRecord, node: AgentDagNode, 
           status: result.verification.status,
           control_plane_verified: true,
         },
-        result: { ...typedDependencyResult(result, upstream, task.task_id), state_revision: result.state_revision ?? null },
+        result: { ...typedDependencyResult(result, upstream, task.task_id), ...workspaceReceiptsManifest(dag, node, upstream, result), state_revision: result.state_revision ?? null },
       };
     }),
   };
-  const boundedTargets = limitDependencyResultBundle(reviewTargets);
+  const boundedTargets = projectTargets(reviewTargets);
   const execution = selections.map((selection) => {
     const result = listAgentResults(selection.task_id).find((candidate) => candidate.result_id === selection.result_id)!;
     const sessionId = typeof result.output.session_id === "string" ? result.output.session_id : null;
@@ -291,14 +293,13 @@ export function reviewerEvidenceBundle(dag: AgentDagRecord, node: AgentDagNode, 
   return evidence;
 }
 
+function workspaceReceiptsManifest(dag: AgentDagRecord, node: AgentDagNode, producer: AgentDagNode, result: AgentResultRecord): Pick<AgentDependencyResult, "workspace_receipts_manifest"> {
+  const receipts = dependencyWorkspaceReceipts(dag, getAgentTask(dag.workspace_id, node.task_id), producer, result);
+  return receipts.length ? { workspace_receipts_manifest: { content_digest: dependencyResultFieldDigest(receipts), receipt_count: receipts.length } } : {};
+}
+
 export function typedDependencyResult(result: AgentResultRecord, node: AgentDagNode, taskId: string, sourceRootSessionId?: string): AgentDependencyResult {
   const typedOutput = result.typed_output ?? result.output;
-  const sourceRefs = (Array.isArray(result.evidence_refs) ? result.evidence_refs : []).filter((ref): ref is string => typeof ref === "string" && ref.startsWith("web-source:"));
-  const sourceRecords = sourceRefs.flatMap((ref) => {
-    const source = ref.slice("web-source:".length);
-    if (!sourceRootSessionId) return [];
-    return listWebSources(sourceRootSessionId).filter((item) => item.source_id === source).map((item) => ({ label: item.label, source_id: item.source_id, kind: item.kind, url: item.url, title: item.title, retrieved_at: item.retrieved_at, usability: item.usability }));
-  }).slice(0, 30);
   return {
     schema_version: result.schema_version === 1 ? 1 : 0,
     producer_node_id: result.producer_node_id ?? node.node_id,
@@ -313,7 +314,7 @@ export function typedDependencyResult(result: AgentResultRecord, node: AgentDagN
     typed_output: typedOutput,
     artifact_refs: result.artifact_refs as AgentArtifactReference[],
     evidence_refs: Array.isArray(result.evidence_refs) ? result.evidence_refs.filter((ref): ref is string => typeof ref === "string") : [],
-    sources: sourceRecords,
+    sources: dependencyWebSources(sourceRootSessionId, result.evidence_refs),
     generated_at: result.generated_at ?? result.created_at,
   };
 }
@@ -477,7 +478,28 @@ export function capDependencyResultBundle(
     field.container.artifact_refs = [];
     field.container.artifact_refs_manifest = field.manifest;
   }
-  if (jsonByteLength(bundle) > MAX_DEPENDENCY_RESULT_BUNDLE_BYTES) inputBudgetExceeded();
+  // Citation metadata is also pageable. Keep the full list inline when it fits.
+  if (jsonByteLength(bundle) > MAX_DEPENDENCY_RESULT_BUNDLE_BYTES) {
+    for (const { result } of bundle.dependencies) {
+      if (jsonByteLength(bundle) <= MAX_DEPENDENCY_RESULT_BUNDLE_BYTES) break;
+      if (!result || !("sources" in result) || !result.sources?.length || !result.result_id) continue;
+      const contentDigest = dependencyResultFieldDigest(result.sources);
+      const manifest = {
+        schema_version: 1 as const,
+        truncated: true as const,
+        original_bytes: jsonByteLength(result.sources),
+        source_count: result.sources.length,
+        content_digest: contentDigest,
+        content_ref: `agent-dependency-result:${encodeURIComponent(result.result_id)}/sources?digest=${encodeURIComponent(contentDigest)}`,
+      };
+      if (jsonByteLength(manifest) >= manifest.original_bytes) continue;
+      result.sources = [];
+      result.sources_manifest = manifest;
+    }
+  }
+  // A wide join's minimal reference list can exceed the inline target. Keep
+  // its pins and let the normal model context budget bound the actual prompt.
+  if (bundle.input_mode !== "manifest" && jsonByteLength(bundle) > MAX_DEPENDENCY_RESULT_BUNDLE_BYTES) inputBudgetExceeded();
   return bundle;
 }
 
@@ -585,6 +607,7 @@ export function unboundedDependencyResultBundle(dag: AgentDagRecord, node: Agent
         } : null,
         result: result ? {
           ...typedDependencyResult(result, dependency || ({ node_id: dependencyId } as AgentDagNode), task?.task_id || result.task_id, sourceRootSessionId),
+          ...(dependency ? workspaceReceiptsManifest(dag, node, dependency, result) : {}),
           state_revision: result.state_revision ?? null,
         } : dependency?.kind === "human_gate" && dependency.metadata.gate_status
           ? { status: dependency.status, typed_output: { gate_id: dependency.metadata.gate_id, gate_status: dependency.metadata.gate_status, response: dependency.metadata.gate_response || {} }, artifact_refs: [], evidence_refs: [`agent-dag-gate:${dependency.metadata.gate_id}`] }
@@ -600,6 +623,32 @@ export function unboundedDependencyResultBundle(dag: AgentDagRecord, node: Agent
 
 export function dependencyResultBundle(dag: AgentDagRecord, node: AgentDagNode): AgentDependencyResultBundle {
   return limitDependencyResultBundle(unboundedDependencyResultBundle(dag, node));
+}
+
+/** Prompt projection of validated full results for a harness without a reader. */
+export function projectNativeDependencyResults(bundle: AgentDependencyResultBundle) {
+  const projection = {
+    dag_id: bundle.dag_id,
+    state_revision: bundle.state_revision,
+    dependencies: bundle.dependencies.map(dependency => {
+      const { node_id, node_name, node_status, result } = dependency;
+      const verification = "verification" in dependency ? dependency.verification : undefined;
+      if (!result || !("content_digest" in result)) return { node_id, node_name, node_status, result };
+      const { result_id, status, summary, typed_output, content_digest, result_digest, sources, evidence_refs, artifact_refs } = result;
+      const duplicate = dependencySummaryDuplicatePath(summary, typed_output);
+      return { node_id, node_name, node_status, ...(verification ? { verification } : {}), result: {
+        result_id, status, result_digest, content_digest,
+        ...(duplicate?.length ? { summary_path: duplicate } : { summary }), typed_output,
+        ...(sources?.length ? { sources } : {}),
+        ...(evidence_refs.length ? { evidence_refs } : {}),
+        ...(artifact_refs.length ? { artifact_refs } : {}),
+      } };
+    }),
+  };
+  if (jsonByteLength(projection) > MAX_DEPENDENCY_RESULT_BUNDLE_BYTES) {
+    throw Object.assign(new Error("Complete pinned results exceed the 32 KiB native handoff budget. Route this step to an Agent with the scoped dependency reader."), { code: "agent_native_dependency_budget_exceeded" });
+  }
+  return projection;
 }
 
 export function dependencyManifestField(

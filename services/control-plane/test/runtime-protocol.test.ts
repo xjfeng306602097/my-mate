@@ -87,6 +87,11 @@ test("Worker process exports execution spans under the dispatched W3C parent wit
   }
 });
 
+test("DSH Worker dispatch requires its published binding even for an explicitly requested executor", () => {
+  const envelope = buildEnvelope({ agent_runtime: "deepseek-harness", allowed_tools: [], allowed_skills: [], input_payload: {} });
+  assert.throws(() => buildRuntimeWorkerJob(envelope), { code: "agent_model_route_changed" });
+});
+
 function buildEnvelope(overrides: Partial<DispatchEnvelope> = {}): DispatchEnvelope {
   return {
     run_id: "run-runtime-001",

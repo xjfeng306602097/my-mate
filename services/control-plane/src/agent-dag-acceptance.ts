@@ -25,6 +25,19 @@ export function dagCompletionIssues(dag: AgentDagRecord): string[] {
       issues.push(`${node.name} has no persisted AgentResult.`);
       continue;
     }
+    if (dag.research_acceptance && latestResult.verification.status === "verified" &&
+      (latestResult.status === "completed" || partialAccepted && latestResult.status === "partial")) {
+      const refs = new Set(latestResult.evidence_refs);
+      const receipts = conversationActionsAcross(nodeExecutionSessionIds(dag, node))
+        .filter(action => action.workspace_id === dag.workspace_id && refs.has(action.action_id) && action.status === "succeeded")
+        .map(action => ({ tool_name: action.tool_name, is_error: false, content: action.result || {} }));
+      const acceptance = assessResearchAcceptance(dag.research_acceptance, `${node.name}\n${node.objective}`, latestResult.summary, receipts);
+      for (const criterion of acceptance.criteria) {
+        const keys = researchEvidence.get(criterion.scope) || new Set<string>();
+        for (const key of criterion.evidence_keys) keys.add(key);
+        researchEvidence.set(criterion.scope, keys);
+      }
+    }
     if (partialAccepted && latestResult.status === "partial") {
       allArtifacts.push(...latestResult.artifact_refs);
       continue;
@@ -59,18 +72,6 @@ export function dagCompletionIssues(dag: AgentDagRecord): string[] {
     if (completionEvidence && typeof completionEvidence === "object" && !Array.isArray(completionEvidence)) {
       if ((completionEvidence as Record<string, unknown>).satisfied !== true) {
         issues.push(`${node.name} has an unsatisfied completion contract.`);
-      }
-    }
-    if (dag.research_acceptance && result.status === "completed" && result.verification.status === "verified") {
-      const refs = new Set(result.evidence_refs);
-      const receipts = conversationActionsAcross(nodeExecutionSessionIds(dag, node))
-        .filter(action => refs.has(action.action_id) && action.status === "succeeded")
-        .map(action => ({ tool_name: action.tool_name, is_error: false, content: action.result || {} }));
-      const acceptance = assessResearchAcceptance(dag.research_acceptance, `${node.name}\n${node.objective}`, result.summary, receipts);
-      for (const criterion of acceptance.criteria) {
-        const keys = researchEvidence.get(criterion.scope) || new Set<string>();
-        for (const key of criterion.evidence_keys) keys.add(key);
-        researchEvidence.set(criterion.scope, keys);
       }
     }
     if (node.reviewer_node_id && result.verification.status !== "verified") issues.push(`${node.name} has not been accepted by its Reviewer.`);

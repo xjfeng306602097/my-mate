@@ -1,4 +1,5 @@
 import type { AgentDagRecord } from "./types.js";
+import { hasActionableWaitingHumanWakeup } from "./agent-dag-gates.js";
 
 export interface AgentDagSupervisorSummary {
   scanned: number;
@@ -16,6 +17,7 @@ export interface AgentDagSupervisorOptions {
   recoverInterrupted: () => AgentDagRecord[];
   run: (input: { workspaceId: string; dagId: string }) => Promise<unknown>;
   shouldExecute?: (dag: AgentDagRecord) => boolean;
+  canResumeWaitingHuman?: (dag: AgentDagRecord) => boolean;
   needsReconciliation?: (dag: AgentDagRecord) => boolean;
   maxReconciliationChecksPerTick?: number;
   recoveryIntervalMs?: number;
@@ -68,8 +70,15 @@ export class AgentDagSupervisor {
         this.options.onError?.(error, { workspaceId: "*", dagId: "*" });
       }
       const dags = this.options.listDags();
-      const executable = new Set(dags.filter(dag => (dag.status === "ready" || dag.status === "running")
-        && this.options.shouldExecute?.(dag) !== false).map(dag => executionKey({ workspaceId: dag.workspace_id, dagId: dag.dag_id })));
+      const canResumeWaitingHuman = this.options.canResumeWaitingHuman ?? ((dag: AgentDagRecord) => (
+        Array.isArray(dag.nodes) && dag.nodes.length > 0 &&
+        hasActionableWaitingHumanWakeup(dag, undefined, { autoResumeOnly: true })
+      ));
+      const executable = new Set(dags.filter((dag) => (
+        dag.status === "ready" ||
+        dag.status === "running" ||
+        (dag.status === "waiting_human" && canResumeWaitingHuman(dag) === true)
+      ) && this.options.shouldExecute?.(dag) !== false).map(dag => executionKey({ workspaceId: dag.workspace_id, dagId: dag.dag_id })));
       for (const key of this.pendingExecutions) if (!executable.has(key)) this.pendingExecutions.delete(key);
       for (const key of executable) if (!this.inFlight.has(key)) this.pendingExecutions.add(key);
       const configuredLimit = this.options.maxConcurrentExecutions ?? 4;
@@ -93,7 +102,7 @@ export class AgentDagSupervisor {
         started: [],
         executed: [],
         already_in_flight: [],
-        waiting_human: dags.filter((dag) => dag.status === "waiting_human").map((dag) => dag.dag_id),
+        waiting_human: dags.filter((dag) => dag.status === "waiting_human" && !executable.has(executionKey({ workspaceId: dag.workspace_id, dagId: dag.dag_id }))).map((dag) => dag.dag_id),
         recovered: recovered.map((dag) => dag.dag_id),
         queued: [],
       };

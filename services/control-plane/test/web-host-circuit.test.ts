@@ -133,3 +133,14 @@ test("Web host circuit is shared live within one Agent DAG only", async () => {
     assert.equal(requests.filter((url) => url.includes("bad.example.com")).length, 3);
   });
 });
+
+test("an origin transport failure preserves separately published URLs on the same host", async () => {
+  await withWeb(url => url.startsWith("http:") ? new WebNetworkError("web_request_failed", "connection reset") : 200, async ({ requests, read }) => {
+    const first = childSession("published-links");
+    const sibling = childSession("published-links");
+    assert.equal((await read("directory", "http://publisher.example.com/index", first)).content.code, "web_request_failed");
+    assert.equal((await read("sibling", "http://publisher.example.com/another", sibling)).content.code, "web_host_circuit_open");
+    assert.equal((await read("bulletin", "https://publisher.example.com/bulletin", sibling)).is_error, false);
+    assert.equal(requests.length, 2);
+  });
+});

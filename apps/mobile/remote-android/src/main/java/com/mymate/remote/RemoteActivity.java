@@ -33,6 +33,8 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import org.json.JSONTokener;
+import org.json.JSONObject;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -42,6 +44,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public final class RemoteActivity extends Activity {
+    static final String CONNECTION_PREFERENCES = "remote_pc";
+    static final String CONNECTION_MODE = "connection_mode";
+    static final String HTTPS_PAIRING_PAGE = "https_pairing_page";
     private static final int BACKGROUND = Color.rgb(245, 247, 244);
     private static final int GREEN = Color.rgb(35, 100, 72);
     private static final int SAVE_ARTIFACT = 31;
@@ -58,7 +63,7 @@ public final class RemoteActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        preferences = getSharedPreferences("remote_pc", MODE_PRIVATE);
+        preferences = getSharedPreferences(CONNECTION_PREFERENCES, MODE_PRIVATE);
         origin = preferences.getString("origin", "");
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         root = new LinearLayout(this);
@@ -73,6 +78,23 @@ public final class RemoteActivity extends Activity {
                 view.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, keyboard.bottom));
                 return insets;
             });
+        }
+        String pairing = getIntent().getStringExtra(HTTPS_PAIRING_PAGE);
+        getIntent().removeExtra(HTTPS_PAIRING_PAGE);
+        if (pairing != null) {
+            try {
+                String page = ConnectionAddress.httpsPairingPage(pairing);
+                String next = "https://" + URI.create(page).getRawAuthority();
+                boolean changed = !origin.isEmpty() && !origin.equals(next);
+                origin = next;
+                preferences.edit().putString("origin", next).putString(CONNECTION_MODE, "manual").remove("last_page").apply();
+                if (changed) CookieManager.getInstance().removeAllCookies(removed -> {
+                    CookieManager.getInstance().flush();
+                    if (!isFinishing() && !isDestroyed()) openChat(page);
+                });
+                else openChat(page);
+                return;
+            } catch (IllegalArgumentException error) { toast(error.getMessage()); }
         }
         if (origin.isEmpty()) showConnectionForm();
         else {
@@ -102,17 +124,17 @@ public final class RemoteActivity extends Activity {
         scroll.addView(form); root.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
         TextView brand = text("my mate", 28); brand.setTextColor(GREEN); form.addView(brand);
         TextView title = text("连接你的电脑", 26); title.setPadding(0, dp(30), 0, dp(14)); form.addView(title);
-        TextView hint = text("打开电脑上的 My Mate，在 Settings → Phone access 开启手机访问，填入面板中的 HTTPS 地址。", 16); hint.setLineSpacing(dp(4), 1); form.addView(hint);
+        TextView hint = text("从电脑端的「设置 → 手机访问」复制 HTTPS 地址。", 16); hint.setLineSpacing(dp(4), 1); form.addView(hint);
         TextView label = text("电脑地址", 14); label.setPadding(0, dp(28), 0, dp(8)); form.addView(label);
         EditText address = new EditText(this); address.setSingleLine(true); address.setTextSize(16); address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        address.setHint("https://my-pc.example.ts.net"); address.setText(origin); address.setContentDescription("电脑 HTTPS 地址"); form.addView(address, new LinearLayout.LayoutParams(-1, dp(56)));
+        address.setHint("https://phone.example.com"); address.setText(origin); address.setContentDescription("电脑 HTTPS 地址"); form.addView(address, new LinearLayout.LayoutParams(-1, dp(56)));
         TextView error = text("", 14); error.setTextColor(Color.rgb(157, 63, 44)); form.addView(error);
         Button connect = button("连接电脑", () -> {
             try {
                 String next = ConnectionAddress.normalize(address.getText().toString(), BuildConfig.DEBUG);
                 boolean changed = !origin.isEmpty() && !origin.equals(next);
                 destroyWebView(); origin = next;
-                preferences.edit().putString("origin", next).apply();
+                preferences.edit().putString("origin", next).putString(CONNECTION_MODE, "manual").apply();
                 if (changed) {
                     preferences.edit().remove("last_page").apply();
                     CookieManager.getInstance().removeAllCookies(removed -> { CookieManager.getInstance().flush(); openChat(origin + "/"); });
@@ -120,16 +142,23 @@ public final class RemoteActivity extends Activity {
             } catch (IllegalArgumentException invalid) { error.setText(invalid.getMessage()); }
         });
         LinearLayout.LayoutParams connectLayout = new LinearLayout.LayoutParams(-1, dp(56)); connectLayout.topMargin = dp(18); form.addView(connect, connectLayout);
-        TextView detail = text("首次连接需要输入电脑生成的配对码。\n\n手机和电脑不需要使用同一个 Wi-Fi；远程使用时，两端需要连接同一个 Tailscale 私网。", 14);
+        TextView detail = text("首次连接可扫描电脑端的二维码，也可以输入地址和一次性配对码。公网 HTTPS 地址可以使用移动数据连接。", 14);
         detail.setPadding(0, dp(22), 0, 0); detail.setLineSpacing(dp(4), 1); form.addView(detail);
         form.addView(button("查看连接步骤", this::showHelp));
+        form.addView(button("使用二维码配对", this::openQrPairing));
         TextView version = text("测试版 " + BuildConfig.VERSION_NAME, 12); version.setPadding(0, dp(18), 0, 0); form.addView(version);
     }
 
     private void showHelp() {
         new AlertDialog.Builder(this).setTitle("连接步骤")
-            .setMessage("1. 电脑和手机安装并开启 Tailscale，加入同一私网。\n\n2. 电脑端 Settings → Phone access，开启访问并配置面板中的 HTTPS 地址。\n\n3. 在这里连接该地址，输入电脑生成的一次性配对码。\n\n电脑需要保持开机并运行 My Mate。模型与工具在电脑上执行；手机锁屏不会取消任务。")
+            .setMessage("在电脑端打开「设置 → 手机访问」。扫描公网 HTTPS 二维码并在电脑上确认；也可以输入 HTTPS 地址和一次性配对码。\n\n如果用的是 Tailscale 私网地址，请让两台设备加入同一私网。电脑需要保持开机并运行 My Mate。")
             .setPositiveButton("知道了", null).show();
+    }
+
+    private void openQrPairing() {
+        preferences.edit().putString(CONNECTION_MODE, "qr").apply();
+        startActivity(new Intent(this, PhoneLinkActivity.class).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP));
+        finish();
     }
 
     private void openChat(String page) {
@@ -138,8 +167,11 @@ public final class RemoteActivity extends Activity {
         TextView host = text(URI.create(origin).getHost(), 12); host.setSingleLine(true); host.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         toolbar.addView(host, new LinearLayout.LayoutParams(0, dp(44), 1)); host.setGravity(android.view.Gravity.CENTER_VERTICAL);
         toolbar.addView(button("连接设置", () -> new AlertDialog.Builder(this).setTitle("连接设置")
-            .setItems(new String[]{"刷新会话", "更换电脑", "连接帮助"}, (dialog, choice) -> {
-                if (choice == 0) reloadChat(); else if (choice == 1) { rememberPage(); destroyWebView(); showConnectionForm(); } else showHelp();
+            .setItems(new String[]{"刷新会话", "更换电脑", "使用二维码配对", "连接帮助"}, (dialog, choice) -> {
+                if (choice == 0) reloadChat();
+                else if (choice == 1) { rememberPage(); destroyWebView(); showConnectionForm(); }
+                else if (choice == 2) openQrPairing();
+                else showHelp();
             }).show()));
         root.addView(toolbar);
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal); progress.setIndeterminate(true); root.addView(progress, new LinearLayout.LayoutParams(-1, dp(2)));
@@ -175,17 +207,17 @@ public final class RemoteActivity extends Activity {
                 if (!pageFailed) rememberPage();
             }
             @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
-                if (view == webView && request.isForMainFrame()) showConnectionError("暂时连不上电脑。请确认电脑和 My Mate 正在运行，两端的 Tailscale 已连接。");
+                if (view == webView && request.isForMainFrame()) showConnectionError("暂时连不上电脑", "请确认 My Mate 正在运行，核对公网隧道或私网连接状态。");
             }
             @Override public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse response) {
-                if (view == webView && request.isForMainFrame()) showConnectionError("电脑拒绝了这个地址。请核对 Desktop 的 Phone access 地址配置。");
+                if (view == webView && request.isForMainFrame()) showConnectionError("电脑拒绝了连接", "请核对电脑端「手机访问」里保存的 HTTPS 地址。");
             }
             @Override public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
                 handler.cancel();
-                if (view == webView) showConnectionError("HTTPS 证书校验失败。请核对电脑地址和证书，不要使用不安全连接。");
+                if (view == webView) showConnectionError("无法验证电脑身份", "HTTPS 证书校验失败。请核对电脑地址和证书。");
             }
             @Override public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
-                if (view == webView) { content.removeView(view); view.destroy(); webView = null; showConnectionError("会话页面已暂停，请重新连接。电脑上的任务不受影响。"); }
+                if (view == webView) { content.removeView(view); view.destroy(); webView = null; showConnectionError("会话页面已暂停", "重新连接后可以继续查看电脑上的任务。"); }
                 return true;
             }
         });
@@ -193,11 +225,11 @@ public final class RemoteActivity extends Activity {
         content.addView(webView, new FrameLayout.LayoutParams(-1, -1)); webView.loadUrl(ConnectionAddress.appPage(origin, page) ? page : origin + "/");
     }
 
-    private void showConnectionError(String message) {
+    private void showConnectionError(String title, String message) {
         pageFailed = true;
         progress.setVisibility(View.GONE); if (webView != null) webView.setVisibility(View.GONE);
         LinearLayout error = new LinearLayout(this); error.setTag("connection_error"); error.setOrientation(LinearLayout.VERTICAL); error.setPadding(dp(24), dp(32), dp(24), dp(24));
-        error.addView(text("等待电脑上线", 24)); TextView detail = text(message, 16); detail.setPadding(0, dp(18), 0, dp(18)); error.addView(detail);
+        error.addView(text(title, 24)); TextView detail = text(message, 16); detail.setPadding(0, dp(18), 0, dp(18)); error.addView(detail);
         error.addView(button("重新连接", this::reloadChat)); error.addView(button("修改电脑地址", () -> { destroyWebView(); showConnectionForm(); }));
         View previous = content.findViewWithTag("connection_error"); if (previous != null) content.removeView(previous); content.addView(error);
     }
@@ -208,7 +240,8 @@ public final class RemoteActivity extends Activity {
         } else openChat(savedPage());
     }
     private void rememberPage() {
-        if (webView != null && ConnectionAddress.appPage(origin, webView.getUrl())) preferences.edit().putString("last_page", webView.getUrl()).apply();
+        String page = webView == null ? null : webView.getUrl();
+        if (page != null && !page.contains("#mymate-pair-") && ConnectionAddress.appPage(origin, page)) preferences.edit().putString("last_page", page).apply();
     }
     private void destroyWebView() {
         if (webView != null) {
@@ -220,7 +253,27 @@ public final class RemoteActivity extends Activity {
     private void startDownload(String url, String disposition, String mime) {
         if (!ConnectionAddress.artifact(origin, url)) { toast("仅允许下载当前电脑会话的产物。"); return; }
         if (pendingDownload != null) { toast("请先完成当前文件的保存。"); return; }
-        String name = URLUtil.guessFileName(url, disposition, mime).replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_");
+        WebView source = webView;
+        if (source == null) return;
+        String fallback = URLUtil.guessFileName(url, disposition, mime);
+        // Some Android WebViews omit metadata when they delegate the download.
+        // Read the matching link's name from the current, trusted page instead.
+        source.evaluateJavascript("(() => Array.from(document.querySelectorAll('a[download]')).find(link => link.href === "
+            + JSONObject.quote(url) + ")?.download || '')()", result -> {
+                if (source != webView || isFinishing() || !ConnectionAddress.artifact(origin, url)) return;
+                String name = fallback;
+                try {
+                    Object value = result == null ? null : new JSONTokener(result).nextValue();
+                    if (value instanceof String && !((String) value).trim().isEmpty()) name = (String) value;
+                } catch (org.json.JSONException ignored) {}
+                chooseDownloadDestination(url, name, mime);
+            });
+    }
+
+    private void chooseDownloadDestination(String url, String suggestedName, String mime) {
+        if (pendingDownload != null) { toast("请先完成当前文件的保存。"); return; }
+        String name = suggestedName.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "my-mate-output";
         pendingDownload = new Download(origin, url, CookieManager.getInstance().getCookie(url));
         Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(mime == null ? "application/octet-stream" : mime).putExtra(Intent.EXTRA_TITLE, name);
         try { startActivityForResult(picker, SAVE_ARTIFACT); }

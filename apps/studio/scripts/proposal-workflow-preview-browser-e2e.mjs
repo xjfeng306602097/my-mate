@@ -11,7 +11,7 @@ const port = Number(option("--port", "9223"));
 const output = path.resolve("output/proposal-workflow-preview", new Date().toISOString().replaceAll(":", "-"));
 await mkdir(output, { recursive: true });
 const browser = spawn("C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe", [
-  "--remote-debugging-port=" + port, "--headless=new", "--disable-gpu", "--window-size=1540,1000",
+  "--lang=en-US", "--accept-lang=en-US", "--remote-debugging-port=" + port, "--headless=new", "--disable-gpu", "--window-size=1540,1000",
   "--user-data-dir=" + path.join(output, "edge"), "about:blank",
 ], { stdio: "ignore", windowsHide: true });
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));

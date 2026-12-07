@@ -1,4 +1,5 @@
 import path from "node:path";
+import { existsSync } from "node:fs";
 import { EVENTS_DIR } from "./config.js";
 import { getJsonStorageBackend } from "./storage-backend.js";
 import { markObservabilityRunDirty } from "./observability-index-dirty.js";
@@ -8,7 +9,12 @@ import { validateEvent } from "./validators.js";
 import { listPrimaryRunEvents, writePrimaryRunEvent } from "./relational/workflow/legacy-run-primary-store.js";
 
 function runEventsDir(runId: string): string {
-  return path.join(EVENTS_DIR, runId);
+  const legacy = path.join(EVENTS_DIR, runId);
+  if (/^[\w-]+$/u.test(runId)) return legacy;
+  // Existing POSIX directories can contain colons. Keep reading and appending to those records.
+  if (path.basename(runId) === runId && runId !== "." && runId !== ".." &&
+      (process.platform !== "win32" || !/[<>:"|?*]/u.test(runId)) && existsSync(legacy)) return legacy;
+  return path.join(EVENTS_DIR, "_encoded", encodeURIComponent(runId).replaceAll(".", "%2E"));
 }
 
 function eventPath(runId: string, eventId: string): string {

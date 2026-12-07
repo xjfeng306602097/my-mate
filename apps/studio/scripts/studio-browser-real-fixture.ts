@@ -1,4 +1,5 @@
 import http from "node:http";
+import fs from "node:fs";
 import path from "node:path";
 
 type FixtureRequest = { body?: Record<string, unknown>; params: Record<string, string> };
@@ -18,29 +19,30 @@ const { overrideDataDir } = await import("../../../services/control-plane/src/co
 const { createJsonStorageBackend, setJsonStorageBackend } = await import("../../../services/control-plane/src/storage-backend.js");
 const { createApp } = await import("../../../services/control-plane/src/app.js");
 const { ConversationWebSocketHub } = await import("../../../services/control-plane/src/conversation-websocket.js");
-const { getSession } = await import("../../../services/control-plane/src/session-store.js");
-const { listSessionMessages } = await import("../../../services/control-plane/src/session-message-store.js");
+const { createSession, getSession, saveSession } = await import("../../../services/control-plane/src/session-store.js");
+const { createSessionMessage, listSessionMessages } = await import("../../../services/control-plane/src/session-message-store.js");
 const { getLatestTaskCheckpoint } = await import("../../../services/control-plane/src/task-checkpoint-store.js");
 const { upsertProviderConnection, recordProviderConnectionVerification } = await import("../../../services/control-plane/src/provider-connection-store.js");
-const { getAgentDag, saveAgentDag, createAgentDag, addAgentDagTask, listAgentDagGates, listAgentDags } = await import("../../../services/control-plane/src/agent-orchestration-store.js");
-const { upsertAgentDefinition, createAgentBindingSnapshot, listAgentRuns } = await import("../../../services/control-plane/src/agent-runtime-store.js");
+const { getAgentDag, getAgentTask, listAgentDagGates, listAgentDags, saveAgentDag, saveAgentResult, saveAgentTask } = await import("../../../services/control-plane/src/agent-orchestration-store.js");
+const { createAgentRun, upsertAgentDefinition, listAgentRuns, saveAgentRun } = await import("../../../services/control-plane/src/agent-runtime-store.js");
+const { registerWorkspaceBinding } = await import("../../../services/control-plane/src/workspace-binding-store.js");
 const { listAgentDagEvents } = await import("../../../services/control-plane/src/agent-dag-event-store.js");
 const { listAgentResults } = await import("../../../services/control-plane/src/agent-orchestration-store.js");
 
 overrideDataDir(dataDir);
 setJsonStorageBackend(createJsonStorageBackend("file-json"), "legacy_file_json");
 const workspaceId = "default";
+const gateReviewerModel = "fixture-gate-reviewer";
 
 const connection = upsertProviderConnection({
   connection_id: "studio-browser-provider", name: "Studio browser deterministic provider", agent_runtime: "codex", provider: "fixture", protocol: "openai-compatible",
-  base_url: `http://127.0.0.1:${providerPort}/v1`, models: ["fixture-model"], default_model: "fixture-model", api_key: "fixture-key", credential_source: "managed", credential_env: "OPENAI_API_KEY", status: "active", metadata: { e2e: true },
+  base_url: `http://127.0.0.1:${providerPort}/v1`, models: ["fixture-model", gateReviewerModel], default_model: "fixture-model", api_key: "fixture-key", credential_source: "managed", credential_env: "OPENAI_API_KEY", status: "active", metadata: { e2e: true },
 });
 recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "deterministic local E2E fixture", duration_ms: 1, model: "fixture-model" });
+recordProviderConnectionVerification(connection.connection_id, { status: "verified", tested_at: new Date().toISOString(), detail: "deterministic Reviewer fixture", duration_ms: 1, model: gateReviewerModel });
 for (const [agentId, role] of [["default-agent", "orchestrator"], ["studio-browser-main", "orchestrator"], ["studio-browser-worker", "worker"], ["studio-browser-reviewer", "reviewer"]] as const) {
-  upsertAgentDefinition({ agentId, name: agentId, createdBy: "studio-browser-real-fixture", version: { role, model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: "fixture-model", allow_runtime_override: false }, capability_policy: { capability_tags: role === "reviewer" ? ["review"] : [], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] }, tool_policy: { allowed_tools: ["workspace_read_text"], denied_tools: [], max_tool_rounds: 2 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
+  upsertAgentDefinition({ agentId, name: agentId, createdBy: "studio-browser-real-fixture", version: { role, model_policy: { deployment_id: null, provider_connection_id: connection.connection_id, model: role === "reviewer" ? gateReviewerModel : "fixture-model", allow_runtime_override: false }, capability_policy: { capability_tags: role === "reviewer" ? ["review"] : [], allow_delegation: false, input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [] }, tool_policy: { allowed_tools: ["workspace_read_text"], denied_tools: [], max_tool_rounds: 2 }, workspace_policy: { read: true, write: false, allowed_project_ids: [] } } });
 }
-const main = createAgentBindingSnapshot({ agentId: "studio-browser-main" });
-const reviewer = createAgentBindingSnapshot({ agentId: "studio-browser-reviewer" });
 
 function requireSessionId(req: FixtureRequest): string {
   const value = String(req.body?.session_id || "").trim();
@@ -49,14 +51,22 @@ function requireSessionId(req: FixtureRequest): string {
 }
 
 async function seedGate(sessionId: string) {
-  const dag = createAgentDag({ workspaceId, sessionId, idempotencyKey: `studio-browser-gate:${sessionId}`, title: "Human Gate browser journey", objective: "A real stored DAG that holds its Reviewer until the user approves.", orchestratorBinding: main, policy: { max_concurrency: 1, max_total_agent_runs: 8 }, createdBy: "studio-browser-real-fixture" });
-  const gateTask = addAgentDagTask({ dag, name: "Human Gate", objective: "Wait for browser approval.", binding: main, kind: "human_gate", humanGate: { gate_type: "approval", prompt: "Approve this mission before the Reviewer can start.", input_schema: {}, auto_resume: true }, idempotencyKey: `gate-human:${sessionId}` });
-  addAgentDagTask({ dag, name: "Reviewer", objective: "Must remain queued until Human Gate approval.", binding: reviewer, role: "reviewer", kind: "reviewer", dependsOn: [gateTask.node.node_id], idempotencyKey: `gate-reviewer:${sessionId}` });
-  dag.status = "ready"; saveAgentDag(dag);
+  const objective = "A workflow that holds its Reviewer until the user approves.";
+  const dag = await confirmFixtureDag(sessionId, {
+    schema_version: 1, title: "Human Gate browser journey", objective,
+    nodes: [
+      { node_id: "human", name: "Human Gate", kind: "human_gate", objective: "Wait for browser approval.",
+        human_gate: { gate_type: "approval", prompt: "Approve this mission before the Reviewer can start.", input_schema: {}, auto_resume: true, editable_paths: [] } },
+      { node_id: "review", name: "Reviewer", kind: "reviewer", objective: "Stay queued until Human Gate approval.",
+        agent_selector: { agent_id: "studio-browser-reviewer", agent_version: 1, role: "reviewer", capability_tags: ["review"] },
+        depends_on: ["human"], allowed_tools: ["workspace_read_text"] },
+    ],
+    edges: [], state_schema: {}, initial_state: {}, policy: { max_concurrency: 1, max_total_agent_runs: 8 }, metadata: {},
+  }, objective);
   await app.locals.runAgentDag(workspaceId, dag.dag_id);
   const gate = listAgentDagGates(workspaceId, dag.dag_id).find((item) => item.status === "pending");
   if (!gate) throw new Error("AgentDagRunner did not create the Human Gate.");
-  return { dag_id: dag.dag_id, gate_id: gate.gate_id };
+  return { dag_id: dag.dag_id, gate_id: gate.gate_id, reviewer_model: gateReviewerModel };
 }
 
 let providerMode: "success" | "fail" | "followup" = "success";
@@ -68,6 +78,10 @@ async function createConfirmedFixtureDag(sessionId: string, title: string, objec
       { node_id: "end", name: "End", kind: "end", objective: "Close the fixture workflow.", agent_selector: null, depends_on: ["worker"], join_policy: "all", join_quorum: null, condition: null, state_input: {}, state_output: [], human_gate: null, loop: null, retry_policy: { max_attempts: 1, backoff_seconds: 0 }, allowed_tools: [], allowed_skills: [], input_contract: {}, output_contract: {}, acceptance_criteria: [], verification_steps: [], autonomy_mode: "assisted", max_tool_rounds: null, max_runtime_seconds: 60, reviewer_node_id: null, metadata: {} },
     ], edges: [], state_schema: {}, initial_state: {}, policy: { max_parallel_nodes: 1, default_timeout_seconds: 60, budget_policy: {}, approval_policy: {} }, metadata: {}, created_at: new Date().toISOString(),
   };
+  return confirmFixtureDag(sessionId, dagDefinition, objective);
+}
+
+async function confirmFixtureDag(sessionId: string, dagDefinition: Record<string, unknown>, objective: string) {
   const proposalResponse = await fetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(sessionId)}/dag-proposals`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ source_kind: "manual", dag_definition: dagDefinition, inputs: { goal: objective } }) });
   if (!proposalResponse.ok) throw new Error(`Could not create fixture DagProposal: ${await proposalResponse.text()}`);
   const proposal = (await proposalResponse.json()).proposal;
@@ -90,6 +104,59 @@ async function seedCancellable(sessionId: string) {
 }
 
 const app = createApp();
+app.post("/__e2e/seed-partial", async (_req, res, next) => {
+  try {
+  providerMode = "success";
+  const { session_id: sessionId } = createSession({ title: "Partial delivery browser journey", provider_connection_id: connection.connection_id, model: "fixture-model" });
+  const root = path.join(dataDir, sessionId, "workspace");
+  fs.mkdirSync(root, { recursive: true });
+  registerWorkspaceBinding({ workspaceId, sessionId, rootPath: root,
+    desktopInstanceId: "studio-browser", capabilityId: "studio-browser", access: "snapshot-read", scope: "session" });
+  const objective = "Read available inventory files.";
+  createSessionMessage({ session_id: sessionId, role: "user", kind: "text", content: { text: objective } });
+  const { dag_id: dagId } = await confirmFixtureDag(sessionId, {
+    schema_version: 1, title: "Browser partial delivery", objective,
+    nodes: [{ node_id: "inventory", name: "Read missing inventory", kind: "agent_task", objective,
+      agent_selector: { agent_id: "studio-browser-worker", agent_version: 1, role: "worker" }, allowed_tools: ["workspace_read_text"] }],
+    edges: [], state_schema: {}, initial_state: {}, policy: {}, metadata: {},
+  }, objective);
+  const dag = getAgentDag(workspaceId, dagId)!;
+  const node = dag.nodes[0]!;
+  const task = getAgentTask(workspaceId, node.task_id)!;
+  node.metadata.optional_workspace_inputs = ["inventory.csv"];
+  node.status = task.status = "running";
+  saveAgentTask(task);
+  dag.status = "running";
+  saveAgentDag(dag);
+  const run = createAgentRun({ workspaceId, kind: "workflow_node", bindingSnapshot: task.binding_snapshot, workflowRunId: dag.dag_id, nodeRunId: node.node_id, attempt: 1 });
+  run.status = "completed";
+  saveAgentRun(run);
+  const result = saveAgentResult({ task_id: task.task_id, agent_run_id: run.agent_run_id, producer_node_id: node.node_id,
+    status: "partial", summary: "Inventory file is missing", output: {}, artifact_refs: [], evidence_refs: [],
+    verification: { status: "verified", reviewer_agent_run_id: null, evidence: {
+      partial_acceptance: { reason: "approved_optional_workspace_inputs", missing_workspace_inputs: [{ path: "inventory.csv" }] },
+    } }, error_code: null, state_revision: 1 });
+  node.metadata.completed_result_id = result.result_id;
+  node.status = task.status = "completed";
+  saveAgentTask(task);
+  dag.status = "completed";
+  saveAgentDag(dag);
+  const session = getSession(sessionId)!;
+  session.status = "running";
+  saveSession(session);
+  session.status = "completed";
+  Object.assign(session.metadata, { latest_agent_dag_id: dag.dag_id, latest_agent_dag_status: "completed",
+    agent_dag_delivery: { dag_id: dag.dag_id, status: "partial", partial_accepted: true, state_revision: dag.state_revision } });
+  saveSession(session);
+  res.status(201).json({ session_id: session.session_id, dag_id: dag.dag_id });
+  } catch (error) { next(error); }
+});
+app.post("/__e2e/supply-partial/:sessionId", (req, res) => {
+  const session = getSession(req.params.sessionId);
+  if (!session || session.title !== "Partial delivery browser journey") return res.sendStatus(404);
+  fs.writeFileSync(path.join(dataDir, session.session_id, "workspace", "inventory.csv"), "sku,quantity\nA,12\n");
+  return res.json({ ok: true });
+});
 app.post("/__e2e/seed-history", async (req, res) => {
   try {
     const dag = await createConfirmedFixtureDag(requireSessionId(req), "Historical browser workflow", "Produce an isolated completed workflow for history inspection.");
@@ -130,7 +197,9 @@ app.post("/__e2e/seed-business-loop", async (req, res) => {
     const confirmed = await fetch(`http://127.0.0.1:${port}/api/sessions/${sessionId}/dag-proposals/${proposal.proposal_id}/confirm`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ confirmed_by: "isolated-e2e-fixture", start: false }) });
     if (!confirmed.ok) throw new Error(await confirmed.text());
     const { agent_dag: dag } = await confirmed.json();
-    await app.locals.runAgentDag(workspaceId, dag.dag_id);
+    void app.locals.runAgentDag(workspaceId, dag.dag_id).catch((error: unknown) => {
+      console.error("Business journey execution failed:", error);
+    });
     res.status(201).json({ dag_id: dag.dag_id, proposal_id: proposal.proposal_id });
   } catch (error) { res.status(400).json({ message: String(error) }); }
 });
@@ -143,6 +212,15 @@ app.get("/__e2e/business-loop/:dagId", (req, res) => {
 });
 app.get("/__e2e/identity", (_req, res) => res.json({ pid: process.pid, data_dir: dataDir, fixture: "studio-browser-real" }));
 app.post("/__e2e/seed-gate", async (req, res) => { try { res.status(201).json(await seedGate(requireSessionId(req))); } catch (error) { res.status(400).json({ message: String(error) }); } });
+app.post("/__e2e/seed-phone-approval", async (_req, res, next) => {
+  try {
+    const session = createSession({ title: "Phone approval journey", provider_connection_id: connection.connection_id, model: "fixture-model" });
+    createSessionMessage({ session_id: session.session_id, role: "user", kind: "text", content: { text: "Review the simulated release after I approve." } });
+    providerMode = "success";
+    const gate = await seedGate(session.session_id);
+    res.status(201).json({ ...gate, session_id: session.session_id });
+  } catch (error) { next(error); }
+});
 app.post("/__e2e/seed-failed", async (req, res) => { try { res.status(201).json(await seedFailed(requireSessionId(req))); } catch (error) { res.status(400).json({ message: String(error) }); } });
 app.post("/__e2e/seed-cancellable", async (req, res) => { try { res.status(201).json(await seedCancellable(requireSessionId(req))); } catch (error) { res.status(400).json({ message: String(error) }); } });
 app.post("/__e2e/allow-recovery", (_req, res) => { providerMode = "success"; res.json({ ok: true }); });
@@ -165,6 +243,11 @@ const provider = http.createServer((req, res) => {
     const body = raw ? JSON.parse(raw) : {};
     const call = { at: new Date().toISOString(), stream: body.stream === true, model: String(body.model || ""), mode: providerMode, completed: false, aborted: false };
     providerCalls.push(call);
+    if (providerMode === "fail" && raw.includes("Complete a recoverable browser task.")) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Deterministic worker failure until UI retry." } }));
+      return;
+    }
     if (providerMode === "followup" && body.stream === true) {
       const text = "Air molecules scatter blue sunlight more strongly than red sunlight. ".repeat(12) + "FOLLOWUP_FINAL_DELIVERY";
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
@@ -208,12 +291,10 @@ const provider = http.createServer((req, res) => {
     const content = businessNode ? businessNode === "REVIEW"
       ? JSON.stringify({ approved: !revisionTarget, revision_node_ids: revisionTarget ? [revisionTarget] : [], findings: revisionTarget ? [`Revise ${revisionTarget} using the human feedback and current evidence.`] : [] })
       : `${businessNode} work completed with persisted results.`
-      : providerMode === "fail"
-      ? JSON.stringify({ status: "failed", summary: "Deterministic worker failure until UI retry." })
       : /reviewer|review/i.test(raw)
       ? JSON.stringify({ verdict: "accepted", summary: "Deterministic Reviewer accepted the completed evidence.", criteria: [], issues: [], required_revisions: [] })
       : "Deterministic fixture task completed.";
-    const payload = { model: "fixture-model", choices: [{ message: { role: "assistant", content }, delta: { content }, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20 } };
+    const payload = { model: call.model, choices: [{ message: { role: "assistant", content }, delta: { content }, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 20 } };
     if (body.stream === true) { res.writeHead(200, { "content-type": "text/event-stream" }); res.end(`data: ${JSON.stringify(payload)}\n\ndata: [DONE]\n\n`); }
     else { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify(payload)); }
   });

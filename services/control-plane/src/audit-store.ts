@@ -32,6 +32,15 @@ function readWorkspaceAuditEvents(workspaceId: string): SecurityAuditEvent[] {
     .map((file) => storage.readJson<SecurityAuditEvent>(file));
 }
 
+function readRecentWorkspaceAuditEvents(workspaceId: string, limit = 20): SecurityAuditEvent[] {
+  const relational = listPrimaryAuditEvents({ workspaceId, limit });
+  if (relational !== undefined) return relational;
+  const storage = getJsonStorageBackend();
+  return storage
+    .listJsonFilesPage(workspaceAuditDir(workspaceId), { limit, descending: true })
+    .map((file) => storage.readJson<SecurityAuditEvent>(file));
+}
+
 function chainHead(events: readonly SecurityAuditEvent[]): SecurityAuditEvent | null {
   const referenced = new Set(events.map((event) => event.previous_hash).filter(Boolean));
   return [...events]
@@ -61,12 +70,37 @@ export function listAuditEvents(input: {
     limit,
   });
   if (relational !== undefined) return relational;
-  return readWorkspaceAuditEvents(workspaceId)
-    .filter((event) => !input.principalId || event.principal_id === input.principalId)
-    .filter((event) => !input.action || event.action === input.action)
-    .filter((event) => !input.resourceType || event.resource_type === input.resourceType)
-    .filter((event) => !input.outcome || event.outcome === input.outcome)
-    .filter((event) => !input.since || event.created_at >= input.since)
+  const storage = getJsonStorageBackend();
+  const dir = workspaceAuditDir(workspaceId);
+  const hasFilters = Boolean(input.principalId || input.action || input.resourceType || input.outcome || input.since);
+  const pageSize = hasFilters ? Math.max(limit * 4, 200) : limit;
+  const matched: SecurityAuditEvent[] = [];
+  let afterName = "";
+  while (matched.length < limit) {
+    const files = storage.listJsonFilesPage(dir, {
+      afterName: afterName || undefined,
+      limit: pageSize,
+      descending: true,
+    });
+    if (!files.length) break;
+    let passedSinceCutoff = false;
+    for (const file of files) {
+      const event = storage.readJson<SecurityAuditEvent>(file);
+      if (input.since && event.created_at < input.since) {
+        passedSinceCutoff = true;
+        break;
+      }
+      if (input.principalId && event.principal_id !== input.principalId) continue;
+      if (input.action && event.action !== input.action) continue;
+      if (input.resourceType && event.resource_type !== input.resourceType) continue;
+      if (input.outcome && event.outcome !== input.outcome) continue;
+      matched.push(event);
+      if (matched.length >= limit) break;
+    }
+    if (passedSinceCutoff || files.length < pageSize) break;
+    afterName = path.basename(files[files.length - 1]!);
+  }
+  return matched
     .sort((left, right) => right.created_at.localeCompare(left.created_at) || right.audit_id.localeCompare(left.audit_id))
     .slice(0, limit);
 }
@@ -88,7 +122,7 @@ export function appendAuditEvent(input: {
   metadata?: SecurityAuditEvent["metadata"];
 }): SecurityAuditEvent {
   const workspaceId = input.context?.selected_workspace.workspace_id || input.workspaceId || "default";
-  const previous = chainHead(readWorkspaceAuditEvents(workspaceId));
+  const previous = chainHead(readRecentWorkspaceAuditEvents(workspaceId, 20));
   const withoutHash: Omit<SecurityAuditEvent, "hash"> = {
     schema_version: 1,
     audit_id: `audit_${randomUUID()}`,

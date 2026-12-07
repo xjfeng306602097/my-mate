@@ -1,0 +1,249 @@
+/* Studio Coding Toolbar (Workspace Terminal toggle + Git Worktree controls & badge) */
+.studio-coding-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border-subtle, #efeff2);
+  border-radius: var(--radius-panel, 14px);
+  background: var(--color-surface-sunken, #fafafa);
+  color: var(--color-text, #18181b);
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 12.5px;
+}
+
+.task-start-composer .studio-coding-strip {
+  margin-bottom: 8px;
+}
+
+.studio-coding-strip-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--color-border, #e6e6ea);
+  flex: 0 0 auto;
+}
+
+.studio-coding-worktree-slot {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.studio-coding-terminal-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 4px 11px;
+  border: 1px solid var(--color-border, #e6e6ea);
+  border-radius: 999px;
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #18181b);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.studio-coding-terminal-btn:hover:not(:disabled) {
+  background: var(--color-surface-muted, #f4f4f5);
+  border-color: var(--color-border, #d4d4d8);
+}
+
+.studio-coding-terminal-btn:focus-visible {
+  border-color: #b9ccff;
+  outline: 3px solid rgb(47 107 255 / 14%);
+  outline-offset: 0;
+}
+
+.studio-coding-strip button.studio-coding-terminal-btn.is-active,
+.studio-coding-strip button.studio-coding-terminal-btn[aria-pressed="true"] {
+  border-color: var(--color-ink, #18181b) !important;
+  background: var(--color-ink, #18181b) !important;
+  color: #ffffff !important;
+}
+
+.studio-coding-strip button.studio-coding-terminal-btn.is-active:hover:not(:disabled),
+.studio-coding-strip button.studio-coding-terminal-btn[aria-pressed="true"]:hover:not(:disabled) {
+  border-color: var(--color-ink-hover, #2c2c33) !important;
+  background: var(--color-ink-hover, #2c2c33) !important;
+}
+
+.studio-coding-terminal-icon {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  opacity: 0.8;
+}
+
+.studio-coding-strip .worktree-toggle-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.studio-coding-strip label.worktree-toggle-label {
+  display: inline-flex !important;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 3px 11px;
+  border: 1px solid var(--color-border, #e6e6ea);
+  border-radius: 999px;
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text-muted, #6b6b76);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.studio-coding-strip .worktree-toggle-label:hover {
+  background: var(--color-surface-muted, #f4f4f5);
+  color: var(--color-text, #18181b);
+}
+
+.studio-coding-strip .worktree-toggle-control[data-worktree-enabled="true"] .worktree-toggle-label {
+  border-color: var(--color-info-border, #d6e1ff);
+  background: var(--color-primary-soft, #eef3ff);
+  color: var(--color-primary, #2f6bff);
+}
+
+.studio-coding-strip .worktree-toggle-label input[type="checkbox"] {
+  margin: 0;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--color-primary, #2f6bff);
+  cursor: pointer;
+}
+
+.studio-coding-strip .worktree-branch-field {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  flex: 0 1 200px;
+}
+
+.studio-coding-strip .worktree-branch-field input[type="text"] {
+  width: 100%;
+  min-width: 132px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border: 1px solid var(--color-border, #e6e6ea);
+  border-radius: 999px;
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #18181b);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.3;
+}
+
+.studio-coding-strip .worktree-branch-field input[type="text"]::placeholder {
+  color: var(--color-text-subtle, #a1a1aa);
+  font-family: var(--font-sans, system-ui, sans-serif);
+}
+
+.studio-coding-strip .worktree-branch-field input[type="text"]:focus-visible {
+  border-color: #b9ccff;
+  outline: 3px solid rgb(47 107 255 / 14%);
+  outline-offset: 0;
+}
+
+.studio-coding-strip .worktree-branch-field.is-disabled {
+  opacity: 0.6;
+}
+
+.studio-coding-strip .worktree-branch-field input[type="text"]:disabled {
+  background: var(--color-surface-muted, #f4f4f5);
+  color: var(--color-text-subtle, #a1a1aa);
+  cursor: not-allowed;
+}
+
+.studio-coding-strip .worktree-session-badge {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.studio-coding-strip .worktree-status-pill {
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  padding: 2px 9px;
+}
+
+.studio-coding-strip .worktree-branch-label {
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border: 1px solid var(--color-border-subtle, #efeff2);
+  border-radius: 999px;
+  background: var(--color-surface, #ffffff);
+  color: var(--color-text, #18181b);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+
+.studio-coding-strip .worktree-node-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.studio-coding-strip .worktree-badge-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.studio-coding-strip .worktree-badge-action {
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.2;
+}
+
+@media (max-width: 640px) {
+  .studio-coding-strip {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+
+  .studio-coding-strip-divider {
+    display: none;
+  }
+
+  .studio-coding-worktree-slot {
+    flex: 1 1 100%;
+  }
+
+  .studio-coding-strip .worktree-branch-field {
+    flex: 1 1 150px;
+  }
+
+  .studio-coding-strip .worktree-branch-label {
+    max-width: 180px;
+  }
+}

@@ -1,3 +1,4 @@
+import { getSessionOrchestrationDecision } from "./orchestration-policy.js";
 import { recommendTemplate } from "./planner.js";
 import type { PlannerInvocationOptions } from "./planner.js";
 import { getConversationCapabilityToolNames } from "./conversation-tools.js";
@@ -308,6 +309,13 @@ export async function buildProviderDagProposalContext(session: SessionRecord, ob
   const modelCatalog = { total: models.total, next_offset: models.next_offset,
     candidates: models.candidates.map(({ provider_connection_id, model, eligible, reasons, capabilities, limits }) =>
       ({ provider_connection_id, model, eligible, reasons, capabilities, limits })) };
+  const crossHarness = getSessionOrchestrationDecision(session).evidence?.signals.includes("explicit_cross_harness_execution");
+  const delegationRoutes = crossHarness
+    ? searchProviderModels({ workspaceId, includeDesktop: true, requiredCapabilities: ["generation"], limit: 24 }).candidates
+      .filter(candidate => candidate.eligible)
+      .map(({ provider_connection_id, connection_name, provider, model, capabilities }) =>
+        ({ provider_connection_id, connection_name, provider, model, text_only: capabilities.tool_definitions === false }))
+    : [];
   const recommendation = selectedRoute.mode === "template" && selectedRoute.template_id
     ? {
         confident_match: true,
@@ -339,9 +347,10 @@ export async function buildProviderDagProposalContext(session: SessionRecord, ob
       });
   return [
     "Preloaded durable orchestration context from the Control Plane. This is authoritative registry evidence for this Proposal turn.",
-    JSON.stringify({ objective, agents, model_catalog: modelCatalog, workflow_recommendation: recommendation }),
+    JSON.stringify({ objective, agents, model_catalog: modelCatalog, workflow_recommendation: recommendation, delegation_routes: delegationRoutes }),
+    crossHarness ? "Use delegation_routes to select different execution engines, not different models from the same engine. For a text-only native engine, call agent_provision with its exact provider_connection_id and model, capabilities={tools:[],skills:[]}, then assign its returned agent_id. Provision independent text Agents in the same tool round. Use depends_on alone for a native text-only reviewer: the Control Plane injects pinned upstream results automatically. Omit context_inheritance, required_source_inclusions and reader tools for native text-only nodes. For a text-only deliverable, the Main Agent can report the results in the parent conversation." : "",
     recommendation.confident_match && recommendation.selected_template_id
       ? `Call dag_propose exactly once with template_id=${recommendation.selected_template_id} and omit nodes. If the requested model differs from the template route, use provider_model_search, then submit explicit nodes with a compatible logical Agent and model_requirement. Provision an Agent only when the required role/capabilities are missing.`
-      : "Reuse eligible exact model IDs in model_catalog without rediscovering them. Call provider_model_search only for a requested route absent from this bounded catalog, an alias, or additional requirements. Never substitute another model for an exact request. Reuse a non-pinned agent_id with per-node model_requirement; only provision when the role/capabilities are missing. Call dag_propose once with the complete graph. Do not call agent_team_list, workflow_recommend, delegate_task, or delegate_batch in this turn.",
+      : "Reuse eligible exact model IDs in model_catalog without rediscovering them. Call provider_model_search only for a requested route absent from this bounded catalog, an alias, or additional requirements. Never substitute another model for an exact request. Reuse a non-pinned agent_id with per-node model_requirement; only provision when the role/capabilities are missing. Call dag_propose once with the complete graph. When the user asks to report a missing workspace file and continue without it, declare each such exact relative path in the reading node's optional_workspace_inputs array. Wording in the objective alone does not enable partial delivery. Keep mandatory file paths out of that array. Do not call agent_team_list, workflow_recommend, delegate_task, or delegate_batch in this turn.",
   ].join("\n\n");
 }

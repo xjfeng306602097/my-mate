@@ -137,6 +137,28 @@ test("Agent skill_policy hard gate filters catalog/search and blocks skill_load"
   assert.equal(lockedLoad.ok, true);
 });
 
+test("Skill discovery handles natural Chinese and English with precise matches", () => {
+  resetTestRoot();
+  getCapabilityPluginHost().discover();
+  const host = getSkillHost();
+  host.discover();
+  for (const [query, id] of [
+    ["帮我过一遍这次提交，找潜在回归和漏测", "code-review"],
+    ["帮我过一遍这次提交，找潜在回归和漏测。只读工作区里的 review-fixture.js，用两句话给结论。", "code-review"],
+    ["Review changes in the workspace. Look over this patch and flag likely regressions in worker.ts.", "code-review"],
+    ["look over this patch and flag likely regressions", "code-review"],
+    ["去网上找找最近的官方资料，交叉验证以后给出结论", "web-research"],
+    ["整理成可打印的报告文件", "artifact-pdf"],
+    ["web-research", "web-research"],
+  ]) {
+    assert.equal(host.search("default", query!)[0]?.skill_id, id, query);
+    if (query !== id) assert.equal(host.recommend("default", query!)?.status.skill_id, id, query);
+  }
+  assert.equal(host.recommend("default", "The deployment is currently idle.")?.status.skill_id, undefined);
+  assert.equal(host.recommend("default", "What is the name of this workspace?"), null);
+  assert.deepEqual(host.search("default", "please help me"), []);
+});
+
 test("M13 separates catalog visibility from explicit and automatic activation", () => {
   resetTestRoot();
   getCapabilityPluginHost().resetForTests();

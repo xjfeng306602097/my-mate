@@ -15,6 +15,7 @@ export interface DagIntentTopologyResult {
   required: boolean;
   edges: DagIntentTopologyEdge[];
   parallel_pairs: Array<[string, string]>;
+  exclusive_dependencies: Array<{ node_id: string; depends_on: string[] }>;
   mentioned_node_ids: string[];
   gaps: string[];
   /**
@@ -31,7 +32,7 @@ export interface ParallelJoinIntent {
   fan_out_kind: "counted_agents" | "independent_branches" | null;
 }
 
-const TOPOLOGY_SYNTAX = /(?:\bdepends?\s+on\b|\bin\s+parallel\b|\bparallel\s+with\b|\bconcurrently\b|(?:->|→)|依赖(?!关系)|并行|同时执行)/iu;
+const TOPOLOGY_SYNTAX = /(?:\bdepends?\s+(?:only\s+)?on\b|\bin\s+parallel\b|\bparallel\s+with\b|\bconcurrently\b|(?:->|→)|依赖(?!关系)|并行|同时执行)/iu;
 const NO_PREREQUISITES = /(?:无前置依赖|无依赖|不依赖|(?:没有|没)(?:前置|上游)?依赖|no\s+(?:prerequisite|upstream|prior)\s+dependenc)/iu;
 const PARALLEL_JOIN_SEMANTICS = /(?:\bwait\s+for\s+all\b|\bafter\s+all\s+(?:agents?\s+)?(?:complete|finish|return|report)\b|\bsynthesi[sz]e\b|\b(?:comparison|final|combined|summary)\s+report\b|全部(?:完成|结束|返回)(?:之后|以后|后)?|全部结果|汇总|合并|综合|对比|最终报告)/iu;
 const ENGLISH_PARALLEL_COUNT = /(?:\b(?:parallel|concurrent|fan.?out)\b.{0,48}?\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:agents?|workers?)\b|\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\d{1,2})\s+(?:agents?|workers?)\b.{0,48}?\b(?:parallel|concurrent|fan.?out)\b)/iu;
@@ -229,6 +230,7 @@ export function resolveExplicitDagIntentTopology(
   const required = hasExplicitDagTopologyIntent(objective);
   const edgeMap = new Map<string, DagIntentTopologyEdge>();
   const parallelMap = new Map<string, [string, string]>();
+  const exclusiveDependencies: DagIntentTopologyResult["exclusive_dependencies"] = [];
   const mentioned = new Set<string>();
   const gaps: string[] = [];
   const warnings: string[] = [];
@@ -384,7 +386,7 @@ export function resolveExplicitDagIntentTopology(
       continue;
     }
 
-    const dependency = statement.match(/^(.+?)\s+(?:depends?|must\s+depend)\s+on\s+(?:both\s+)?(.+)$/iu)
+    const dependency = statement.match(/^(.+?)\s+(?:depends?|must\s+depend)\s+(?:only\s+)?on\s+(?:only\s+)?(?:both\s+)?(.+)$/iu)
       || statement.match(/^(.+?)\s*(?:同时)?依赖\s*(.+)$/u);
     if (dependency) {
       if (/(?:安装|下载|升级|卸载)(?:项目|额外)?\s*$/u.test(dependency[1]!)) continue;
@@ -395,6 +397,7 @@ export function resolveExplicitDagIntentTopology(
         if (/互不依赖|并行|并发|同时执行/u.test(statement)) addParallel(roots, statement);
       } else {
         const sourceText = (dependency[2] || "").replace(/^(nodes?|节点)\s*[:：]\s*/iu, "$1 ")
+          .split(/[，,]\s*(?:不(?:再|直接)?依赖|不得依赖|without depending|do not depend)/iu)[0]!
           .split(/[，,](?=\s*(?:然后|随后|必须|需要|明确|仅用|只用|使用|通过|工具|(?:节点\s*)?[a-z]\s*(?:是|为|负责|仅|用|读取|生成|检查)))/iu)[0] || "";
         const sources = references(sourceText.split(/[:：]/u)[0] || "");
         let targetText = dependency[1] || "";
@@ -428,6 +431,9 @@ export function resolveExplicitDagIntentTopology(
         }
         if (!sources.length && /^(?:原始结构|结果|成果|数据|内容)(?:读取|核对|阅读|\s|，|,|$)/u.test((dependency[2] || "").trim())) continue;
         addEdges(sources, targets, statement);
+        if (sources.length && targets.length === 1 && /(?:只|仅)(?:直接)?依赖|\bdepends?\s+(?:only\s+on|on\s+only)\b/iu.test(statement)) {
+          exclusiveDependencies.push({ node_id: targets[0]!, depends_on: sources });
+        }
       }
       continue;
     }
@@ -463,6 +469,7 @@ export function resolveExplicitDagIntentTopology(
     required,
     edges: [...edgeMap.values()],
     parallel_pairs: [...parallelMap.values()],
+    exclusive_dependencies: exclusiveDependencies,
     mentioned_node_ids: [...mentioned],
     gaps: unique(gaps),
     warnings: unique(warnings),

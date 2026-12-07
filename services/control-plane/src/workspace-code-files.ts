@@ -22,7 +22,7 @@ const nodeRequire = createRequire(import.meta.url);
 let typeScriptLoader: () => TypeScriptModule | null = () => nodeRequire("typescript") as TypeScriptModule;
 let typeScriptCache: { value: TypeScriptModule | null } | undefined;
 
-/** Lazily loads the optional `typescript` package (a devDependency, absent from packaged runtimes). */
+/** Loads the language service only for code intelligence and repository maps. */
 export function loadTypeScript(): TypeScriptModule | null {
   if (!typeScriptCache) {
     try { typeScriptCache = { value: typeScriptLoader() }; } catch { typeScriptCache = { value: null }; }
@@ -62,6 +62,7 @@ export interface CodeFileEntry {
 
 export interface CodeFileView {
   root: string;
+  scopeKey: string;
   allowed(relative: string): boolean;
   /** Type-resolution read (node_modules .d.ts/.json): sensitive + deny globs apply, realpath must stay in the root. */
   typeResolutionFile(relative: string): CodeFileEntry | null;
@@ -83,6 +84,7 @@ export function createCodeFileView(root: string, scopes: WorkspacePathScope[]): 
     try {
       const link = fs.lstatSync(absolute);
       if (link.isSymbolicLink() || !link.isFile()) return null;
+      if (path.relative(absolute, fs.realpathSync.native(absolute)) !== "") return null;
       return { path: relative, absolute, size: link.size, mtimeMs: link.mtimeMs };
     } catch {
       return null;
@@ -90,6 +92,7 @@ export function createCodeFileView(root: string, scopes: WorkspacePathScope[]): 
   };
   return {
     root: realRoot,
+    scopeKey: JSON.stringify(scopesNormalized),
     allowed,
     typeResolutionFile(relative) {
       if (!notDenied(relative)) return null;

@@ -12,6 +12,7 @@ import {
 import { getJsonStorageBackend, runJsonStorageTransaction } from "./storage-backend.js";
 import { getLegacyAgentProfile, listLegacyAgentProfiles } from "./legacy-agent-profile-store.js";
 import { getProviderConnection, hasVerifiedProviderModel, listProviderConnections, providerConnectionStatus, providerModelVerification } from "./provider-connection-store.js";
+import { executorPolicy, isDesktopAgentConnection, textHarness } from "./agent-execution-route.js";
 import { getSkillHost } from "./skill-host.js";
 import type {
   AgentAutonomyMode,
@@ -27,7 +28,7 @@ import type {
   ProviderDefinitionRecord,
   ProviderConnectionRecord,
 } from "./types.js";
-import { resolveProviderModelLimits } from "./provider-connection-store.js";
+import { providerModelConfigurationRevision, resolveProviderModelLimits } from "./provider-connection-store.js";
 import { nowIso, slugify } from "./utils.js";
 import { listPrimaryAgentRuns, readPrimaryAgentRun, writePrimaryAgentRun } from "./relational/workflow/primary-store.js";
 import {
@@ -184,6 +185,7 @@ export function normalizeAgentBindingSnapshot(snapshot: AgentBindingSnapshot): A
     agent_role: snapshot.agent_role || (snapshot.agent_id === "default-agent" ? "orchestrator" : "worker"),
     runtime_policy: {
       runtime: "native" as const,
+      ...executorPolicy(runtimePolicy?.executor),
       sandbox: runtimePolicy?.sandbox === "local" || runtimePolicy?.sandbox === "docker" || runtimePolicy?.sandbox === "isolated" || runtimePolicy?.sandbox === "auto"
         ? runtimePolicy.sandbox
         : "auto",
@@ -525,6 +527,7 @@ export function getAgentVersion(agentId: string, version: number, workspaceId = 
         },
         runtime_policy: {
           runtime: "native",
+          ...executorPolicy(item.runtime_policy?.executor),
           sandbox: item.runtime_policy?.sandbox === "local" || item.runtime_policy?.sandbox === "docker" || item.runtime_policy?.sandbox === "isolated" || item.runtime_policy?.sandbox === "auto"
             ? item.runtime_policy.sandbox
             : "auto",
@@ -570,8 +573,11 @@ export function evaluateAgentVersionReadiness(
   const activeConnections = workspaceConnections.filter((connection) => connection.status === "active");
   const verifiedConnections = verifiedWorkspaceConnections(workspaceId);
   const routingMode = agentModelRoutingMode(version.model_policy);
-  const preferredConnection = version.model_policy.provider_connection_id
-    ? workspaceConnections.find((item) => item.connection_id === version.model_policy.provider_connection_id) || null
+  const connectionId = version.model_policy.provider_connection_id;
+  const preferredConnection = connectionId
+    ? isDesktopAgentConnection(connectionId) && routingMode === "pinned"
+      ? getProviderConnection(connectionId)
+      : workspaceConnections.find((item) => item.connection_id === connectionId) || null
     : null;
   const connection = routingMode === "pinned"
     ? preferredConnection
@@ -701,6 +707,7 @@ export function upsertAgentDefinition(input: {
     context_policy: { ...base.context_policy, ...requestedContextPolicy },
     runtime_policy: {
       runtime: "native",
+      ...executorPolicy(requestedRuntimePolicy.executor === undefined ? base.runtime_policy.executor : requestedRuntimePolicy.executor),
       sandbox: requestedRuntimePolicy.sandbox === "local" || requestedRuntimePolicy.sandbox === "docker" || requestedRuntimePolicy.sandbox === "isolated" || requestedRuntimePolicy.sandbox === "auto"
         ? requestedRuntimePolicy.sandbox
         : base.runtime_policy.sandbox,
@@ -748,6 +755,27 @@ export function upsertAgentDefinition(input: {
   };
   validateLockedSkills(workspaceId, version.skill_policy.locked_skills);
   const routingMode = agentModelRoutingMode(version.model_policy);
+  const harness = textHarness({ ...version.model_policy, runtime_policy: version.runtime_policy });
+  if (harness) {
+    if (harness === "deepseek-harness" && version.runtime_policy.sandbox === "local") {
+      throw Object.assign(new Error("DeepSeek Harness requires an isolated Linux Worker."), { code: "deepseek_harness_isolation_required" });
+    }
+    if (harness === "deepseek-harness" && getProviderConnection(version.model_policy.provider_connection_id || "")?.protocol !== "openai-compatible") {
+      throw Object.assign(new Error("DeepSeek Harness requires a pinned Chat Completions connection."), { code: "deepseek_harness_connection_unsupported" });
+    }
+    if (routingMode !== "pinned" || version.tool_policy.allowed_tools.length ||
+        version.workspace_policy.read || version.workspace_policy.write ||
+        version.skill_policy.dynamic_activation || version.skill_policy.locked_skills.length ||
+        version.capability_policy?.allow_delegation || version.role === "orchestrator") {
+      throw Object.assign(new Error("This harness requires a pinned text analysis or review Agent with workspace access, tools, Skills, and delegation disabled."), {
+        code: harness === "deepseek-harness" ? "deepseek_harness_text_workflow_required" : "desktop_agent_text_workflow_required",
+      });
+    }
+    version.model_policy.fallback_models = [];
+    version.model_policy.fallback_routes = [];
+    version.model_policy.allow_model_escalation = false;
+    version.capability_policy = { ...version.capability_policy!, delegation_tools: [] };
+  }
   if (routingMode === "inherit") {
     version.model_policy.provider_connection_id = null;
     version.model_policy.model = null;
@@ -962,7 +990,7 @@ export function createAgentBindingSnapshot(input: {
   const explicitRuntimeRoute = input.allowProviderOverride === true && Boolean(input.providerConnectionId || input.model);
   const pinnedConnectionId = agent.model_policy.provider_connection_id;
   const pinnedModel = agent.model_policy.model;
-  const runtimeOverrideAllowed = routingMode !== "pinned" || input.allowProviderOverride === true;
+  const runtimeOverrideAllowed = routingMode !== "pinned" || (input.allowProviderOverride === true && !agent.runtime_policy.executor);
   if (!runtimeOverrideAllowed && input.providerConnectionId && pinnedConnectionId && input.providerConnectionId !== pinnedConnectionId) {
     throw Object.assign(new Error(`Agent ${definition.agent_id}@${agent.version} is pinned to Provider Connection ${pinnedConnectionId}.`), {
       code: "agent_provider_override_forbidden",
@@ -1015,7 +1043,9 @@ export function createAgentBindingSnapshot(input: {
     responsibility: agent.responsibility || definition.description,
     provider_id: provider.provider_id,
     provider_connection_id: connection.connection_id,
-    connection_revision: resolvedRoute?.connection_revision || deployment.connection_revision,
+    connection_revision: agent.runtime_policy.executor === "deepseek-harness"
+      ? providerModelConfigurationRevision(connection, deployment.model)
+      : resolvedRoute?.connection_revision || deployment.connection_revision,
     model_deployment_id: deployment.deployment_id,
     model: deployment.model,
     ...(resolvedRoute ? { resolved_route: resolvedRoute } : {}),
@@ -1054,6 +1084,9 @@ export function rebindAgentBindingSnapshot(
   if (!model) throw new Error("Provider Connection migration requires a target model.");
   validateAgentProviderBinding(connection, workspaceId, model);
   // This entry point is an explicit connection migration, not runtime fallback.
+  if (source.runtime_policy.executor === "deepseek-harness" && connection.protocol !== "openai-compatible") {
+    throw Object.assign(new Error("DeepSeek Harness requires a Chat Completions connection."), { code: "deepseek_harness_connection_unsupported" });
+  }
   // Preserve capability requirements but record and validate the new chosen route.
   const resolution = source.resolved_route ? resolveAgentRoute({
     workspaceId,
@@ -1072,7 +1105,9 @@ export function rebindAgentBindingSnapshot(
     agent_version: input.agentVersion || source.agent_version,
     provider_id: provider.provider_id,
     provider_connection_id: connection.connection_id,
-    connection_revision: resolution?.route?.connection_revision || deployment.connection_revision,
+    connection_revision: source.runtime_policy.executor === "deepseek-harness"
+      ? providerModelConfigurationRevision(connection, model)
+      : resolution?.route?.connection_revision || deployment.connection_revision,
     model_deployment_id: deployment.deployment_id,
     model: deployment.model,
     ...(resolution?.route ? { resolved_route: resolution.route } : {}),

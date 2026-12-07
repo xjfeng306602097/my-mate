@@ -51,3 +51,21 @@ test("session lists are slim, honour limit, and stay current after a write", asy
     assert.equal((await getJson(url)).body.items.length, 2);
   } finally { await server.close(); }
 });
+
+test("the default (full) session list honours limit before building summaries and keeps newest-first order", async () => {
+  resetTestRoot();
+  for (let index = 0; index < 4; index += 1) {
+    const session = createSession({ title: `Task ${index}` });
+    const stored = getSession(session.session_id)!;
+    stored.updated_at = `2026-01-0${index + 1}T00:00:00.000Z`;
+    saveSession(stored);
+  }
+  const server = await startTestServer();
+  try {
+    const all = await getJson(`${server.baseUrl}/api/sessions`);
+    const limited = await getJson(`${server.baseUrl}/api/sessions?limit=2`);
+    assert.equal(all.body.items.length, 4);
+    assert.deepEqual(limited.body.items.map((item: { session_id: string }) => item.session_id),
+      all.body.items.slice(0, 2).map((item: { session_id: string }) => item.session_id));
+  } finally { await server.close(); }
+});

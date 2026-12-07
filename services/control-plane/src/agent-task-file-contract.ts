@@ -3,6 +3,7 @@ import { expectedContractArtifacts } from "./dag-state-contract.js";
 import { normalizeWorkspacePathScope, workspacePathAllowed } from "./workspace-scope-policy.js";
 import type { AgentBindingSnapshot, AgentTaskRecord } from "./types.js";
 import { detectConversationFileDeliverableIntent, explicitlyForbidsFileCreation, mentionsConversationArtifactFormat } from "./conversation-file-deliverable-intent.js";
+import { optionalWorkspaceInputPaths } from "./workspace-path-guard.js";
 import { dependencySelections } from "./agent-dependency-contract.js";
 
 const TECHNOLOGY_NAMES = new Set(["chart.js", "d3.js", "express.js", "next.js", "node.js", "nuxt.js", "react.js", "three.js", "vue.js"]);
@@ -57,13 +58,23 @@ export function effectiveAgentTaskTools(input: {
   parentTasks?: AgentTaskRecord[];
   allowedTools?: string[];
   availableToolNames?: Iterable<string>;
+  /**
+   * Validation-time only: when the node requests no tools and the Agent is
+   * unrestricted (empty allowlist), inherit every available tool, still bounded
+   * by denied tools and parent ceilings. Execution keeps the empty marker.
+   */
+  inheritUnrestrictedDefaults?: boolean;
 }): string[] {
+  const unrestricted = !input.binding.capability_selection && input.binding.tool_policy.allowed_tools.length === 0
+    && input.binding.capability_policy?.delegation_tools === undefined;
+  const inheritedDefaults = input.inheritUnrestrictedDefaults === true && input.allowedTools === undefined
+    && unrestricted && input.availableToolNames ? [...input.availableToolNames] : null;
   const parents = [
     ...(input.orchestratorBinding ? [{ binding: input.orchestratorBinding, tools: [...delegationToolAuthority(input.orchestratorBinding)], orchestrator: true }] : []),
     ...(input.parentTasks || []).map((task) => ({ binding: task.binding_snapshot, tools: task.permission_ceiling.allowed_tools })),
   ];
   return effectiveToolIntersection({
-    requestedTools: input.allowedTools ?? input.binding.tool_policy.allowed_tools,
+    requestedTools: inheritedDefaults ?? input.allowedTools ?? input.binding.tool_policy.allowed_tools,
     bindingAllowedTools: !input.binding.capability_selection && input.binding.tool_policy.allowed_tools.length === 0
       ? [] : [...input.binding.tool_policy.allowed_tools, ...TASK_SCOPED_READERS],
     bindingEmptyIsUnrestricted: !input.binding.capability_selection && input.binding.capability_policy?.delegation_tools === undefined,
@@ -94,6 +105,25 @@ export function explicitDagArtifactPaths(value: string): string[] {
 
 export function explicitContractArtifactFiles(output: Record<string, unknown>): string[] {
   return expectedContractArtifacts(output).filter((value) => /[/\\]/u.test(value) || Boolean(path.extname(value.trim())));
+}
+
+export function explicitRequiredWorkspaceInputs(userText: string): string[] {
+  const workspaceRequested = /\bworkspace\b|workspace_read_text|工作区/iu.test(userText);
+  return optionalWorkspaceInputPaths(userText.split(/[，,。！；;\n]/u).flatMap((clause) => {
+    if (/(?:可选|选填|optional)/iu.test(clause)) return [];
+    const marker = /(?:必需|必要|必读|必填)\s*(?:的\s*)?(?:输入|文件)|(?:必须|务必)\s*(?:先|实际|完整)?\s*(?:读取|打开)|\b(?:required|mandatory)\s+(?:workspace\s+)?(?:input|file)s?\b|\b(?:must|required to)\s+(?:actually\s+)?read\b/iu.exec(clause);
+    if (!marker) return [];
+    return explicitDagArtifactPaths(clause.slice(marker.index + marker[0].length)).filter(file =>
+      (workspaceRequested || file.includes("/")) && !/\.(?:pdf|docx?|pptx?|xlsx?|png|jpe?g)$/iu.test(file));
+  }));
+}
+
+export function missingRequiredWorkspaceInputs(required: unknown, actions: Array<Pick<import("./types.js").ConversationActionRecord, "tool_name" | "status" | "result" | "arguments">>): string[] {
+  const paths = optionalWorkspaceInputPaths(required);
+  if (!paths.length) return [];
+  const read = new Set(actions.flatMap(action => action.tool_name === "workspace_read_text" && action.status === "succeeded" && action.result?.ok === true
+    ? optionalWorkspaceInputPaths([action.arguments.path]) : []));
+  return paths.filter(file => !read.has(file));
 }
 
 /** Infer only explicit file mutations in instructions, never quoted examples. */
@@ -132,6 +162,7 @@ export class AgentTaskFileCapabilityError extends Error {
 }
 
 export function requiredTextDownloadExtension(output: Record<string, unknown>, instructions: string[]): string | null {
+  if (output.delivery_mode === "conversation") return null;
   const declared = output.required_download_extension;
   if (typeof declared === "string" && ["md", "markdown", "txt"].includes(declared)) return declared;
   if (!instructions.some(hasWorkspaceFileDestination)
@@ -178,11 +209,15 @@ export function requiredTextDownloadExtension(output: Record<string, unknown>, i
 export function prepareAgentTaskFileContract(input: {
   name: string; objective: string; binding: AgentBindingSnapshot; orchestratorBinding: AgentBindingSnapshot;
   parentTasks?: AgentTaskRecord[]; allowedTools?: string[]; expectedOutput?: Record<string, unknown>;
-  acceptanceCriteria?: string[]; verificationSteps?: string[];
+  acceptanceCriteria?: string[]; verificationSteps?: string[]; availableToolNames?: Iterable<string>;
 }) {
   const parent = input.parentTasks?.at(-1);
-  const effectiveTools = effectiveAgentTaskTools(input);
-  const requestsWrite = effectiveTools.some((tool) => tool === "workspace_apply_operations" || tool === "workspace_run_command");
+  const effectiveTools = effectiveAgentTaskTools({ ...input, inheritUnrestrictedDefaults: true });
+  // executionTools keeps the empty "unrestricted" marker for persisted ceilings.
+  const executionTools = effectiveAgentTaskTools({ ...input, availableToolNames: undefined });
+  // Inherited defaults answer "can this node read the Web / export a PDF"; they must
+  // never grant Workspace write. Write authority still requires explicitly requested tools.
+  const requestsWrite = executionTools.some((tool) => tool === "workspace_apply_operations" || tool === "workspace_run_command");
   const workspaceWrite = requestsWrite && input.binding.workspace_policy.write
     && (parent?.permission_ceiling.workspace_write ?? input.orchestratorBinding.workspace_policy.write);
   const bindingScope = normalizeWorkspacePathScope(input.binding.workspace_policy, { read: input.binding.workspace_policy.read, write: requestsWrite && input.binding.workspace_policy.write });
@@ -196,18 +231,19 @@ export function prepareAgentTaskFileContract(input: {
   ];
   const downloadExtension = requiredTextDownloadExtension(input.expectedOutput || {}, instructions);
   const exportTools: Record<string, string> = { pdf: "pdf_create", docx: "document_create", xlsx: "spreadsheet_create", pptx: "presentation_create" };
-  const binaryDownloads = inferExplicitWorkspaceFileDeliverables(instructions, true)
+  const inferredFiles = input.expectedOutput?.delivery_mode === "conversation" ? [] : inferExplicitWorkspaceFileDeliverables(instructions);
+  const binaryDownloads = (input.expectedOutput?.delivery_mode === "conversation" ? [] : inferExplicitWorkspaceFileDeliverables(instructions, true))
     .filter(file => exportTools[path.extname(file).slice(1).toLowerCase()]);
   const unsupportedExports = binaryDownloads.filter(file => !effectiveTools.includes(exportTools[path.extname(file).slice(1).toLowerCase()]!));
   if (unsupportedExports.length && !workspaceWrite) {
     throw new AgentTaskFileCapabilityError(input.name, unsupportedExports,
-      ["the requested artifact generator or an authorized Workspace writer is required before execution"]);
+      [`the requested artifact generator or an authorized Workspace writer is required before execution; add ${[...new Set(unsupportedExports.map((file) => exportTools[path.extname(file).slice(1).toLowerCase()]))].map((tool) => `"${tool}"`).join(", ")} to this node's \`tools\` if the Agent and parents allow it`]);
   }
   const requiredSources = dependencySelections(input.expectedOutput?.required_source_inclusions);
   if (requiredSources.length && (!effectiveTools.includes("agent_dependency_result_read") || !effectiveTools.includes("text_file_create"))) {
     throw new AgentTaskFileCapabilityError(input.name, ["full-source text deliverable"], ["agent_dependency_result_read and text_file_create are required for full-source verification"]);
   }
-  const files = inferExplicitWorkspaceFileDeliverables(instructions)
+  const files = inferredFiles
     .filter((file) => !downloadExtension || file.includes("/") || instructions.some(hasWorkspaceFileDestination));
   if (downloadExtension && !effectiveTools.includes("text_file_create")) {
     throw new AgentTaskFileCapabilityError(input.name, [`downloadable .${downloadExtension} file`], ["text_file_create is required within the Agent and parent tool permissions"]);
@@ -226,5 +262,60 @@ export function prepareAgentTaskFileContract(input: {
   }
   const expectedOutput: Record<string, unknown> = { ...(input.expectedOutput || {}), ...(downloadExtension ? { required_download_extension: downloadExtension } : {}),
     ...(files.length ? { expected_artifacts: [...new Set([...expectedContractArtifacts(input.expectedOutput), ...files])] } : {}) };
-  return { effectiveTools, workspaceWrite, bindingScope, expectedOutput };
+  return { effectiveTools, executionTools, workspaceWrite, bindingScope, expectedOutput };
+}
+
+const ARTIFACT_WORKER_TOOL_EXTENSIONS: Record<string, string> = {
+  pdf_create: ".pdf",
+  document_create: ".docx",
+  spreadsheet_create: ".xlsx",
+  presentation_create: ".pptx",
+};
+
+/**
+ * When a DAG task contract declares a single unambiguous deliverable filename
+ * matching an artifact tool's format (e.g. `四城人口结构对比调研报告.pdf`),
+ * align a cosmetic model prefix/alias (e.g. `中国四城人口结构对比调研报告.pdf`)
+ * to the exact contract basename before rendering so the produced artifact does
+ * not fail completion checks after spending Docker + model effort.
+ */
+export function alignArtifactOutputNameToTaskContract(input: {
+  toolName: string;
+  requestedOutputName: string;
+  task: Pick<AgentTaskRecord, "title" | "objective" | "acceptance_criteria" | "verification_steps" | "expected_output"> | null | undefined;
+  existingArtifactNames?: Iterable<string>;
+}): { outputName: string; alignedFrom: string | null } {
+  const requested = input.requestedOutputName.trim();
+  const extension = ARTIFACT_WORKER_TOOL_EXTENSIONS[input.toolName];
+  if (!extension || !input.task) return { outputName: requested, alignedFrom: null };
+  const expectedOutput = input.task.expected_output || {};
+  if (expectedOutput.delivery_mode === "conversation") return { outputName: requested, alignedFrom: null };
+  const instructions = [
+    input.task.title,
+    input.task.objective,
+    ...(input.task.acceptance_criteria || []),
+    ...(input.task.verification_steps || []),
+  ];
+  const rawExpected = [
+    ...expectedContractArtifacts(expectedOutput),
+    ...inferExplicitWorkspaceFileDeliverables(instructions, true),
+  ];
+  const candidates = [...new Set(
+    rawExpected
+      .map((entry) => path.basename(entry.trim().replaceAll("\\", "/")))
+      .filter((leaf) => leaf.toLowerCase().endsWith(extension)),
+  )];
+  if (candidates.length !== 1) return { outputName: requested, alignedFrom: null };
+  const target = candidates[0]!;
+  const requestedLeaf = path.basename(requested.replaceAll("\\", "/"));
+  if (requestedLeaf.toLowerCase() === target.toLowerCase()) {
+    return { outputName: target, alignedFrom: null };
+  }
+  const existing = new Set(
+    Array.from(input.existingArtifactNames || [], (name) => path.basename(name.trim().replaceAll("\\", "/")).toLowerCase()),
+  );
+  if (existing.has(target.toLowerCase())) {
+    return { outputName: requested, alignedFrom: null };
+  }
+  return { outputName: target, alignedFrom: requestedLeaf || requested };
 }

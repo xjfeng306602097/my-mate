@@ -1,4 +1,5 @@
 import { EVENTS_DIR, RUNS_DIR } from "../../config.js";
+import path from "node:path";
 import type { JsonStorageBackend } from "../../storage-backend.js";
 import { getJsonStorageBackend } from "../../storage-backend.js";
 import type { WorkflowSqlDatabase } from "../../relational/workflow/repository.js";
@@ -18,7 +19,8 @@ function read(storage: JsonStorageBackend, collection: WorkflowRunEventsCollecti
 }
 function source(storage: JsonStorageBackend): WorkflowRunEventsRecord[] {
   const runs = read(storage, "runs", RUNS_DIR);
-  const events = storage.listDirs(EVENTS_DIR).flatMap((runDir) => read(storage, "events", runDir));
+  const dirs = [...storage.listDirs(EVENTS_DIR), ...storage.listDirs(path.join(EVENTS_DIR, "_encoded"))];
+  const events = dirs.flatMap((runDir) => read(storage, "events", runDir));
   return [...runs, ...events];
 }
 function bump(report: WorkflowRunEventsBackfillReport, collection: string, changed: number): void {

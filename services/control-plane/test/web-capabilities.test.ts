@@ -13,7 +13,7 @@ import {
 import { getCapabilityPluginHost } from "../src/plugin-host.js";
 import { createSession } from "../src/session-store.js";
 import { fetchWeb, setWebRequestForTests } from "../src/web-capabilities.js";
-import { resolvePublicWebUrl, WebNetworkError } from "../src/web-network.js";
+import { requestVerifiedAddresses, resolvePublicWebUrl, WebNetworkError } from "../src/web-network.js";
 import { resetTestRoot } from "./helpers.js";
 
 function response(input: {
@@ -29,6 +29,19 @@ function response(input: {
     body: new TextEncoder().encode(input.body),
   });
 }
+
+test("fetch extracts and finds text in a published HTML fragment without a body wrapper", async () => {
+  const url = "https://publisher.example/technical-note";
+  setWebRequestForTests(async () => response({ url, contentType: "text/html", body:
+    '<script>untrusted_code()</script><pre>June 2023\n\nA packet limit of 310 octets was adopted.</pre>' }));
+  try {
+    const result = await fetchWeb({ url, format: "text", max_chars: 1_000, find: "packet limit" });
+    assert.equal(result.find_match, true);
+    assert.match(String(result.find_excerpt), /310 octets/u);
+    assert.match(String(result.content), /June 2023/u);
+    assert.doesNotMatch(String(result.content), /untrusted_code/u);
+  } finally { setWebRequestForTests(null); }
+});
 
 test("Fake-IP DNS verification installs trusted system certificates before its first HTTPS lookup", async () => {
   const certificateApi = tls as unknown as {
@@ -48,6 +61,26 @@ test("Fake-IP DNS verification installs trusted system certificates before its f
     },
   });
   assert.deepEqual(resolved.addresses, [{ address: "93.184.216.34", family: 4 }]);
+});
+
+test("a public GET can recover from a dead CDN address without retrying a TLS policy failure", async () => {
+  const addresses = [{ address: "1.1.1.1", family: 4 as const }, { address: "8.8.8.8", family: 4 as const }];
+  const signal = new AbortController().signal;
+  const calls: string[] = [];
+  const result = await requestVerifiedAddresses(addresses, signal, async ({ address }) => {
+    calls.push(address);
+    if (address === addresses[0]!.address) throw Object.assign(new Error("Socket reset"), { code: "ECONNRESET" });
+    return address;
+  });
+  assert.equal(result, addresses[1]!.address);
+  assert.deepEqual(calls, addresses.map(item => item.address));
+  calls.length = 0;
+  const failure = Object.assign(new Error("Invalid certificate"), { code: "ERR_TLS_CERT_ALTNAME_INVALID" });
+  await assert.rejects(requestVerifiedAddresses(addresses, signal, async ({ address }) => {
+    calls.push(address);
+    throw failure;
+  }), failure);
+  assert.deepEqual(calls, [addresses[0]!.address]);
 });
 
 test("Web fetch preserves Chinese job evidence declared as GBK in HTTP or HTML metadata", async () => {
@@ -807,6 +840,56 @@ test("Web resume preserves cached reads and failed hosts without importing anoth
     assert.equal((await read("blocked-again", "https://example.com/new", session, resumed)).content.code, "web_host_circuit_open");
     assert.equal(requests, 3);
     assert.equal(createConversationWebTurnState().fetched_pages.size, 0);
+  } finally {
+    setWebRequestForTests(null);
+    host.resetForTests();
+    registry.clear();
+  }
+});
+
+test("repeated browser DNS and site access challenges preserve other public sources across a resume", async () => {
+  resetTestRoot();
+  const host = getCapabilityPluginHost();
+  const registry = getCapabilityRegistry();
+  host.resetForTests();
+  registry.clear();
+  setWebRequestForTests(async input => {
+    const url = String(input.url);
+    const protectedPage = url.includes("protected");
+    return response({ url, contentType: "text/html",
+      body: protectedPage ? "<html><body><div id='app'>Loading, please wait.</div></body></html>"
+        : `<article><p>${"Public source: the current published figure is 120. ".repeat(10)}</p></article>`,
+      status: 200 });
+  });
+  try {
+    host.discover();
+    const session = createSession({ initial_message: "Read public research sources", created_by: "test" });
+    const allowedToolNames = ["web_fetch", "browser_navigate", "browser_snapshot", "browser_close"];
+    const state = createConversationWebTurnState();
+    let browserCalls = 0;
+    const read = (id: string, url: string, webTurnState = state) => executeConversationTool({
+      session, call: { id, name: "web_fetch", arguments: { url } }, allowedToolNames, webTurnState,
+      onDesktopCapability: async request => {
+        assert.equal(request.capability_id, "browser_navigate");
+        browserCalls++;
+        completeConversationAction({ action: getConversationAction(session.session_id, request.action_id)!,
+          result: { ok: false, code: "browser_fake_ip_resolution_failed", message: "Trusted public DNS did not resolve this host." },
+          errorCode: "browser_fake_ip_resolution_failed" });
+      },
+    });
+    for (const index of [1, 2]) assert.equal((await read(`protected-${index}`, `https://example.com/protected/${index}`)).is_error, true);
+    assert.equal(browserCalls, 2);
+    assert.equal(state.exhausted_tools.has("browser_navigate"), true);
+    const resumed = createConversationWebTurnState();
+    restoreConversationWebTurnState(session, listConversationActions(session.session_id).map(action => action.action_id), resumed);
+    const sameHost = await read("same-host", "https://example.com/protected/3", resumed);
+    assert.equal(sameHost.content.code, "web_host_circuit_open");
+    assert.match(String(sameHost.content.message), /two distinct pages returned access challenges/u);
+    const skipped = await read("protected-3", "https://other.example.com/protected/3", resumed);
+    assert.match(JSON.stringify(skipped.content.browser_fallback), /dns_verification_failed.*different public source/u);
+    assert.equal(browserCalls, 2);
+    const publicPage = await read("public-source", "https://example.org/report", resumed);
+    assert.equal(publicPage.is_error, false, JSON.stringify(publicPage.content));
   } finally {
     setWebRequestForTests(null);
     host.resetForTests();

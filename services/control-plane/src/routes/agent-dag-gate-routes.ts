@@ -52,6 +52,7 @@ export interface AgentDagGateRouteDependencies<
     approved: boolean;
     response: Record<string, unknown>;
     resolvedBy: string;
+    resume?: boolean;
   }): TGate;
   requestBusinessRevision?(gate: TGate, feedback: string): unknown | null;
   runAgentDag(input: { workspaceId: string; dagId: string }): Promise<unknown>;
@@ -113,12 +114,15 @@ export function registerAgentDagGateRoutes<
         approved: req.body?.approved === true,
         response: isPlainObject(req.body?.response) ? req.body.response : {},
         resolvedBy: dependencies.requestActor(req),
+        resume: req.body?.resume === true,
       });
       const resumeStarted = resolved.auto_resume || req.body?.resume === true;
       if (resumeStarted) {
-        void dependencies.runAgentDag({ workspaceId, dagId })
-          .then(() => dependencies.synthesizeAgentDagOutcome(workspaceId, dagId))
-          .catch(() => {});
+        void dependencies.runAgentDag({ workspaceId, dagId: gate.dag_id })
+          .then(() => dependencies.synthesizeAgentDagOutcome(workspaceId, gate.dag_id))
+          .catch((error) => {
+            console.error(`Agent DAG gate wakeup failed for ${workspaceId}/${gate.dag_id}:`, error);
+          });
       }
       return res.json({ gate: resolved, auto_resume_started: resumeStarted });
     } catch (error) {

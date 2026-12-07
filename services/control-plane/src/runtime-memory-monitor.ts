@@ -45,6 +45,8 @@ export interface RuntimeMemoryMonitorOptions {
   maxAlerts?: number;
   maxSnapshots?: number;
   snapshotOnWarning?: boolean;
+  /** Minimum interval between synchronous heap snapshots (default 30 minutes). */
+  snapshotCooldownMs?: number;
   now?: () => Date;
   memoryUsage?: () => NodeJS.MemoryUsage;
   heapStatistics?: () => ReturnType<typeof v8.getHeapStatistics>;
@@ -104,6 +106,8 @@ export class RuntimeMemoryMonitor {
   private readonly maxSnapshots: number;
   private readonly snapshotOnWarning: boolean;
   private readonly sampleIntervalMs: number;
+  private readonly snapshotCooldownMs: number;
+  private lastSnapshotAtMs: number | null = null;
   private state: PersistedRuntimeMemoryState;
   private timer: NodeJS.Timeout | null = null;
 
@@ -126,6 +130,7 @@ export class RuntimeMemoryMonitor {
     this.maxSnapshots = Math.floor(bounded(options.maxSnapshots ?? parsePositive(process.env.MY_MATE_MEMORY_MAX_HEAP_SNAPSHOTS, 2, 0, 10), 2, 0, 10));
     this.snapshotOnWarning = options.snapshotOnWarning ?? String(process.env.MY_MATE_MEMORY_HEAP_SNAPSHOT_ON_WARNING || "true").toLowerCase() !== "false";
     this.sampleIntervalMs = Math.floor(bounded(options.sampleIntervalMs ?? parsePositive(process.env.MY_MATE_MEMORY_SAMPLE_INTERVAL_MS, 15_000, 1_000, 300_000), 15_000, 1_000, 300_000));
+    this.snapshotCooldownMs = Math.floor(bounded(options.snapshotCooldownMs ?? parsePositive(process.env.MY_MATE_MEMORY_HEAP_SNAPSHOT_COOLDOWN_MS, 1_800_000, 0, 86_400_000), 1_800_000, 0, 86_400_000));
     if (this.criticalHeapRatio <= this.warningHeapRatio) throw new Error("Runtime memory critical threshold must be greater than the warning threshold.");
     if (this.recoveryHeapRatio >= this.warningHeapRatio) throw new Error("Runtime memory recovery threshold must be lower than the warning threshold.");
     this.state = safeRead(this.statePath);
@@ -197,7 +202,17 @@ export class RuntimeMemoryMonitor {
     if (currentPressure !== "normal" && pressure === "normal" && sample.heap_used_ratio > this.recoveryHeapRatio) pressure = currentPressure;
     const enteredPressure = currentPressure === "normal" && pressure !== "normal";
     let heapSnapshotPath: string | null = this.state.current?.heap_snapshot_path || null;
-    if (enteredPressure && this.snapshotOnWarning && this.maxSnapshots > 0) heapSnapshotPath = this.captureHeapSnapshot(timestamp);
+    // v8.writeHeapSnapshot is synchronous and roughly doubles heap usage while it
+    // runs; on a ~1 GB heap it blocks the event loop for seconds. GC sawtooth makes
+    // growth-only warnings flap, so snapshot only for absolute heap pressure and at
+    // most once per cooldown window.
+    const ratioPressure = reasons.includes("heap_warning") || reasons.includes("heap_critical");
+    const lastSnapshotAt = this.lastSnapshotAtMs ?? -Infinity;
+    if (enteredPressure && ratioPressure && this.snapshotOnWarning && this.maxSnapshots > 0
+      && timestamp.getTime() - lastSnapshotAt >= this.snapshotCooldownMs) {
+      heapSnapshotPath = this.captureHeapSnapshot(timestamp);
+      this.lastSnapshotAtMs = timestamp.getTime();
+    }
     const status: RuntimeMemoryStatus = {
       pressure,
       reasons,

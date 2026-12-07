@@ -1,5 +1,7 @@
 import type { Express, Request, Response } from "express";
 
+import { agentDagObservabilityProjection } from "../agent-dag-observability.js";
+import type { AgentDagRecord, AgentRunRecord } from "../types.js";
 import { parseAgentEventCursor } from "./agent-run-query-routes.js";
 
 interface AgentDagLike {
@@ -138,6 +140,8 @@ export function registerAgentDagQueryRoutes<
       !!run.node_run_id
     );
     const gates = dependencies.listAgentDagGates(workspaceId, dag.dag_id);
+    const hasObservabilityShape = "nodes" in dag && Array.isArray((dag as unknown as AgentDagRecord).nodes)
+      && "budget_usage" in dag && typeof (dag as unknown as AgentDagRecord).budget_usage === "object";
     return res.json({
       dag,
       tasks: dependencies.listAgentTasks(workspaceId, dag.dag_id),
@@ -147,6 +151,12 @@ export function registerAgentDagQueryRoutes<
       aggregation: dependencies.agentDagAggregationProjection(workspaceId, dag),
       ...(dependencies.agentDagTimingProjection ? {
         timing: dependencies.agentDagTimingProjection(dag, allWorkflowAgentRuns, gates),
+      } : {}),
+      ...(hasObservabilityShape ? {
+        observability: agentDagObservabilityProjection({
+          dag: dag as unknown as AgentDagRecord,
+          runs: allWorkflowAgentRuns as unknown as AgentRunRecord[],
+        }),
       } : {}),
       workflow: {
         dags: workflowDags,

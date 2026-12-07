@@ -2,8 +2,9 @@ import { spawnSync } from "node:child_process";
 import { getProviderDescriptor } from "@my-mate/shared-types/provider-descriptor";
 import { runLocalHarness } from "./local.js";
 import { runCommandHarness } from "./command.js";
-import { createClaudeAgentSdkHarness } from "./claude-agent-sdk.js";
+import { createClaudeAgentSdkHarness, supportsClaudeSdkToolBudget } from "./claude-agent-sdk.js";
 import { createCodexAppServerHarness } from "./codex-appserver.js";
+import { createDeepSeekHarness, deepSeekHarnessAvailable } from "./deepseek.js";
 import {
   emitSyntheticResultEvidence,
   emitUnavailableNativeUsage,
@@ -11,6 +12,7 @@ import {
 import { createProviderAdapterSession } from "../provider-adapters/registry.js";
 import type { HarnessClient, HarnessResult, RuntimeWorkerJob } from "../types.js";
 import { checkpointEvidence } from "./checkpoint-evidence.js";
+import { assertBudgetAvailable, readToolRoundBudget } from "./tool-budget.js";
 
 export type RuntimeWorkerHarness = HarnessClient;
 
@@ -73,6 +75,7 @@ export function getSupportedHarnesses(env: NodeJS.ProcessEnv = process.env): str
   if (kimiCommand && env[kimiCommand]) {
     supported.push("kimi");
   }
+  if (deepSeekHarnessAvailable()) supported.push("deepseek-harness");
   return supported;
 }
 
@@ -97,13 +100,11 @@ export function getHarnessCapabilities(env: NodeJS.ProcessEnv = process.env): Re
   return Object.fromEntries(getSupportedHarnesses(env).map((runtime) => [runtime, {
     controls: runtime === "local" ? ["resume", "cancel"] : ["cancel"],
     native_human_gate: runtime === "local",
-    // Claude's SDK invokes canUseTool before a tool starts. The local harness
-    // has no provider tools and is therefore trivially bounded. Codex
-    // app-server and opaque command harnesses expose tool starts only after
-    // execution, so bounded turns cannot be admitted by this Worker boundary.
-    tool_budget_admission: runtime === "local" ||
-      (runtime === "claude-sdk" && (env.MY_MATE_CLAUDE_HARNESS || "agent-sdk") !== "command") ||
-      (runtime === "glm" && (env.MY_MATE_GLM_HARNESS || "agent-sdk") !== "command")
+    // Local has no provider tools. Bounded Claude SDK jobs require the
+    // bundled CLI with verified PreToolUse hook support.
+    tool_budget_admission: runtime === "local" || runtime === "deepseek-harness" ||
+      (runtime === "claude-sdk" && (env.MY_MATE_CLAUDE_HARNESS || "agent-sdk") !== "command" && supportsClaudeSdkToolBudget(runtime, env)) ||
+      (runtime === "glm" && (env.MY_MATE_GLM_HARNESS || "agent-sdk") !== "command" && supportsClaudeSdkToolBudget(runtime, env))
       ? "pre_tool"
       : "unsupported",
   }]));
@@ -222,6 +223,7 @@ export function getHarness(job: RuntimeWorkerJob): RuntimeWorkerHarness {
   if (job.harness.agent_runtime === "local") {
     return aggregateHarness(runLocalHarness);
   }
+  if (job.harness.agent_runtime === "deepseek-harness") return createDeepSeekHarness();
 
   if (
     job.harness.agent_runtime === "codex" &&
@@ -235,6 +237,14 @@ export function getHarness(job: RuntimeWorkerJob): RuntimeWorkerHarness {
       ? env.MY_MATE_GLM_HARNESS
       : env.MY_MATE_CLAUDE_HARNESS;
     if ((mode || "agent-sdk") !== "command") return createClaudeAgentSdkHarness();
+    const budget = readToolRoundBudget(job);
+    assertBudgetAvailable(budget);
+    if (budget.remaining !== null) {
+      throw Object.assign(new Error("Command-mode Claude and GLM cannot enforce a finite tool budget."), {
+        code: "runtime_worker_tool_budget_requires_direct_boundary",
+        max_tool_rounds: budget.limit,
+      });
+    }
   }
 
   const commandEnv = getProviderDescriptor(job.harness.agent_runtime)?.harness_command_env;

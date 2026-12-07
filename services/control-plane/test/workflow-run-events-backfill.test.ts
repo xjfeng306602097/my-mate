@@ -1,9 +1,27 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { appendRunEvent, listRunEvents } from "../src/event-store.js";
+import { resetTestRoot } from "./helpers.js";
 
 import { backfillWorkflowRunEvents, parityWorkflowRunEvents, type WorkflowRunEventsRecord } from "../src/data-migrations/domain-backfills/workflow-run-events-backfill.js";
 import type { WorkflowSqlDatabase } from "../src/relational/workflow/repository.js";
+
+test("conversation Worker events with native run IDs remain readable and migrate once", () => {
+  resetTestRoot();
+  const runId = "conversation-worker:session:activity";
+  const input = { run_id: runId, type: "lease.acquired" as const, actor_type: "system" as const,
+    actor_id: "test", idempotency_key: "lease-1" };
+  const saved = appendRunEvent(input);
+  assert.equal(appendRunEvent(input).event_id, saved.event_id);
+  assert.deepEqual(listRunEvents(runId).map(e => e.event_id), [saved.event_id]);
+  const database = new DatabaseSync(":memory:") as unknown as WorkflowSqlDatabase & { close(): void };
+  try {
+    const report = backfillWorkflowRunEvents({ database });
+    assert.deepEqual(report.quarantined, []);
+    assert.equal(database.prepare("SELECT count(*) AS count FROM relational_events WHERE run_id=?").get(runId)?.count, 1);
+  } finally { database.close(); }
+});
 
 test("legacy runs/events backfill is lossless, idempotent, and parity detects changed DTOs", () => {
   const database = new DatabaseSync(":memory:") as unknown as WorkflowSqlDatabase & { close(): void };

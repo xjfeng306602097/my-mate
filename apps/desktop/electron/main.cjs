@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Notification, safeStorage, session, shell, WebContentsView, Tray, Menu, nativeImage } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, net: electronNet, Notification, safeStorage, session, shell, WebContentsView, Tray, Menu, nativeImage } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
 const { createHash, randomBytes, randomUUID } = require("node:crypto");
@@ -10,6 +10,7 @@ const {
   desktopStudioUrl,
 } = require("../src/service-supervisor.cjs");
 const { RuntimeProvisioner } = require("../src/runtime-provisioner.cjs");
+const { discoverLocalAgents } = require("../src/local-agent-discovery.cjs");
 const { DesktopNotificationHost, loadWorkspaceNotifications } = require("../src/notification-host.cjs");
 const { StudioCredentialVault } = require("../src/studio-credential-vault.cjs");
 const { ServiceSecretVault } = require("../src/service-secret-vault.cjs");
@@ -38,7 +39,9 @@ const { showStartupRecovery } = require("../src/startup-recovery.cjs");
 const { RemoteAccessHost } = require("../src/remote-access-host.cjs");
 const { createRemoteBackground } = require("../src/remote-background.cjs");
 const { DesktopPhoneLink } = require("../src/phone-link.cjs");
+const { phoneLanAddresses, startLanPhoneLink, LAN_PHONE_PORT } = require("../src/phone-link-lan.cjs");
 const { loadIdentity, signalingOrigin } = require("../src/phone-link-auth.cjs");
+const { CloudflareTunnelManager } = require("../src/cloudflare-tunnel-manager.cjs");
 
 const DESKTOP_ENDPOINTS = desktopLoopbackEndpoints(process.env);
 const phoneLinkEnrollmentKey = process.env.MY_MATE_PHONE_ENROLLMENT_KEY;
@@ -77,8 +80,10 @@ let shutdownComplete = false;
 let shutdownPromise = null;
 let desktopServicesReady = false;
 let remoteAccessHost = null;
+let cloudflareTunnel = null;
 let remoteTray = null;
 let desktopPhoneLink = null;
+let lanPhoneLink = null;
 let phoneLinkWindow = null;
 let pendingWindowReveal = false;
 const pendingStudioDialogs = new Map();
@@ -1290,6 +1295,14 @@ async function bindSessionToWorkspaceProject(project, sessionId, options = {}) {
 function syncRemoteBackground() {
   if (remoteAccessHost?.status().enabled && remoteAccessHost.store.state.phoneLinkEnabled) desktopPhoneLink?.start();
   else desktopPhoneLink?.stop();
+  if (!remoteAccessHost?.status().enabled && lanPhoneLink) {
+    const previous = lanPhoneLink;
+    lanPhoneLink = null;
+    void previous.close();
+  }
+  if (!remoteAccessHost?.status().enabled && cloudflareTunnel && cloudflareTunnel.status().state !== "stopped") {
+    void cloudflareTunnel.stop().catch(() => undefined);
+  }
   if (remoteAccessHost?.status().enabled && !remoteTray) {
     remoteTray = createRemoteBackground({ app, Tray, Menu, nativeImage, reveal: revealMainWindow,
       disable: async () => {
@@ -1301,12 +1314,25 @@ function syncRemoteBackground() {
   }
 }
 
+async function confirmPhonePairing(name) {
+  if (!mainWindow || mainWindow.isDestroyed() || quitting) return false;
+  revealMainWindow();
+  const result = await dialog.showMessageBox(mainWindow, { type: "question", title: "连接手机",
+    message: `允许「${name}」访问这台电脑的 My Mate 会话吗？`,
+    detail: "仅在你刚用手机扫描本机的二维码时确认。你可以随时撤销这台设备。",
+    buttons: ["拒绝", "允许连接"], defaultId: 0, cancelId: 0 });
+  return result.response === 1;
+}
+
 async function preparePhoneLink() {
   const url = process.env.MY_MATE_PHONE_SIGNAL_URL;
   const enrollmentKey = phoneLinkEnrollmentKey;
-  if (!url || !enrollmentKey) return;
-  const origin = signalingOrigin(url, !app.isPackaged && process.env.MY_MATE_PHONE_LOCAL_TEST === "1");
-  if (enrollmentKey.length < 32 || !safeStorage.isEncryptionAvailable()) throw new Error("Phone link requires an enrollment key and system credential storage.");
+  let origin = "";
+  if (url && enrollmentKey?.length >= 32) {
+    try { origin = signalingOrigin(url, !app.isPackaged && process.env.MY_MATE_PHONE_LOCAL_TEST === "1"); }
+    catch (error) { appendStartupLog("phone-relay-configuration-invalid", error); }
+  }
+  if (!safeStorage.isEncryptionAvailable()) throw new Error("Phone link requires system credential storage.");
   const identity = loadIdentity(path.join(app.getPath("userData"), "phone-link-identity.bin"),
     value => safeStorage.encryptString(value), value => safeStorage.decryptString(value));
   const window = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false,
@@ -1320,16 +1346,38 @@ async function preparePhoneLink() {
   catch (error) { window.destroy(); phoneLinkWindow = null; throw error; }
   desktopPhoneLink = new DesktopPhoneLink({ remote: remoteAccessHost, identity, origin, enrollmentKey,
     emit: message => { if (!window.isDestroyed()) window.webContents.send("my-mate:phone-link:out", message); },
-    confirm: async name => {
-      if (!mainWindow || mainWindow.isDestroyed() || quitting) return false;
-      revealMainWindow();
-      const result = await dialog.showMessageBox(mainWindow, { type: "question", title: "连接手机",
-        message: `允许「${name}」访问这台电脑的 My Mate 会话吗？`,
-        detail: "仅在你刚用手机扫描本机的二维码时确认。你可以随时撤销这台设备。",
-        buttons: ["拒绝", "允许连接"], defaultId: 0, cancelId: 0 });
-      return result.response === 1;
-    },
+    confirm: confirmPhonePairing,
   });
+}
+
+async function openLanPhoneLink(address) {
+  if (!desktopPhoneLink) throw new Error("The phone connection service is unavailable.");
+  if (lanPhoneLink?.address === address) return lanPhoneLink;
+  const next = await startLanPhoneLink({ address, link: desktopPhoneLink,
+    certificateFile: path.join(app.getPath("userData"), "phone-lan-certificates.bin"),
+    encrypt: value => safeStorage.encryptString(value), decrypt: value => safeStorage.decryptString(value) });
+  await lanPhoneLink?.close();
+  lanPhoneLink = next;
+  return next;
+}
+
+async function restoreLanPhoneLink() {
+  const address = remoteAccessHost.store.state.phoneLinkLanAddress;
+  if (desktopPhoneLink && phoneLanAddresses().some(item => item.address === address)) await openLanPhoneLink(address);
+}
+
+function phoneAccessStatus() {
+  return { ...remoteAccessHost.status(), phoneLinkAvailable: Boolean(desktopPhoneLink?.origin),
+    lanAddresses: desktopPhoneLink ? phoneLanAddresses() : [], lanAddress: remoteAccessHost.store.state.phoneLinkLanAddress || "",
+    lanPort: LAN_PHONE_PORT, startupAvailable: app.isPackaged, openAtLogin: app.isPackaged && app.getLoginItemSettings().openAtLogin,
+    tunnel: cloudflareTunnel ? cloudflareTunnel.status() : null };
+}
+
+function phonePairingQr(invite, mode) {
+  const qr = require("qrcode-generator")(0, "M");
+  qr.addData(invite.text);
+  qr.make();
+  return { ...phoneAccessStatus(), qr: qr.createDataURL(4, 16), expiresAt: invite.expiresAt, qrMode: mode };
 }
 
 function registerIpcHandlers() {
@@ -1346,27 +1394,61 @@ function registerIpcHandlers() {
     if (request?.action === "configure") {
       await remoteAccessHost.configure({ enabled: request.enabled, publicOrigin: request.publicOrigin });
       syncRemoteBackground();
-    } else if (request?.action === "qr") {
+      if (remoteAccessHost.status().enabled) await restoreLanPhoneLink();
+    } else if (request?.action === "qr-https") {
+      return phonePairingQr(await remoteAccessHost.issueHttpsPairing(), "https");
+    } else if (request?.action === "qr" || request?.action === "qr-lan") {
       const link = desktopPhoneLink;
-      if (!link) throw new Error("This Desktop installation is not enrolled in the phone connection service.");
+      const local = request.action === "qr-lan";
+      if (!link || (!local && !link.origin)) throw new Error("This Desktop installation does not have the requested phone connection service.");
+      const lan = local ? await openLanPhoneLink(request.address) : null;
       if (!remoteAccessHost.status().enabled) await remoteAccessHost.configure({ enabled: true, publicOrigin: remoteAccessHost.status().publicOrigin });
       remoteAccessHost.store.state.phoneLinkEnabled = true;
+      if (lan) remoteAccessHost.store.state.phoneLinkLanAddress = lan.address;
       remoteAccessHost.store.save();
       syncRemoteBackground();
-      const deadline = Date.now() + 8000;
-      while (!link.ready && link.enabled && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 200));
-      const invite = link.issue();
-      const qr = require("qrcode-generator")(0, "M");
-      qr.addData(invite.text);
-      qr.make();
-      return { ...remoteAccessHost.status(), phoneLinkAvailable: true, qr: qr.createDataURL(4, 16), expiresAt: invite.expiresAt };
-    } else if (request?.action === "pair") return { ...remoteAccessHost.issuePairing(), phoneLinkAvailable: Boolean(desktopPhoneLink) };
+      if (!local) {
+        const deadline = Date.now() + 8000;
+        while (!link.ready && link.enabled && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 200));
+      }
+      return phonePairingQr(link.issue(lan), local ? "lan" : "relay");
+    } else if (request?.action === "tunnel-start-quick") {
+      if (!cloudflareTunnel) throw new Error("Cloudflare tunnel manager is unavailable.");
+      if (!remoteAccessHost.status().enabled) {
+        await remoteAccessHost.configure({ enabled: true, publicOrigin: remoteAccessHost.status().publicOrigin });
+      }
+      const localUrl = remoteAccessHost.status().localUrl;
+      const tunnelStatus = await cloudflareTunnel.startQuick(localUrl);
+      await remoteAccessHost.configure({ enabled: true, publicOrigin: tunnelStatus.publicOrigin });
+      syncRemoteBackground();
+      try {
+        return phonePairingQr(await remoteAccessHost.issueHttpsPairing(), "https");
+      } catch {
+        return phoneAccessStatus();
+      }
+    } else if (request?.action === "tunnel-start-named") {
+      if (!cloudflareTunnel) throw new Error("Cloudflare tunnel manager is unavailable.");
+      if (!remoteAccessHost.status().enabled || remoteAccessHost.status().publicOrigin !== String(request.publicOrigin || "").trim()) {
+        await remoteAccessHost.configure({ enabled: true, publicOrigin: request.publicOrigin });
+      }
+      const current = remoteAccessHost.status();
+      await cloudflareTunnel.startNamed({
+        localUrl: current.localUrl,
+        token: request.token,
+        publicOrigin: current.publicOrigin,
+      });
+      syncRemoteBackground();
+    } else if (request?.action === "tunnel-stop") {
+      if (cloudflareTunnel) await cloudflareTunnel.stop();
+    } else if (request?.action === "tunnel-status") {
+      return phoneAccessStatus();
+    } else if (request?.action === "pair") return { ...phoneAccessStatus(), ...remoteAccessHost.issuePairing() };
     else if (request?.action === "revoke") remoteAccessHost.revoke(String(request.deviceId || ""));
     else if (request?.action === "startup") {
       if (!app.isPackaged || typeof request.enabled !== "boolean") throw new Error("Start at login is available in the installed Desktop app.");
       app.setLoginItemSettings({ openAtLogin: request.enabled });
     } else if (request?.action !== "status") throw new Error("Unknown phone access action.");
-    return { ...remoteAccessHost.status(), phoneLinkAvailable: Boolean(desktopPhoneLink), startupAvailable: app.isPackaged, openAtLogin: app.isPackaged && app.getLoginItemSettings().openAtLogin };
+    return phoneAccessStatus();
   });
   ipcMain.handle("my-mate:dialog:respond", (event, response) => {
     assertTrustedSender(event);
@@ -1382,6 +1464,12 @@ function registerIpcHandlers() {
   ipcMain.handle("my-mate:host:info", (event) => {
     assertTrustedSender(event);
     return { platform: process.platform, desktop: true, version: app.getVersion(), workspaceMode: "read-only" };
+  });
+  let localAgentDiscovery = null;
+  ipcMain.handle("my-mate:local-agents:discover", (event) => {
+    assertTrustedSender(event);
+    localAgentDiscovery ||= discoverLocalAgents().finally(() => { localAgentDiscovery = null; });
+    return localAgentDiscovery;
   });
   ipcMain.handle("my-mate:credentials:get-studio-bearer-status", async (event) => {
     assertTrustedSender(event);
@@ -1453,6 +1541,58 @@ function registerIpcHandlers() {
   ipcMain.handle("my-mate:mcp:configure", async (event, request) => {
     assertTrustedSender(event);
     return await configureMcpServer(request);
+  });
+  ipcMain.handle("my-mate:plugins:manage", async (event, request) => {
+    assertTrustedSender(event);
+    const action = request?.action;
+    if (!["list", "install", "enable", "disable", "rollback"].includes(action)) throw new Error("Invalid plugin operation.");
+    const call = (body) => desktopControlPlaneRequest("/api/internal/desktop/plugins", {
+      method: "POST", body: JSON.stringify(body), signal: AbortSignal.timeout(20_000),
+    });
+    if (action === "list") return await call({ action });
+    const id = request?.pluginId;
+    if ((id || action !== "install") && (typeof id !== "string" || !/^[a-z][a-z0-9._-]{0,99}$/u.test(id))) {
+      throw new Error("Invalid plugin id.");
+    }
+    const { items } = await call({ action: "list" });
+    const plugin = items.find((item) => item.plugin_id === id);
+    if (id && !plugin) throw new Error("Plugin not found.");
+    if (plugin && plugin.current_digest !== (request?.currentDigest ?? undefined)) {
+      throw new Error("The plugin package changed. Refresh and review it before continuing.");
+    }
+    const input = { action, plugin_id: id, expected_current_digest: plugin?.current_digest };
+    if (action === "install") {
+      if (plugin && plugin.source !== "data") throw new Error("Only previously imported plugins can be updated here.");
+      const selection = await dialog.showOpenDialog(mainWindow, {
+        title: plugin ? `Select new package for ${plugin.name}` : "Select plugin package folder",
+        properties: ["openDirectory"],
+      });
+      if (selection.canceled) return { cancelled: true };
+      input.source_path = selection.filePaths[0];
+    } else if (action === "enable") {
+      if (plugin.source === "custom") throw new Error("Plugins from custom directories are managed by the host configuration.");
+      const workspaceId = request?.workspaceId;
+      if (typeof workspaceId !== "string" || !workspaceId.trim() || workspaceId.length > 160) throw new Error("Select a workspace first.");
+      const scopes = [...new Set(plugin.capabilities.flatMap((capability) => capability.permission_scopes || []))];
+      const decision = await dialog.showMessageBox(mainWindow, {
+        type: "warning", message: `Enable and authorize ${plugin.name} v${plugin.version}?`,
+        detail: `Plugin: ${plugin.plugin_id}\nWorkspace: ${workspaceId}\nPermissions: ${scopes.join(", ") || "(none)"}${plugin.source === "data" ? "\nEnable only code from a publisher you trust." : ""}`,
+        buttons: ["Enable and authorize", "Cancel"], defaultId: 1, cancelId: 1, noLink: true,
+      });
+      if (decision.response !== 0) return { cancelled: true };
+      input.workspace_id = workspaceId;
+    } else if (action === "rollback") {
+      const version = plugin.versions?.find((item) => item.digest === request?.digest);
+      if (!version) throw new Error("Plugin version not found.");
+      const decision = await dialog.showMessageBox(mainWindow, {
+        type: "question", message: `Restore ${plugin.name} v${version.version}?`,
+        detail: "The restored plugin will stay disabled until you authorize it.",
+        buttons: ["Restore", "Cancel"], defaultId: 1, cancelId: 1, noLink: true,
+      });
+      if (decision.response !== 0) return { cancelled: true };
+      input.digest = version.digest;
+    }
+    return await call(input);
   });
   ipcMain.handle("my-mate:workspace:get", (event) => {
     assertTrustedSender(event);
@@ -1679,6 +1819,27 @@ function registerIpcHandlers() {
         }),
       },
     );
+  });
+  ipcMain.handle("my-mate:workspace:publish-pull-request", async (event, request) => {
+    const grant = requireWorkspace(event, request);
+    const changeSetId = typeof request?.changeSetId === "string" ? request.changeSetId.trim() : "";
+    const reviewDigest = typeof request?.reviewDigest === "string" ? request.reviewDigest : "";
+    if (!changeSetId || !/^[a-f0-9]{64}$/u.test(reviewDigest)) throw new Error("Open the task diff before publishing.");
+    const endpoint = `/api/internal/desktop/workspace-change-sets/${encodeURIComponent(changeSetId)}/pull-request`;
+    const body = { desktop_instance_id: desktopInstanceId, capability_id: grant.capabilityId, review_digest: reviewDigest };
+    const preview = await desktopControlPlaneRequest(endpoint, { method: "POST", body: JSON.stringify(body) });
+    const confirmation = await showStudioMessageBox(mainWindow, {
+      type: "warning",
+      title: "Publish reviewed task",
+      message: `Create a pull request in ${preview.repository}?`,
+      detail: `Commit ${preview.changed_files} reviewed files and push ${preview.branch} for review against ${preview.base}.`,
+      buttons: ["Commit, push and open PR", "Cancel"],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    });
+    if (confirmation.response !== 0) return { cancelled: true };
+    return await desktopControlPlaneRequest(endpoint, { method: "POST", body: JSON.stringify({ ...body, review: preview.review }) });
   });
   ipcMain.handle("my-mate:workspace:open-external", async (event, request) => {
     assertTrustedSender(event);
@@ -2182,6 +2343,8 @@ app.whenReady().then(async () => {
         bridgeToken: desktopBridgeToken,
         getBearerToken: () => studioBearerToken,
         assetsRoot: path.join(repoRoot, "apps", "studio", "mobile"),
+        onConfirmPairing: confirmPhonePairing,
+        publicFetch: (url, options) => electronNet.fetch(url, options),
         onRevoke: id => desktopPhoneLink?.revoke(id),
         onDesktopAction: async (payload) => {
           if (payload.action_type !== "capability.execute") return;
@@ -2189,8 +2352,15 @@ app.whenReady().then(async () => {
             actionId: payload.action_id, capabilityId: payload.capability_id, executor: payload.executor, arguments: payload.arguments || {} });
         },
       });
+      cloudflareTunnel = new CloudflareTunnelManager({
+        resourcesPath: app.isPackaged ? process.resourcesPath : undefined,
+      });
       try { await preparePhoneLink(); } catch (error) { appendStartupLog("phone-link-startup-failed", error); }
-      if (remoteAccessHost.status().enabled) { await remoteAccessHost.start(); syncRemoteBackground(); }
+      if (remoteAccessHost.status().enabled) {
+        await remoteAccessHost.start();
+        syncRemoteBackground();
+        await restoreLanPhoneLink();
+      }
     } catch (error) { appendStartupLog("phone-access-startup-failed", error); }
     await reconcileWorkspaceProjects();
     await reconcileDesktopPreviews();
@@ -2250,6 +2420,10 @@ app.on("before-quit", (event) => {
   previewHeartbeatTimer = null;
   shutdownPromise = (async () => {
       desktopPhoneLink?.stop();
+      if (typeof cloudflareTunnel !== "undefined" && cloudflareTunnel) {
+        try { await cloudflareTunnel.stop(); } catch (error) { appendStartupLog("cloudflare-tunnel-shutdown-failed", error); }
+      }
+      await lanPhoneLink?.close();
       try { await remoteAccessHost?.stop(); }
       catch (error) { appendStartupLog("phone-access-shutdown-failed", error); }
       remoteTray?.destroy();

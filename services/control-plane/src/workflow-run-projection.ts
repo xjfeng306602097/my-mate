@@ -17,7 +17,7 @@ import {
   WORKFLOW_RUN_LIFECYCLE,
   isTerminalStatus,
 } from "@my-mate/shared-types/domain-lifecycle";
-import { projectTaskAttention } from "./task-attention-projection.js";
+import { artifactWorkerErrorCodeForDag, projectTaskAttention } from "./task-attention-projection.js";
 
 export interface WorkflowProjectionAggregation {
   status?: string;
@@ -262,6 +262,7 @@ export function projectWorkflowRunSummary(input: ProjectWorkflowRunInput): Workf
     wait_state: projectTaskAttention({
       dagStatus: status,
       dagBlockingReason: rootDag.blocking_reason,
+      artifactWorkerErrorCode: artifactWorkerErrorCodeForDag(rootDag),
       gates,
       pendingWorkspaceChange: pendingChangeSet,
       fallbackNextAction: nextAction,

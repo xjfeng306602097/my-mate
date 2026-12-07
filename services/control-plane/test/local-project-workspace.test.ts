@@ -14,12 +14,15 @@ test("Desktop Projects bind Tasks and publish durable outputs without exposing h
   resetTestRoot();
   const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), "my-mate-project-"));
   const server = await startTestServer({ desktopBridgeToken: "desktop-project-secret" });
+  // Guarded writes are synchronous in this fixture. Don't leave an idle HTTP
+  // socket pooled while the Windows helper runs on the test server's thread.
+  const freshConnection = { connection: "close" };
   try {
     const created = await postJson(`${server.baseUrl}/api/sessions`, {
       initial_message: "Create a durable report",
       created_by: "test",
       defer_conversation_reply: true,
-    });
+    }, freshConnection);
     const sessionId = created.body.session.session_id as string;
     const bound = await postJson(
       `${server.baseUrl}/api/internal/desktop/workspace-bindings`,
@@ -34,18 +37,18 @@ test("Desktop Projects bind Tasks and publish durable outputs without exposing h
         access: "snapshot-read",
         scope: "session",
       },
-      { authorization: "Bearer desktop-project-secret" },
+      { ...freshConnection, authorization: "Bearer desktop-project-secret" },
     );
     assert.equal(bound.status, 201);
     assert.equal(bound.body.project.name, "Quarterly report");
     assert.equal(bound.body.task_workspace.output_relative_path, "deliverables");
     assert.equal("root_path" in bound.body.project, false);
 
-    const projects = await getJson(`${server.baseUrl}/api/projects`);
+    const projects = await getJson(`${server.baseUrl}/api/projects`, freshConnection);
     assert.equal(projects.body.items.length, 1);
     assert.equal("root_path" in projects.body.items[0], false);
 
-    const taskWorkspace = await getJson(`${server.baseUrl}/api/sessions/${sessionId}/task-workspace`);
+    const taskWorkspace = await getJson(`${server.baseUrl}/api/sessions/${sessionId}/task-workspace`, freshConnection);
     assert.equal(taskWorkspace.body.task_workspace.project.project_id, bound.body.project.project_id);
     assert.equal(getTaskWorkspace(sessionId)?.binding_id, bound.body.binding.binding_id);
 
@@ -74,7 +77,7 @@ test("Desktop Projects bind Tasks and publish durable outputs without exposing h
     assert.equal(fs.readFileSync(path.join(projectRoot, "deliverables", "report.md"), "utf8"), "# Durable output\n");
     assert.equal(fs.readFileSync(path.join(projectRoot, "deliverables", "report_v2.md"), "utf8"), "# Revised again\n");
 
-    const archived = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/archive`, { reason: "Done" });
+    const archived = await postJson(`${server.baseUrl}/api/sessions/${sessionId}/archive`, { reason: "Done" }, freshConnection);
     assert.equal(archived.status, 200);
     assert.equal(getTaskWorkspace(sessionId)?.status, "archived");
     assert.equal(fs.existsSync(path.join(projectRoot, "deliverables", "report.md")), true);

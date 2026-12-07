@@ -20,7 +20,7 @@ async function json(url, options = {}) { const r = await fetch(url, { ...options
 async function wait(read, label) { const end = Date.now() + 30_000; let last; while (Date.now() < end) { try { const value = await read(); if (value) return value; } catch (e) { last = e; } await delay(150); } throw new Error(`Timeout ${label}: ${last?.message || ""}`); }
 function cdp(url) { const ws = new WebSocket(url), pending = new Map(); let n = 0; const ready = new Promise((resolve, reject) => { const timer = setTimeout(() => reject(new Error("CDP connect timeout")), 10_000); ws.once("open", () => { clearTimeout(timer); resolve(); }); ws.once("error", reject); }); ws.on("message", (raw) => { const m = JSON.parse(String(raw)), entry = pending.get(m.id); if (!entry) return; pending.delete(m.id); clearTimeout(entry.timer); m.error ? entry.reject(new Error(m.error.message)) : entry.resolve(m.result || {}); }); return { ready, close: () => ws.close(), send(method, params = {}) { return new Promise((resolve, reject) => { const id = ++n, timer = setTimeout(() => reject(new Error(`CDP ${method} timeout`)), 30_000); pending.set(id, { resolve, reject, timer }); ws.send(JSON.stringify({ id, method, params })); }); } }; }
 async function evalPage(client, expression) { const r = await client.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.text); return r.result?.value; }
-async function click(client, selector) { const p = await wait(() => evalPage(client, `(() => { const e=[...document.querySelectorAll(${JSON.stringify(selector)})].find(x=>{const r=x.getBoundingClientRect(),s=getComputedStyle(x);return r.width&&r.height&&s.display!=='none'&&s.visibility!=='hidden'});if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,h=document.elementFromPoint(x,y);return {x,y,disabled:e.matches(':disabled'),hit:!!h&&e.contains(h)};})()`), selector); assert.equal(p.disabled, false); assert.equal(p.hit, true, `${selector} obstructed`); await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y }); for (const type of ["mousePressed", "mouseReleased"]) await client.send("Input.dispatchMouseEvent", { type, x: p.x, y: p.y, button: "left", clickCount: 1 }); }
+async function click(client, selector) { const p = await wait(() => evalPage(client, `(() => { const e=[...document.querySelectorAll(${JSON.stringify(selector)})].find(x=>{const r=x.getBoundingClientRect(),s=getComputedStyle(x);return r.width&&r.height&&s.display!=='none'&&s.visibility!=='hidden'});if(!e)return null;e.scrollIntoView({block:'center'});const r=e.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,h=document.elementFromPoint(x,y);return {x,y,disabled:e.matches(':disabled'),hit:!!h&&e.contains(h),blocker:h?{tag:h.tagName,cls:h.className,id:h.id,rect:h.getBoundingClientRect()}:null,targetRect:r};})()`), selector); assert.equal(p.disabled, false); assert.equal(p.hit, true, `${selector} obstructed by ${JSON.stringify(p.blocker)} target=${JSON.stringify(p.targetRect)}`); await client.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y }); for (const type of ["mousePressed", "mouseReleased"]) await client.send("Input.dispatchMouseEvent", { type, x: p.x, y: p.y, button: "left", clickCount: 1 }); }
 async function type(client, selector, value) { await click(client, selector); await client.send("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", modifiers: 2 }); await client.send("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", modifiers: 2 }); await client.send("Input.insertText", { text: value }); await wait(() => evalPage(client, `document.querySelector(${JSON.stringify(selector)})?.value===${JSON.stringify(value)}`), "typed task"); }
 async function shot(client, name, evidence) { const png = await client.send("Page.captureScreenshot", { format: "png", fromSurface: true }); await writeFile(path.join(output, `${name}.png`), Buffer.from(png.data, "base64")); evidence.screenshots.push(path.join(output, `${name}.png`)); }
 async function taskkill(pid) {
@@ -63,6 +63,86 @@ async function openDag(client, dagId) {
   await wait(() => evalPage(client, `globalThis.__e2eClicks.some(event => event.action === 'select-agent-dag' && event.dag_id === '${dagId}') && !!document.querySelector('.agent-dag-row.selected[data-dag-id="${dagId}"]') && !!document.querySelector('[data-agent-dag-id="${dagId}"] .agent-dag-detail-header')`), "selected DAG detail loaded after UI click");
   evidence.dag_navigation ??= [];
   evidence.dag_navigation.push({ dag_id: dagId, clicks: await evalPage(client, "globalThis.__e2eClicks"), detail_loaded: true });
+}
+
+async function verifyPartialDelivery(client) {
+  const seeded = await json(`${fixture}/__e2e/seed-partial`, { method: "POST", body: "{}" });
+  const sessionId = seeded.session_id;
+  const label = "Partial delivery · 1 missing file";
+  const inboxRow = `[aria-label="Partial deliveries"] article:has([data-session-id="${sessionId}"])`;
+  const inventoryRow = `[data-action="select-session"][data-session-id="${sessionId}"] small`;
+  const showsLabel = selector => evalPage(client, `document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(label)})`);
+  await navigate(client, `${studio}/?nav=inbox`);
+  await wait(() => showsLabel(inboxRow), "missing file count in Inbox before opening the task");
+  await click(client, `${inboxRow} button`);
+  await wait(() => showsLabel(".task-header-title-row .badge"), "missing file count in the task title");
+  await wait(() => showsLabel(inventoryRow), "missing file count in the sidebar");
+  await click(client, '[data-action="open-task-rail-tab"][data-tab="task"]');
+  await click(client, '[data-action="select-task-rail-tab"][data-tab="outputs"]');
+  await wait(() => showsLabel(".task-output-status"), "missing file count in the outputs rail");
+  const retry = `.task-conversation-rail [data-action="continue-partial-task-agent-dag"][data-dag-id="${seeded.dag_id}"]`;
+  await wait(() => evalPage(client, `!!document.querySelector(${JSON.stringify(retry)})`), "continue button in the conversation");
+  await json(`${fixture}/__e2e/supply-partial/${sessionId}`, { method: "POST", body: "{}" });
+  await evalPage(client, `(() => {
+    const endpoint = "/continue-partial";
+    globalThis.__partialRequests = 0;
+    const originalFetch = window.fetch;
+    window.fetch = (...args) => { if (String(args[0]).endsWith(endpoint)) globalThis.__partialRequests += 1; return originalFetch(...args); };
+    const button = document.querySelector(${JSON.stringify(retry)});
+    button.click();
+    document.querySelector(${JSON.stringify(retry)})?.click();
+  })()`);
+  const replacement = await wait(async () => {
+    const detail = await json(`${fixture}/api/sessions/${sessionId}`);
+    const dag = detail.agent_dag;
+    return dag?.dag_id !== seeded.dag_id && dag?.status === "completed" ? dag : null;
+  }, "partial continuation completed");
+  assert.equal(await evalPage(client, "globalThis.__partialRequests"), 1);
+  await wait(async () => (await showsLabel(".task-header-title-row .badge")) === false &&
+    (await showsLabel(inventoryRow)) === false && (await showsLabel(".task-output-status")) === false, "missing count cleared in the task and sidebar");
+  await navigate(client, `${studio}/?nav=inbox`);
+  await wait(() => evalPage(client, "!!document.querySelector('.inbox-page-surface')"), "Inbox loaded after recovery");
+  await wait(() => evalPage(client, `!document.querySelector(${JSON.stringify(inboxRow)})`), "missing-file decision cleared from Inbox");
+  return { status_label: label, request_count: 1, resumed_dag_id: replacement.dag_id };
+}
+
+async function verifyPhoneApproval(client) {
+  const seeded = await json(`${fixture}/__e2e/seed-phone-approval`, { method: "POST", body: "{}" });
+  const reviewerCalls = async () => (await json(`${fixture}/__e2e/provider-calls`)).items.filter(call => call.model === seeded.reviewer_model).length;
+  const countBefore = await reviewerCalls();
+  await client.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  try {
+    await navigate(client, `${studio}/?nav=inbox`);
+    const openNotice = `[data-action="open-notification-task"][data-session-id="${seeded.session_id}"]`;
+    await wait(() => evalPage(client, `document.querySelector(${JSON.stringify(openNotice)})?.closest("article")?.textContent.includes("before the Reviewer can start")`), "approval reason in phone Inbox");
+    await click(client, openNotice);
+    const approve = `[data-action="resolve-task-agent-dag-gate"][data-gate-id="${seeded.gate_id}"][data-decision="continue"]`;
+    const review = '[data-action="review-task-gate"]';
+    const entry = await wait(() => evalPage(client, `(() => {
+      const approveEl = document.querySelector(${JSON.stringify(approve)});
+      if (approveEl && approveEl.getBoundingClientRect().width) return "approve";
+      const reviewEl = [...document.querySelectorAll(${JSON.stringify(review)})].find(el => {
+        const r = el.getBoundingClientRect();
+        if (!r.width || !r.height) return false;
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return !!hit && el.contains(hit);
+      });
+      return reviewEl ? "review" : null;
+    })()`), "phone task decision entry");
+    if (entry === "review" && !(await evalPage(client, `!!document.querySelector(${JSON.stringify(approve)})?.getBoundingClientRect().width`))) {
+      await click(client, review);
+    }
+    await wait(() => evalPage(client, `!!document.querySelector(${JSON.stringify(approve)})`), "phone approval opened from the notice");
+    await click(client, approve);
+    await wait(async () => (await json(`${fixture}/__e2e/state/${seeded.dag_id}`)).dag.status === "completed", "phone approval finished");
+    assert.equal(await reviewerCalls(), countBefore + 1);
+    await evalPage(client, `document.querySelectorAll('.feedback-toast button').forEach(b => b.click())`);
+    await click(client, '[data-action="select-task-rail-tab"][data-tab="outputs"]');
+    await wait(() => evalPage(client, `document.querySelector(".task-output-status")?.textContent.includes("Completed") || document.querySelector(".task-output-status")?.textContent.includes("Verified")`), "phone task delivery displayed");
+    return { viewport: "390x844", opened_notification: true, completed: true, reviewer_calls: 1 };
+  } finally {
+    await client.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
+  }
 }
 async function assertNavigationFits(client, label, evidence) { const result = await evalPage(client, `(() => { const failures=[]; for (const button of document.querySelectorAll('button')) { const label=(button.innerText||'').trim(); if (!label) continue; const range=document.createRange(); range.selectNodeContents(button); const r=range.getBoundingClientRect(), b=button.getBoundingClientRect(); if (r.width && r.height && (r.left < b.left-.5 || r.right > b.right+.5 || r.top < b.top-.5 || r.bottom > b.bottom+.5)) failures.push({label, text:[r.left,r.top,r.right,r.bottom], button:[b.left,b.top,b.right,b.bottom]}); } return {button_count:document.querySelectorAll('button').length, failures}; })()`); assert.equal(result.failures.length, 0, `${label} navigation labels or badges overflow their buttons`); evidence.navigation_bounds ??= {}; evidence.navigation_bounds[label] = result; }
 
@@ -239,20 +319,27 @@ try {
   await startBackend(); const initialFixture = await json(`${fixture}/__e2e/identity`); assert.equal(initialFixture.pid, backend.pid, "Fixture identity PID does not match its child process"); assert.equal(initialFixture.data_dir, data, "Fixture identity data directory is not isolated"); evidence.fixture_identity = { initial: initialFixture };
   frontend = spawn(process.execPath, ["server.mjs"], { cwd: path.join(root, "apps/studio"), windowsHide: true, env: { ...process.env, PORT: String(studioPort), MY_MATE_API_GATEWAY_BASE_URL: fixture }, stdio: ["ignore", "pipe", "pipe"] }); frontend.stdout.on("data", (x) => { frontendLog += x; }); frontend.stderr.on("data", (x) => { frontendLog += x; });
   await wait(async () => (await fetch(studio, { signal: AbortSignal.timeout(1_000) })).ok, "Studio");
-  edge = spawn("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", [`--remote-debugging-port=${cdpPort}`, ...(headed ? ["--new-window", "--window-size=1440,960", "--guest", "--disable-sync", "--disable-features=CalculateNativeWinOcclusion", "--disable-backgrounding-occluded-windows"] : ["--headless=new"]), "--disable-gpu", "--no-first-run", `--user-data-dir=${path.join(data, "edge")}`, studio], { windowsHide: !headed, stdio: "ignore" });
+  edge = spawn("C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe", ["--lang=en-US", "--accept-lang=en-US", `--remote-debugging-port=${cdpPort}`, ...(headed ? ["--new-window", "--window-size=1440,960", "--guest", "--disable-sync", "--disable-features=CalculateNativeWinOcclusion", "--disable-backgrounding-occluded-windows"] : ["--headless=new"]), "--disable-gpu", "--no-first-run", `--user-data-dir=${path.join(data, "edge")}`, studio], { windowsHide: !headed, stdio: "ignore" });
   const target = await wait(async () => (await json(`http://127.0.0.1:${cdpPort}/json/list`)).find((x) => x.type === "page" && x.url.startsWith(studio)), "Edge"); client = cdp(target.webSocketDebuggerUrl); await client.ready; await client.send("Page.enable"); await client.send("Runtime.enable"); await client.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false });
   await wait(() => evalPage(client, `!!document.querySelector('textarea[data-field="planner.intent"]')`), "composer"); await assertNarrowTaskStart(client, evidence); await type(client, 'textarea[data-field="planner.intent"]', "Create a mission through the real Studio UI."); await delay(500); evidence.attempted_ui_actions.push("create_session"); await click(client, '[data-action="orchestrator-send-message"]');
   const session = await wait(async () => { const r = await json(`${fixture}/api/sessions?projection=compact`); return r.items?.[0]; }, "UI-created session"); evidence.ui_actions.push("create_session"); const sessionId = session.session_id;
   await wait(async () => { const state = await json(`${fixture}/__e2e/followup/${sessionId}`); return state.checkpoint && !["running", "in_progress"].includes(state.checkpoint.status); }, "initial UI turn settled");
   let gate;
   if (!businessLoopOnly) {
-  const initialProviderCalls = (await json(`${fixture}/__e2e/provider-calls`)).items.length;
   gate = await json(`${fixture}/__e2e/seed-gate`, { method: "POST", body: JSON.stringify({ session_id: sessionId }) }); await openDag(client, gate.dag_id);
   await wait(() => evalPage(client, `!!document.querySelector('[data-action="resolve-agent-dag-gate"][data-gate-id="${gate.gate_id}"]')`), "gate UI"); const before = await json(`${fixture}/__e2e/state/${gate.dag_id}`); assert.equal(before.dag.nodes.find((n) => n.name === "Reviewer").status, "queued"); await shot(client, "01-gate-blocks-reviewer", evidence);
-  const callsBeforeGate = (await json(`${fixture}/__e2e/provider-calls`)).items.length;
+  const reviewerCalls = async () => (await json(`${fixture}/__e2e/provider-calls`)).items.filter(call => call.model === gate.reviewer_model);
+  const callsBeforeGate = await reviewerCalls();
+  assert.equal(callsBeforeGate.length, 0, "Reviewer provider turn started before Human Gate approval");
   evidence.attempted_ui_actions.push("approve_gate"); await click(client, `[data-action="resolve-agent-dag-gate"][data-gate-id="${gate.gate_id}"][data-approved="true"]`); const approvedGate = await wait(async () => { const state = await json(`${fixture}/__e2e/state/${gate.dag_id}`); return state.gates.find((item) => item.gate_id === gate.gate_id)?.status === "approved" && state.dag.nodes.find((n) => n.name === "Reviewer")?.status === "completed" ? state : null; }, "approved Human Gate and completed Reviewer"); assert.equal(approvedGate.dag.status, "completed"); evidence.ui_actions.push("approve_gate");
-  const callsAfterGate = (await json(`${fixture}/__e2e/provider-calls`)).items; assert.equal(callsBeforeGate, initialProviderCalls, "Reviewer provider turn started before Human Gate approval"); assert.ok(callsAfterGate.length > callsBeforeGate, "Reviewer provider turn did not run after Human Gate approval"); evidence.provider_calls = { initial: initialProviderCalls, before_gate: callsBeforeGate, after_gate: callsAfterGate };
+  const callsAfterGate = await reviewerCalls();
+  assert.equal(callsAfterGate.length, 1, "Reviewer must run once after Human Gate approval");
+  const resolvedAt = approvedGate.gates.find(item => item.gate_id === gate.gate_id).resolved_at;
+  assert.ok(Date.parse(callsAfterGate[0].at) >= Date.parse(resolvedAt), "Reviewer request must follow the recorded approval");
+  evidence.provider_calls = { before_gate: callsBeforeGate, after_gate: callsAfterGate };
   await verifyCompletedDagFollowup(client, sessionId, gate.dag_id, evidence);
+  evidence.partial_delivery = await verifyPartialDelivery(client);
+  evidence.phone_approval = await verifyPhoneApproval(client);
   }
   evidence.fixture_setup = businessLoopOnly ? ["seed provider/agents", "compile and confirm isolated business-loop Proposal through real API"] : evidence.fixture_setup;
   await json(`${fixture}/__e2e/allow-recovery`, { method: "POST", body: "{}" });
@@ -368,17 +455,30 @@ try {
   assert.ok(finalGate); gateIds.push(finalGate.gate_id);
   evidence.attempted_ui_actions.push("business_approve");
   await click(client, `[data-action="resolve-agent-dag-gate"][data-gate-id="${finalGate.gate_id}"][data-approved="true"]`);
-  const completedBusiness = await wait(async () => { const snapshot = await readBusiness(); return snapshot.dag.status === "completed" ? snapshot : null; }, "human-approved testing completion");
+  const completedBusiness = await wait(async () => {
+    const snapshot = await readBusiness();
+    if (snapshot.dag.status !== "completed") return null;
+    const state = await json(`${fixture}/__e2e/followup/${sessionId}`);
+    const delivered = state.messages.some(message => message.content?.agent_dag_id === business.dag_id &&
+      message.content?.agent_dag_delivery?.status === "full");
+    return delivered ? await readBusiness() : null;
+  }, "human-approved testing and final delivery");
   assert.deepEqual(nodeRuns(completedBusiness), { ux: 1, architecture: 1, frontend: 2, backend: 3, review: 4 });
   assert.equal(new Set(gateIds).size, 3);
   assert.equal(completedBusiness.gates.length, 3);
   assert.equal(completedBusiness.dag.nodes.find(node => node.definition_node_id === "testing").status, "completed");
   assert.deepEqual(completedBusiness.results.filter(result => completedBusiness.dag.nodes.some(node => ["ux", "architecture", "frontend"].includes(node.definition_node_id) && node.task_id === result.task_id)).map(result => result.result_id).sort(), unchangedResults);
   assert.ok(completedBusiness.runs.filter(run => run.node_run_id).every(run => run.binding_snapshot.model === "fixture-model"));
-  assert.equal(completedBusiness.dag.budget_usage.agent_runs, 13);
-  assert.equal(completedBusiness.dag.budget_usage.node_tokens, 1320);
-  assert.equal(completedBusiness.dag.budget_usage.coordination_tokens, 480);
-  assert.equal(completedBusiness.dag.budget_usage.tokens, 1800);
+  const usage = completedBusiness.dag.budget_usage;
+  const accounted = completedBusiness.runs.filter(run => Number(run.metadata.usage_summary?.total_tokens) > 0);
+  const tokensFor = phase => accounted.filter(run => run.metadata.orchestration_phase === phase)
+    .reduce((total, run) => total + run.metadata.usage_summary.total_tokens, 0);
+  assert.equal(usage.agent_runs, accounted.length);
+  assert.equal(usage.node_tokens, 1320);
+  assert.ok(usage.coordination_tokens > 0, "Main Agent coordination must be accounted separately");
+  assert.equal(usage.coordination_tokens, tokensFor("coordinate"));
+  assert.equal(usage.aggregation_tokens || 0, tokensFor("reduce"));
+  assert.equal(usage.tokens, usage.node_tokens + usage.coordination_tokens + (usage.aggregation_tokens || 0));
   assert.ok(completedBusiness.events.some(event => event.type === "node.rework.scheduled"));
   await click(client, '[data-action="refresh-agent-orchestration"]');
   await wait(() => evalPage(client, `document.querySelector('[data-agent-dag-id="${business.dag_id}"] .agent-dag-detail-header .panel-actions > .badge')?.textContent.trim() === 'Completed'`), "completed business workflow in the visible UI");
@@ -405,7 +505,7 @@ try {
   await client.send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 960, deviceScaleFactor: 1, mobile: false }); await assertNavigationFits(client, "desktop_1440x960", evidence); await shot(client, "04-navigation-desktop", evidence);
   await client.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true }); await delay(250); await assertNavigationFits(client, "mobile_390x844", evidence); await shot(client, "05-navigation-mobile", evidence);
   const timeOrigin = await evalPage(client, "performance.timeOrigin"); const restartStop = await stop(backend, "fixture-restart"); assert.equal(restartStop.ok, true, restartStop.error || "Fixture did not stop before restart"); await startBackend(); const restartedFixture = await json(`${fixture}/__e2e/identity`); assert.equal(restartedFixture.pid, backend.pid, "Restarted fixture identity PID does not match its child process"); assert.equal(restartedFixture.data_dir, data, "Restarted fixture data directory is not isolated"); assert.notEqual(restartedFixture.pid, initialFixture.pid, "Fixture restart reused the original process"); await client.send("Page.reload"); await wait(() => evalPage(client, `document.readyState === 'complete' && performance.timeOrigin !== ${JSON.stringify(timeOrigin)}`), "Studio reload after backend restart");
-  const restarted = await Promise.all([json(`${fixture}/__e2e/state/${gate.dag_id}`), json(`${fixture}/__e2e/state/${failed.dag_id}`), json(`${fixture}/__e2e/state/${cancellable.dag_id}`)]); assert.deepEqual(restarted.map((state) => state.dag.status), ["completed", "completed", "cancelled"], "terminal DAG state did not persist across createApp restart"); assert.equal(restarted[0].gates.find((item) => item.gate_id === gate.gate_id)?.status, "approved"); assert.deepEqual(restarted.map((state) => state.dag.nodes.map((node) => node.status)), [["completed", "completed"], ["completed", "completed"], ["cancelled", "cancelled"]]); assert.equal(restarted[1].dag.nodes[0].metadata.execution_generation, retryAfter.state.dag.nodes[0].metadata.execution_generation, "Restart changed the completed retry attempt"); for (const [dagId, status] of [[gate.dag_id, "completed"], [failed.dag_id, "completed"], [cancellable.dag_id, "cancelled"]]) { await openDag(client, dagId); await wait(() => evalPage(client, `document.querySelector('[data-agent-dag-id="${dagId}"] .agent-dag-detail-header .panel-actions > .badge')?.textContent.trim() === ${JSON.stringify(status)}`), `persisted ${status} DAG badge in Studio`); } evidence.restart_persistence = { verified: true, initial_pid: initialFixture.pid, restarted_pid: restartedFixture.pid, statuses: restarted.map((state) => state.dag.status), dag_nodes: restarted.map((state) => state.dag.nodes.map((node) => ({ name: node.name, status: node.status, attempts: node.metadata.execution_generation || 0 }))) };
+  const restarted = await Promise.all([json(`${fixture}/__e2e/state/${gate.dag_id}`), json(`${fixture}/__e2e/state/${failed.dag_id}`), json(`${fixture}/__e2e/state/${cancellable.dag_id}`)]); assert.deepEqual(restarted.map((state) => state.dag.status), ["completed", "completed", "cancelled"], "terminal DAG state did not persist across createApp restart"); assert.equal(restarted[0].gates.find((item) => item.gate_id === gate.gate_id)?.status, "approved"); assert.deepEqual(restarted.map((state) => state.dag.nodes.map((node) => node.status)), [["completed", "completed"], ["completed", "completed"], ["cancelled", "cancelled"]]); assert.equal(restarted[1].dag.nodes[0].metadata.execution_generation, retryAfter.state.dag.nodes[0].metadata.execution_generation, "Restart changed the completed retry attempt"); for (const [dagId, status] of [[gate.dag_id, "completed"], [failed.dag_id, "completed"], [cancellable.dag_id, "cancelled"]]) { await openDag(client, dagId); await wait(() => evalPage(client, `document.querySelector('[data-agent-dag-id="${dagId}"] .agent-dag-detail-header .panel-actions > .badge')?.textContent.trim().toLowerCase() === ${JSON.stringify(status)}`), `persisted ${status} DAG badge in Studio`); } evidence.restart_persistence = { verified: true, initial_pid: initialFixture.pid, restarted_pid: restartedFixture.pid, statuses: restarted.map((state) => state.dag.status), dag_nodes: restarted.map((state) => state.dag.nodes.map((node) => ({ name: node.name, status: node.status, attempts: node.metadata.execution_generation || 0 }))) };
   }
   evidence.ok = true;
 } catch (error) { evidence.ok = false; evidence.error = error.stack || String(error); if (client) { await shot(client, "99-failure", evidence).catch(() => null); evidence.diagnostics.body_text = String(await evalPage(client, "document.body.innerText").catch(() => "")).slice(0, 12000); evidence.diagnostics.resources = await evalPage(client, "performance.getEntriesByType('resource').map(x=>x.name).filter(x=>x.includes('/api/')).slice(-100)").catch(() => []); evidence.diagnostics.clicks = await evalPage(client, "globalThis.__e2eClicks || []").catch(() => []); } await writeFile(path.join(output, "evidence.json"), `${JSON.stringify(evidence, null, 2)}\n`); throw error; }

@@ -1,6 +1,8 @@
 import type { AgentBindingSnapshot, DagDefinition, DagDefinitionNode } from "./types.js";
 import { isUpstreamResultConsumer } from "./agent-task-execution-policy.js";
 import { withoutNegatedResearchScopes } from "./conversation-advice-intent.js";
+import { researchRequirements } from "./research-findings.js";
+import { outputContractMetadata } from "./dag-state-contract.js";
 
 export const WEB_EVIDENCE_TOOLS = new Set(["web_search", "web_fetch", "browser_navigate", "browser_snapshot"]);
 
@@ -21,6 +23,11 @@ export function isRequiredWebSource(request: string, url: string): boolean {
   return !optional || /(?:必须|务必)(?:逐一|全部)?(?:读取|打开|使用|抓取)|\b(?:must\s+(?:read|fetch|use)|required\s+(?:url|source))\b/iu.test(clause);
 }
 
+export function userAllowsResearchGaps(request: string): boolean {
+  return /(?:缺乏|缺少|找不到|无法(?:获取|核验|验证)).{0,20}(?:就|则|请|时|的)?(?:明确)?(?:标明|标注|注明|列出|说明)(?:为)?(?:数据)?(?:缺失|缺口|未核实|不可用)|\b(?:mark|label|list|report|flag|note)\s+(?:(?:any|the)\s+)?(?:missing|unavailable|unverified)\s+(?:data|figures|items|metrics|evidence)\b/iu.test(request)
+    && !/(?:不得|禁止|不要|不能)\s*(?:使用|提交|交付)?\s*(?:部分(?:结果|交付)|有缺失的结果)|\b(?:no|do not accept)\s+partial\b/iu.test(request);
+}
+
 export function requestsSimulatedEvidence(objective: string): boolean {
   const request = objective
     .replace(/\b(?:do\s+not|don't|never|without)\s+(?:use\s+)?(?:simulat(?:e|ed|ion)|hypothetical)\b/giu, "")
@@ -38,10 +45,10 @@ export function isConversationWebCapabilityQuestion(message: string): boolean {
 
 export function prefersOfflineWebEvidence(objective: string): boolean {
   if (/(?:不需要|无需|不要|禁止|不得)\s*(?:任何)?\s*(?:联网|网络|互联网|网页)(?:检索|查询|调研|核验|访问)/u.test(objective)) return true;
-  if (/(?:无需|不需要|不要|禁止|不得)\s*检索\s*(?:任何)?(?:外部来源|外部信息)/u.test(objective)) return true;
+  if (/(?:无需|不需要|不要|禁止|不得)\s*检索\s*(?:任何)?(?:外部来源|外部信息|网页|网站|网络|互联网)/u.test(objective)) return true;
   if (/(?:不(?:要|得|能|允许)?|无需|禁止)\s*(?:(?:写文件|读写文件|(?:执行|运行)?命令|操作浏览器|安装依赖|提交\s*git)\s*(?:、|及|和|或)\s*)*(?:联网|(?:访问\s*)?(?:公网|外网))/iu.test(objective)) return true;
   if (/(?:不要求|不需要|无需|不必)\s*(?:(?:可下载|下载)?(?:附件|文件)\s*(?:或|和|及|与|、)\s*)?(?:联网|网页|web)\s*(?:证据|核验|验证)/iu.test(objective)) return true;
-  return /(?:supplied|provided|attached|given)\s+(?:notes?|inputs?|material|sources?)|(?:do\s+not|don't|no\s+need\s+to)\s+(?:browse|search|fetch|use\s+(?:the\s+)?(?:web|internet))|without\s+(?:brows(?:ing|e)|(?:using\s+)?(?:the\s+)?(?:web|internet))|\b(?:no\s+(?:web\s+)?browsing|offline)\b|(?:已有|提供的|给定的)(?:输入|资料|笔记|来源)|(?:不要|无需|不必|不用|不需要|不得|不能|禁止|不)\s*(?:再次|再|重复)?\s*(?:浏览|搜索|查询|抓取|联网|访问(?:网页|网站|网络|互联网))|离线/iu.test(objective);
+  return /(?:supplied|provided|attached|given)\s+(?:notes?|inputs?|material|sources?)|(?:do\s+not|don't|no\s+need\s+to)\s+(?:browse|search|fetch|use\s+(?:the\s+)?(?:web|internet))|without\s+(?:brows(?:ing|e)|(?:using\s+)?(?:the\s+)?(?:web|internet))|\b(?:no\s+(?:web\s+)?browsing|offline)\b|(?:已有|提供的|给定的)(?:输入|资料|笔记|来源)|(?:不要|无需|不必|不用|不需要|不得|不能|禁止|不)\s*(?:再次|再|重复)?\s*(?:浏览|搜索|检索|查询|抓取|联网|访问(?:网页|网站|网络|互联网))|离线/iu.test(objective);
 }
 
 /** Keep dispatch preflight and completion verification on the same evidence contract. */
@@ -63,7 +70,12 @@ export function requiresTaskWebEvidence(input: {
   if (toolFreeAnalysis && !requestedWebTools && !researchWithSourceExpectation && !externalSourceVerification) return false;
   if (input.evidenceMode === undefined && requestsSimulatedEvidence(input.objective)) return false;
   if (isConversationWebCapabilityQuestion(input.objective)) return false;
-  if (input.isJoinAggregator) return false;
+  if (input.isJoinAggregator) {
+    // The subject of an upstream review is often a research report. Only an
+    // explicit Web operation (or a frozen live contract above) requires a new read.
+    return !prefersOfflineWebEvidence(input.objective) &&
+      /\b(?:browse\s+the\s+(?:web|internet)|search\s+(?:the\s+)?(?:web|internet)|(?:open|visit|fetch)\s+(?:https?:\/\/|(?:the\s+)?(?:web(?:site|page)|source\s+(?:url|link))))|(?:联网|上网)\s*(?:查|搜|浏览|访问|核验|验证)|(?:打开|访问|抓取)\s*(?:https?:\/\/|(?:原始|官方)?(?:网页|网站|来源链接))/iu.test(input.objective);
+  }
   // A task that explicitly works from supplied notes is an offline transform,
   // even when its prose says "sources". Keep the Web contract for live/public
   // research while allowing retries that were deliberately corrected to avoid
@@ -98,10 +110,25 @@ export function userResearchNodeRequiresWeb(sourceUserText: string, node: {
 
 export function preserveUserResearchEvidence(definition: DagDefinition, sourceUserText: string): DagDefinition {
   if (!requiresTaskWebEvidence({ objective: sourceUserText })) return definition;
+  const allowsGaps = userAllowsResearchGaps(sourceUserText);
+  const requestedMachineContract = /\b(?:json|csv|schema|machine[-\s]readable)\b|机器可读|结构化字段|字段结构|指定格式|接口契约/iu.test(sourceUserText);
+  // Apply the user's reporting preference while drafting the plan. Preserve
+  // explicit minimums, mandatory evidence, and URLs the user requires reading.
+  const gapsAllowedForAllIndicators = allowsGaps &&
+    !/必须|务必|不得缺失|至少|不可缺少|\b(?:must|mandatory|required|at least|minimum)\b/iu.test(sourceUserText) &&
+    !(sourceUserText.match(/https?:\/\/[^\s<>"，。；]+/gu) || []).some(url => isRequiredWebSource(sourceUserText, url));
   return { ...definition, nodes: definition.nodes.map(node => {
     const research = userResearchNodeRequiresWeb(sourceUserText, { ...node, role: node.agent_selector?.role || undefined });
-    return research ? { ...node, metadata: { ...node.metadata, evidence_mode: "live_verified", requires_live_verification: true,
-      requires_verified_citations: true, evidence_requirement_source: "user_request" } } : node;
+    if (!research) return node;
+    const requirements = gapsAllowedForAllIndicators ? researchRequirements(node.output_contract) : [];
+    return { ...node,
+      output_contract: requirements.length && !definition.policy.require_reviewer
+        ? { ...(requestedMachineContract ? node.output_contract : outputContractMetadata(node.output_contract)),
+            research_requirements: requirements.map(({ basis, ...row }) => ({ ...row, required: false,
+              ...(basis && (requestedMachineContract || sourceUserText.includes(basis)) ? { basis } : {}) })) }
+        : node.output_contract,
+      metadata: { ...node.metadata, evidence_mode: "live_verified", requires_live_verification: true,
+        requires_verified_citations: true, evidence_requirement_source: "user_request", research_gaps_allowed: allowsGaps } };
   }) };
 }
 
@@ -116,5 +143,5 @@ export function taskWebCapabilityGap(input: {
   if (input.effectiveTools.some((tool) => tool !== "web_search" && WEB_EVIDENCE_TOOLS.has(tool) && available.has(tool))) return null;
   const synthesisHint = input.isJoinAggregator
     ? " If this node only combines upstream evidence and independent live verification was not requested, use evidence_mode=mixed and requires_live_verification=false, keeping depends_on, requires_upstream_evidence=true and agent_dependency_result_read. Keep live_verified on the research nodes. Otherwise retain the live requirement and provide Web access." : "";
-  return `Task ${input.name} requires Web evidence, but Agent ${input.binding.agent_id} has no effective Web tool after Agent, parent and task restrictions. Select an Agent with web_search and web_fetch, or fix its tool policy before dispatching.${synthesisHint} No task has been started.`;
+  return `Task ${input.name} requires Web evidence, but Agent ${input.binding.agent_id} has no effective Web tool after Agent, parent and task restrictions. Retry by setting this node's \`tools\` to ["web_search","web_fetch"] (web_fetch is required for readable sources) if the Agent and parents allow them; otherwise select an Agent with web_search and web_fetch, or fix its tool policy before dispatching.${synthesisHint} No task has been started.`;
 }
