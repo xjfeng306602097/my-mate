@@ -3,8 +3,8 @@ import test from "node:test";
 import { resetTestRoot } from "./helpers.js";
 import { getProviderConnection, providerModelConfigurationRevision, recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { runWithSystemWorkspaceContext } from "../src/request-security.js";
-import { recordProviderCircuitFailure } from "../src/provider-circuit-breaker.js";
-import { normalizeModelRequirement, resolveAgentRoute, searchProviderModels } from "../src/provider-model-resolution.js";
+import { recordProviderCircuitFailure, resetProviderCircuitBreakersForTest } from "../src/provider-circuit-breaker.js";
+import { hasWorkspaceModelSelectionSignal, normalizeModelRequirement, resolveAgentRoute, searchProviderModels } from "../src/provider-model-resolution.js";
 import type { AgentVersionRecord, ProviderModelCapability } from "../src/types.js";
 import { buildProviderDagProposalContext } from "../src/planner-invocation-context.js";
 import { createSession } from "../src/session-store.js";
@@ -175,4 +175,120 @@ test("caller metadata cannot claim inferred limits were explicitly configured", 
   const result = resolveAgentRoute({ workspaceId: "default", requirement: { mode: "exact", model: "route-model", minimum_context_window: 4096 } });
   assert.equal(result.status, "blocked");
   assert.ok(result.candidates[0]?.reasons.includes("context_window_unknown"));
+});
+
+test("preferred requirement falls back to policy model or defaultRoute when primary is unverified or circuit-open", () => {
+  resetTestRoot();
+  resetProviderCircuitBreakersForTest();
+  seed("unverified-conn", ["preferred-unverified"], { verified: false });
+  seed("degraded-conn", ["preferred-degraded"]);
+  for (let i = 0; i < 3; i += 1) recordProviderCircuitFailure("degraded-conn", "preferred-degraded");
+  seed("policy-conn", ["policy-model"]);
+  seed("default-conn", ["default-model"]);
+
+  // Unverified preferred requirement falls back to Agent preferred policy model
+  const toPolicy = resolveAgentRoute({
+    workspaceId: "default",
+    agentVersion: policy("preferred", "policy-conn", "policy-model"),
+    requirement: { mode: "preferred", model: "preferred-unverified" },
+    defaultRoute: { provider_connection_id: "default-conn", model: "default-model" },
+  });
+  assert.equal(toPolicy.status, "resolved");
+  assert.equal(toPolicy.route?.provider_connection_id, "policy-conn");
+  assert.equal(toPolicy.route?.model, "policy-model");
+
+  // Circuit-open preferred requirement falls back to defaultRoute when Agent policy is inherit
+  const toDefault = resolveAgentRoute({
+    workspaceId: "default",
+    agentVersion: policy("inherit"),
+    requirement: { mode: "preferred", model: "preferred-degraded" },
+    defaultRoute: { provider_connection_id: "default-conn", model: "default-model" },
+  });
+  assert.equal(toDefault.status, "resolved");
+  assert.equal(toDefault.route?.provider_connection_id, "default-conn");
+  assert.equal(toDefault.route?.model, "default-model");
+
+  // All targets blocked preserves the primary preferred model's diagnostic reason
+  const allBlocked = resolveAgentRoute({
+    workspaceId: "default",
+    agentVersion: policy("inherit"),
+    requirement: { mode: "preferred", model: "preferred-degraded" },
+    defaultRoute: { provider_connection_id: "unverified-conn", model: "preferred-unverified" },
+  });
+  assert.equal(allBlocked.status, "blocked");
+  assert.ok(allBlocked.reasons.includes("provider_degraded"));
+  resetProviderCircuitBreakersForTest();
+});
+
+test("agent preferred routing_mode falls back to defaultRoute when requirement is omitted and policy model is unavailable", () => {
+  resetTestRoot();
+  resetProviderCircuitBreakersForTest();
+  seed("policy-conn", ["policy-model"], { verified: false });
+  seed("default-conn", ["default-model"]);
+
+  const resolved = resolveAgentRoute({
+    workspaceId: "default",
+    agentVersion: policy("preferred", "policy-conn", "policy-model"),
+    defaultRoute: { provider_connection_id: "default-conn", model: "default-model" },
+  });
+  assert.equal(resolved.status, "resolved");
+  assert.equal(resolved.route?.provider_connection_id, "default-conn");
+  assert.equal(resolved.route?.model, "default-model");
+});
+
+test("preferred requirement returns ambiguous instead of silently skipping multi-connection ambiguity", () => {
+  resetTestRoot();
+  resetProviderCircuitBreakersForTest();
+  seed("conn-a", ["shared-model"]);
+  seed("conn-b", ["shared-model"]);
+  seed("fallback-conn", ["fallback-model"]);
+
+  const result = resolveAgentRoute({
+    workspaceId: "default",
+    agentVersion: policy("preferred", "fallback-conn", "fallback-model"),
+    requirement: { mode: "preferred", model: "shared-model" },
+  });
+  assert.equal(result.status, "ambiguous");
+  assert.deepEqual(result.reasons, ["provider_model_ambiguous"]);
+});
+
+test("hasWorkspaceModelSelectionSignal matches dynamic workspace catalog and ignores short words or stopwords", () => {
+  resetTestRoot();
+  upsertProviderConnection({
+    connection_id: "terra-custom",
+    name: "TerraGateway",
+    agent_runtime: "codex",
+    provider: "custom-vendor",
+    protocol: "openai-compatible",
+    base_url: "http://127.0.0.1:19876/v1",
+    models: ["nebula-v2", "ai"],
+    default_model: "nebula-v2",
+    api_key: "fake-local-test-key",
+    status: "active",
+    metadata: { model_aliases: { "fast-terra": "nebula-v2", ok: "nebula-v2" } },
+  });
+  upsertProviderConnection({
+    connection_id: "stopword-conn",
+    name: "default",
+    agent_runtime: "codex",
+    provider: "local",
+    protocol: "openai-compatible",
+    base_url: "http://127.0.0.1:19877/v1",
+    models: ["chat", "task"],
+    default_model: "chat",
+    api_key: "fake-local-test-key",
+    status: "active",
+    metadata: {},
+  });
+
+  // Static extended keywords including Chinese adjacent without spaces
+  assert.equal(hasWorkspaceModelSelectionSignal("请用sonnet帮我分析代码", "default"), true);
+  assert.equal(hasWorkspaceModelSelectionSignal("切换到minimax执行", "default"), true);
+  // Dynamic workspace connection name, model name, and alias (including Chinese adjacent)
+  assert.equal(hasWorkspaceModelSelectionSignal("用TerraGateway来跑这个任务", "default"), true);
+  assert.equal(hasWorkspaceModelSelectionSignal("这次请用nebula-v2处理", "default"), true);
+  assert.equal(hasWorkspaceModelSelectionSignal("使用fast-terra完成分析", "default"), true);
+  // Short words (< 3 chars) and stopwords must not falsely trigger
+  assert.equal(hasWorkspaceModelSelectionSignal("please check ai and ok status", "default"), false);
+  assert.equal(hasWorkspaceModelSelectionSignal("run the default local chat task for main agent", "default"), false);
 });

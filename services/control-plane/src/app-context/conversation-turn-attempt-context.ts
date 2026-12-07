@@ -1,4 +1,5 @@
 import { buildProviderDagProposalContext, PROVIDER_DAG_RESPONSE_CONTRACT } from "../planner-invocation-context.js";
+import { hasWorkspaceModelSelectionSignal } from "../provider-model-resolution.js";
 
 import { isOrchestrationSession, type ConversationTurnResumeDirective } from '../conversation-turn-coordinator.js';
 
@@ -1601,7 +1602,7 @@ export function createConversationTurnAttemptContext(deps: ConversationTurnAttem
         // for ordinary DAG requests, but leave the round unconstrained when
         // the user explicitly names a model so the Main Agent can search the
         // catalog before submitting the proposal.
-        const modelSelectionRequested = /(?:\b(?:gpt|o\d|claude|gemini|deepseek|kimi|glm|qwen|mistral|llama)[-_\w.]*\b|模型|provider|连接)/iu.test(checkpointSourceUserText);
+        const modelSelectionRequested = hasWorkspaceModelSelectionSignal(checkpointSourceUserText, session.workspace_id || "default");
         const crossHarnessRequested = interpretation.orchestrationDecision.evidence?.signals.includes("explicit_cross_harness_execution");
         const requiredOrchestrationTool = providerDagProposalRequired && !modelSelectionRequested && !crossHarnessRequested
           ? "dag_propose"

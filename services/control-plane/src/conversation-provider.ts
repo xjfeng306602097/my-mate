@@ -147,7 +147,7 @@ import { hasFocusedAgentDelegationRequest } from "./orchestration-signals.js";
 import type { ConversationCapabilityProjection, ConversationCompletionContext } from "./conversation-capability-projection.js";
 import { isConversationWebCapabilityQuestion, isRequiredWebSource } from "./agent-task-web-contract.js";
 import { compactWeatherEvidence, WEB_SOURCE_INTERPRETATION_GUIDANCE } from "./web-weather-evidence.js";
-import { acquireProviderCircuit, recordProviderCircuitFailure, recordProviderCircuitSuccess } from "./provider-circuit-breaker.js";
+import { acquireProviderCircuit, getProviderCircuitState, recordProviderCircuitFailure, recordProviderCircuitSuccess } from "./provider-circuit-breaker.js";
 import { recordProviderFailure, recordProviderRetry } from "./control-plane-metrics.js";
 import { consumeAgentTaskInstructions, formatAgentTaskInstructionForModel } from "./agent-task-instruction-store.js";
 import { getAgentTask } from "./agent-orchestration-store.js";
@@ -548,6 +548,7 @@ function providerRouteCandidates(
   primaryConnection: ProviderConnectionRecord,
   primaryModel: string,
   binding: import("./types.js").AgentBindingSnapshot,
+  options?: { requiresTools?: boolean; hasResolvedRoute?: boolean },
 ): ProviderRouteCandidate[] {
   const policy = binding.model_routing_policy;
   const routes: ProviderRouteCandidate[] = [];
@@ -563,12 +564,21 @@ function providerRouteCandidates(
     routes.push({ connection, apiKey, model });
   };
   add(primaryConnection, primaryModel);
+  if (binding.resolved_route || options?.hasResolvedRoute) return routes;
   if (isDesktopAgentConnection(primaryConnection.connection_id) || policy?.routing_mode === "pinned") return routes;
   // Cross-connection / cross-vendor fallback is only ever taken from an explicit
-  // policy entry; the target must still pass the verified-model gate in add().
+  // policy entry; the target must still pass the verified-model, circuit-health,
+  // and tool-capability gates.
+  const requiresTools = options?.requiresTools === true;
   for (const entry of policy?.fallback_routes || []) {
     const target = getProviderConnection(entry.connection_id);
-    if (target?.status === "active" && !isDesktopAgentConnection(target.connection_id) && target.workspace_id === primaryConnection.workspace_id) add(target, entry.model);
+    if (target?.status !== "active" || isDesktopAgentConnection(target.connection_id) || target.workspace_id !== primaryConnection.workspace_id) continue;
+    if (getProviderCircuitState(target.connection_id, entry.model).state === "open") continue;
+    if (requiresTools) {
+      const verification = providerModelVerification(target, entry.model);
+      if (verification?.capabilities?.tool_definitions === false || verification?.capabilities?.tool_continuation === false) continue;
+    }
+    add(target, entry.model);
   }
   const compatible = listProviderConnections("active").filter((connection) =>
     hasVerifiedProviderModel(connection) &&
@@ -3337,7 +3347,18 @@ async function runProviderConversation(
   const contextPreparationMs = performance.now() - contextStarted;
   input.signal?.throwIfAborted();
   const fetchImpl = input.fetchImpl || providerFetchWithRetry;
-  const routes = providerRouteCandidates(connection, model, agentBinding);
+  const projectedToolNames = restoredDiscoveryResults.length
+    ? restoredAllowedToolNames
+    : (input.allowedToolNames ?? input.capabilityProjection?.allowed_tool_names);
+  const requiresToolsForFallback = input.toolsEnabled !== false
+    && (projectedToolNames === undefined || projectedToolNames === null || [...projectedToolNames].length > 0);
+  const sessionHasResolvedRoute = Boolean(
+    (input.session.metadata?.agent_binding_snapshot as import("./types.js").AgentBindingSnapshot | undefined)?.resolved_route,
+  );
+  const routes = providerRouteCandidates(connection, model, agentBinding, {
+    requiresTools: requiresToolsForFallback,
+    hasResolvedRoute: sessionHasResolvedRoute,
+  });
   if (!routes.length) throw Object.assign(new Error(`No verified Provider route is available for model ${model}.`), { code: "conversation_provider_model_unverified" });
   const firstResponseTimeoutMs = resolveConversationFirstResponseTimeoutMs({
     latencyClass: input.latencyClass || conversationLatencyClass(input.capabilityProjection),

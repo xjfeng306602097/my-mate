@@ -197,23 +197,92 @@ export function resolveAgentRoute(input: {
     || (!requestedModel ? input.defaultRoute?.provider_connection_id : null) || null;
   const required = new Set<ProviderModelCapability>(["generation", ...requirement.required_capabilities]);
   if ((input.requiredTools?.length || 0) > 0) { required.add("tool_definitions"); required.add("tool_continuation"); }
-  const candidates = allCandidates({ workspaceId: input.workspaceId, query: model, matchMode: "exact_or_alias", providerConnectionId: connectionId, requiredCapabilities: [...required], minimumContextWindow: requirement.minimum_context_window, minimumOutputTokens: requirement.minimum_output_tokens });
-  if (pinned && requestedModel && policy?.model && candidates.some((candidate) => candidate.model !== policy.model)) return blocked("pinned_model_conflict", candidates);
-  const eligible = candidates.filter((candidate) => candidate.eligible && (!pinned || !policy?.model || candidate.model === policy.model));
-  if (!eligible.length) {
-    const reasons = candidates.length ? [...new Set(candidates.flatMap((candidate) => candidate.reasons))].concat(pinned && requestedModel && policy?.model && requestedModel !== policy.model ? ["pinned_model_conflict"] : []) : ["model_unavailable"];
-    return { status: "blocked", route: null, reasons, issues: reasons, candidates };
+  const evaluateSingleTarget = (targetModel: string | null, targetConnectionId: string | null): AgentRouteResolution => {
+    const candidates = allCandidates({ workspaceId: input.workspaceId, query: targetModel, matchMode: "exact_or_alias", providerConnectionId: targetConnectionId, requiredCapabilities: [...required], minimumContextWindow: requirement.minimum_context_window, minimumOutputTokens: requirement.minimum_output_tokens });
+    if (pinned && requestedModel && policy?.model && candidates.some((candidate) => candidate.model !== policy.model)) return blocked("pinned_model_conflict", candidates);
+    const eligible = candidates.filter((candidate) => candidate.eligible && (!pinned || !policy?.model || candidate.model === policy.model));
+    if (!eligible.length) {
+      const reasons = candidates.length ? [...new Set(candidates.flatMap((candidate) => candidate.reasons))].concat(pinned && requestedModel && policy?.model && requestedModel !== policy.model ? ["pinned_model_conflict"] : []) : ["model_unavailable"];
+      return { status: "blocked", route: null, reasons, issues: reasons, candidates };
+    }
+    // A task's chosen connection breaks ties; an arbitrary catalog order never does.
+    const preferred = !targetConnectionId && input.defaultRoute?.provider_connection_id
+      ? eligible.filter((candidate) => candidate.provider_connection_id === input.defaultRoute!.provider_connection_id)
+      : [];
+    const choices = preferred.length ? preferred : eligible;
+    if (choices.length !== 1) return { status: "ambiguous", route: null, reasons: ["provider_model_ambiguous"], issues: ["provider_model_ambiguous"], candidates };
+    const selected = choices[0]!;
+    return { status: "resolved", reasons: [], issues: [], candidates, route: {
+      provider_connection_id: selected.provider_connection_id, model: selected.model, model_deployment_id: selected.model_deployment_id,
+      connection_revision: selected.connection_revision, requirement: { ...requirement, required_capabilities: CAPABILITIES.filter((name) => required.has(name)) },
+      verification_tested_at: selected.verification.tested_at,
+    } };
+  };
+  const isPreferredMode = !pinned && (requirement.mode === "preferred" || (input.requirement == null && routingMode === "preferred"));
+  if (isPreferredMode) {
+    const targets: Array<{ model: string | null; connectionId: string | null }> = [];
+    const seenTargets = new Set<string>();
+    const pushTarget = (targetModel: string | null | undefined, targetConnectionId: string | null | undefined) => {
+      const normalizedModel = targetModel?.trim() || null;
+      const normalizedConn = targetConnectionId?.trim() || null;
+      const key = `${normalizedConn || ""}\u0000${normalizedModel || ""}`;
+      if (seenTargets.has(key)) return;
+      seenTargets.add(key);
+      targets.push({ model: normalizedModel, connectionId: normalizedConn });
+    };
+    if (requirement.model) {
+      pushTarget(requirement.model, requirement.provider_connection_id || null);
+    }
+    if (routingMode === "preferred" && policy?.model) {
+      pushTarget(policy.model, requirement.provider_connection_id || policy.provider_connection_id || null);
+    }
+    if (input.defaultRoute?.model) {
+      pushTarget(input.defaultRoute.model, requirement.provider_connection_id || input.defaultRoute.provider_connection_id || null);
+    }
+    if (!targets.length) {
+      pushTarget(null, requirement.provider_connection_id || null);
+    }
+    let primaryBlocked: AgentRouteResolution | null = null;
+    for (const target of targets) {
+      const resolution = evaluateSingleTarget(target.model, target.connectionId);
+      if (resolution.status === "resolved" || resolution.status === "ambiguous") return resolution;
+      primaryBlocked ??= resolution;
+    }
+    return primaryBlocked || blocked("model_unavailable");
   }
-  // A task's chosen connection breaks ties; an arbitrary catalog order never does.
-  const preferred = !connectionId && input.defaultRoute?.provider_connection_id
-    ? eligible.filter((candidate) => candidate.provider_connection_id === input.defaultRoute!.provider_connection_id)
-    : [];
-  const choices = preferred.length ? preferred : eligible;
-  if (choices.length !== 1) return { status: "ambiguous", route: null, reasons: ["provider_model_ambiguous"], issues: ["provider_model_ambiguous"], candidates };
-  const selected = choices[0]!;
-  return { status: "resolved", reasons: [], issues: [], candidates, route: {
-    provider_connection_id: selected.provider_connection_id, model: selected.model, model_deployment_id: selected.model_deployment_id,
-    connection_revision: selected.connection_revision, requirement: { ...requirement, required_capabilities: CAPABILITIES.filter((name) => required.has(name)) },
-    verification_tested_at: selected.verification.tested_at,
-  } };
+  return evaluateSingleTarget(model, connectionId);
+}
+
+const MODEL_SELECTION_SIGNAL_PATTERN = /(?:(?:^|[^a-z0-9_])(?:gpt|o\d|claude|sonnet|opus|haiku|gemini|deepseek|kimi|glm|qwen|mistral|llama|minimax|doubao|hunyuan|codex|openrouter)[-\w.]*|模型|厂商|provider|连接)/iu;
+const MODEL_SELECTION_STOPWORDS = new Set([
+  "default", "local", "custom", "primary", "agent", "chat", "task", "main", "test",
+]);
+
+export function hasWorkspaceModelSelectionSignal(userText: string, workspaceId = "default"): boolean {
+  if (!userText || !userText.trim()) return false;
+  if (MODEL_SELECTION_SIGNAL_PATTERN.test(userText)) return true;
+  const normalizedWorkspaceId = workspaceId.trim() || "default";
+  if (getActiveWorkspaceId() && getActiveWorkspaceId() !== normalizedWorkspaceId) return false;
+  const lowerText = userText.toLowerCase();
+  const connections = listProviderConnections("active").filter(
+    (connection) => (connection.workspace_id || "default") === normalizedWorkspaceId,
+  );
+  for (const connection of connections) {
+    const aliases = isPlainObject(connection.metadata?.model_aliases)
+      ? Object.keys(connection.metadata.model_aliases)
+      : [];
+    const terms = [
+      connection.name,
+      connection.provider,
+      ...connection.models,
+      ...(connection.default_model ? [connection.default_model] : []),
+      ...aliases,
+    ];
+    for (const rawTerm of terms) {
+      const token = String(rawTerm || "").trim().toLowerCase();
+      if (token.length < 3 || MODEL_SELECTION_STOPWORDS.has(token)) continue;
+      if (lowerText.includes(token)) return true;
+    }
+  }
+  return false;
 }

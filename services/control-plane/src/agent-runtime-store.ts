@@ -32,6 +32,7 @@ import { providerModelConfigurationRevision, resolveProviderModelLimits } from "
 import { nowIso, slugify } from "./utils.js";
 import { listPrimaryAgentRuns, readPrimaryAgentRun, writePrimaryAgentRun } from "./relational/workflow/primary-store.js";
 import {
+  deletePrimaryAgentDefinition,
   listPrimaryAgentDefinitions,
   listPrimaryModelDeployments,
   readPrimaryAgentDefinition,
@@ -798,6 +799,66 @@ export function upsertAgentDefinition(input: {
   write(file(AGENT_DEFINITIONS_DIR, agentId), definition);
   write(versionFile(agentId, versionNumber), version);
   return { definition, version };
+}
+
+export function pruneTaskScopedAgents(input: {
+  workspaceId?: string;
+  activeSessionIds: ReadonlySet<string>;
+  referencedAgentIds: ReadonlySet<string>;
+  archiveAfterMs?: number;
+  deleteAfterMs?: number;
+  nowMs?: number;
+}): { archived: string[]; deleted: string[] } {
+  const workspaceId = input.workspaceId || "default";
+  const archiveAfterMs = input.archiveAfterMs ?? 24 * 60 * 60 * 1000;
+  const deleteAfterMs = input.deleteAfterMs ?? 7 * 24 * 60 * 60 * 1000;
+  const nowMs = input.nowMs ?? Date.now();
+  const archived: string[] = [];
+  const deleted: string[] = [];
+
+  for (const definition of listAgentDefinitions(workspaceId)) {
+    if (definition.metadata?.task_scoped !== true) continue;
+    const taskSessionId = typeof definition.metadata.task_session_id === "string"
+      ? definition.metadata.task_session_id
+      : null;
+    if (taskSessionId && input.activeSessionIds.has(taskSessionId)) continue;
+    if (input.referencedAgentIds.has(definition.agent_id)) continue;
+
+    const referenceTimestamp = Date.parse(definition.updated_at || definition.created_at);
+    if (!Number.isFinite(referenceTimestamp)) continue;
+    const ageMs = nowMs - referenceTimestamp;
+
+    if (ageMs >= deleteAfterMs) {
+      deletePrimaryAgentDefinition(definition.agent_id, workspaceId);
+      const versionDir = path.join(AGENT_VERSIONS_DIR, encodeURIComponent(definition.agent_id));
+      const versionFiles = new Set<string>(storage().listJsonFiles(versionDir));
+      for (let v = 1; v <= Math.max(definition.latest_version, 1); v += 1) {
+        versionFiles.add(versionFile(definition.agent_id, v));
+      }
+      for (const targetVersionFile of versionFiles) {
+        storage().removeJson(targetVersionFile);
+      }
+      storage().removeJson(file(AGENT_DEFINITIONS_DIR, definition.agent_id));
+      deleted.push(definition.agent_id);
+      continue;
+    }
+
+    if (ageMs >= archiveAfterMs && definition.status === "active") {
+      const updatedDefinition: AgentDefinitionRecord = {
+        ...definition,
+        status: "disabled",
+        metadata: {
+          ...definition.metadata,
+          archived_at: new Date(nowMs).toISOString(),
+        },
+      };
+      writePrimaryAgentDefinition(updatedDefinition);
+      write(file(AGENT_DEFINITIONS_DIR, definition.agent_id), updatedDefinition);
+      archived.push(definition.agent_id);
+    }
+  }
+
+  return { archived, deleted };
 }
 
 export function repairAgentProviderBindings(input: {

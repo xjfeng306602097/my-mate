@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { postJson, resetTestRoot, startTestServer } from "./helpers.js";
 import { generateProviderConversationReply, streamProviderConversationReply, convertHistoryForRoute } from "../src/conversation-provider.js";
-import { resetProviderCircuitBreakersForTest } from "../src/provider-circuit-breaker.js";
-import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { recordProviderCircuitFailure, resetProviderCircuitBreakersForTest } from "../src/provider-circuit-breaker.js";
+import { getProviderConnection, providerModelConfigurationRevision, recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { createConversationAction, completeConversationAction } from "../src/conversation-action-store.js";
 import { listSessionMessages } from "../src/session-message-store.js";
 import { getSession, saveSession } from "../src/session-store.js";
@@ -137,4 +137,154 @@ test("mid-tool-loop switch keeps tool results for the target wire format", async
     assert.equal(asst?.reasoning_content, undefined);
     assert.ok(msgs.some((m) => m.role === "tool" && m.tool_call_id === "tc1"));
   } finally { await server.close(); resetProviderCircuitBreakersForTest(); }
+});
+
+test("resolved_route binding never falls back to same-connection fallback_models or cross-vendor fallback_routes", async () => {
+  resetTestRoot();
+  resetProviderCircuitBreakersForTest();
+  const primaryConn = upsertProviderConnection({
+    connection_id: "cv-locked", name: "cv-locked", agent_runtime: "glm", provider: "anthropic-like",
+    protocol: "anthropic-messages", base_url: "https://locked.example",
+    models: ["claude-locked", "claude-backup"], default_model: "claude-locked",
+    credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "secret-locked", status: "active", metadata: {},
+  } as never);
+  recordProviderConnectionVerification(primaryConn.connection_id, {
+    status: "verified", tested_at: "2026-09-29T00:00:00.000Z", detail: "t", duration_ms: 1, model: "claude-locked",
+    capabilities: { generation: true, tool_definitions: true, tool_continuation: true },
+  });
+  recordProviderConnectionVerification(primaryConn.connection_id, {
+    status: "verified", tested_at: "2026-09-29T00:00:00.000Z", detail: "t", duration_ms: 1, model: "claude-backup",
+    capabilities: { generation: true, tool_definitions: true, tool_continuation: true },
+  });
+  addConn("cv-o", "gpt-x", "openai-compatible", "openai-like", "https://o.example", true);
+
+  const server = await startTestServer();
+  try {
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "hello", provider_connection_id: "cv-locked", model: "claude-locked", defer_conversation_reply: true,
+    });
+    const session = getSession(String(created.body.session.session_id))!;
+    const refreshedConn = getProviderConnection("cv-locked")!;
+    const revision = providerModelConfigurationRevision(refreshedConn, "claude-locked");
+    const binding = session.metadata.agent_binding_snapshot as Record<string, unknown>;
+    binding.provider_connection_id = "cv-locked";
+    binding.model = "claude-locked";
+    binding.connection_revision = revision;
+    binding.model_deployment_id = "deployment_cv-locked_claude-locked";
+    binding.model_routing_policy = {
+      routing_mode: "preferred",
+      routing_preference: "balanced",
+      fallback_models: ["claude-backup"],
+      fallback_routes: [{ connection_id: "cv-o", model: "gpt-x" }],
+      allow_model_escalation: true,
+    };
+    binding.resolved_route = {
+      provider_connection_id: "cv-locked",
+      model: "claude-locked",
+      model_deployment_id: "deployment_cv-locked_claude-locked",
+      connection_revision: revision,
+      requirement: {
+        mode: "exact", model: "claude-locked", provider_connection_id: "cv-locked",
+        required_capabilities: ["generation"], minimum_context_window: null, minimum_output_tokens: null, fallback: "forbid",
+      },
+      verification_tested_at: "2026-09-29T00:00:00.000Z",
+    };
+    session.metadata.agent_binding_snapshot = binding;
+    saveSession(session);
+
+    const calledModels: string[] = [];
+    const fetchImpl: typeof fetch = async (url, init) => {
+      const parsed = JSON.parse(String(init?.body || "{}")) as { model?: string };
+      calledModels.push(`${String(url)}:${parsed.model || ""}`);
+      if (String(url).includes("locked.example") && parsed.model === "claude-locked") {
+        return new Response("overloaded", { status: 529 });
+      }
+      throw new Error(`must not fall back to ${String(url)}:${parsed.model}`);
+    };
+    await assert.rejects(generateProviderConversationReply({
+      session, messages: listSessionMessages(session.session_id), fetchImpl, toolsEnabled: false,
+    }));
+    assert.ok(calledModels.every((entry) => entry.includes("locked.example") && entry.endsWith(":claude-locked")));
+  } finally {
+    await server.close();
+    resetProviderCircuitBreakersForTest();
+  }
+});
+
+test("cross-vendor fallback skips circuit-open and tool-incapable targets", async () => {
+  resetTestRoot();
+  resetProviderCircuitBreakersForTest();
+  addConn("cv-a", "claude-x", "anthropic-messages", "anthropic-like", "https://a.example");
+  addConn("cv-open", "gpt-open", "openai-compatible", "openai-like", "https://open.example");
+  for (let i = 0; i < 3; i += 1) recordProviderCircuitFailure("cv-open", "gpt-open");
+
+  const noToolConn = upsertProviderConnection({
+    connection_id: "cv-notools", name: "cv-notools", agent_runtime: "glm", provider: "openai-like",
+    protocol: "openai-compatible", base_url: "https://notools.example",
+    models: ["gpt-notools"], default_model: "gpt-notools",
+    credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "secret-notools", status: "active", metadata: {},
+  } as never);
+  recordProviderConnectionVerification(noToolConn.connection_id, {
+    status: "verified", tested_at: new Date().toISOString(), detail: "no tools", duration_ms: 1, model: "gpt-notools",
+    capabilities: { generation: true, tool_definitions: false, tool_continuation: false },
+  });
+
+  const healthyConn = upsertProviderConnection({
+    connection_id: "cv-ok", name: "cv-ok", agent_runtime: "glm", provider: "openai-like",
+    protocol: "openai-compatible", base_url: "https://ok.example",
+    models: ["gpt-ok"], default_model: "gpt-ok",
+    credential_source: "managed", credential_env: "GLM_API_KEY", api_key: "secret-ok", status: "active", metadata: {},
+  } as never);
+  recordProviderConnectionVerification(healthyConn.connection_id, {
+    status: "verified", tested_at: new Date().toISOString(), detail: "ok", duration_ms: 1, model: "gpt-ok",
+    capabilities: { generation: true, tool_definitions: true, tool_continuation: true },
+  });
+
+  const server = await startTestServer();
+  try {
+    const created = await postJson(`${server.baseUrl}/api/sessions`, {
+      initial_message: "hello", provider_connection_id: "cv-a", model: "claude-x", defer_conversation_reply: true,
+    });
+    const session = getSession(String(created.body.session.session_id))!;
+    const binding = session.metadata.agent_binding_snapshot as Record<string, unknown>;
+    binding.model_routing_policy = {
+      routing_mode: "preferred",
+      routing_preference: "balanced",
+      fallback_models: [],
+      fallback_routes: [
+        { connection_id: "cv-open", model: "gpt-open" },
+        { connection_id: "cv-notools", model: "gpt-notools" },
+        { connection_id: "cv-ok", model: "gpt-ok" },
+      ],
+      allow_model_escalation: false,
+    };
+    session.metadata.agent_binding_snapshot = binding;
+    saveSession(session);
+
+    const visited: string[] = [];
+    const fetchImpl: typeof fetch = async (url) => {
+      visited.push(String(url));
+      if (String(url).includes("a.example")) return new Response("overloaded", { status: 529 });
+      if (String(url).includes("open.example")) throw new Error("must skip circuit-open target");
+      if (String(url).includes("notools.example")) throw new Error("must skip tool-incapable target");
+      return new Response(JSON.stringify({
+        model: "gpt-ok",
+        choices: [{ finish_reason: "stop", message: { role: "assistant", content: "from healthy fallback" } }],
+        usage: { prompt_tokens: 3, completion_tokens: 2 },
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+
+    const reply = await generateProviderConversationReply({
+      session,
+      messages: listSessionMessages(session.session_id),
+      fetchImpl,
+      allowedToolNames: ["web_fetch"],
+    });
+    assert.equal(reply.text, "from healthy fallback");
+    assert.equal(reply.evidence.provider_connection_id, "cv-ok");
+    assert.equal(visited.some((u) => u.includes("open.example") || u.includes("notools.example")), false);
+  } finally {
+    await server.close();
+    resetProviderCircuitBreakersForTest();
+  }
 });

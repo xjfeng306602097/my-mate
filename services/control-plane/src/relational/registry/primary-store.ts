@@ -91,6 +91,17 @@ export function writePrimaryModelDeployment(value: ModelDeploymentRecord): boole
 export function readPrimaryAgentDefinition(id: string, workspaceId?: string): AgentDefinitionRecord | null | undefined { return withRegistryRelationalPrimary((db) => { const value = db.prepare(`SELECT * FROM agent_definitions WHERE agent_id=?${workspaceId ? " AND workspace_id=?" : ""}`).get(...(workspaceId ? [id, workspaceId] : [id])); return value ? readAgentDefinition(value) : null; }); }
 export function listPrimaryAgentDefinitions(workspaceId?: string): AgentDefinitionRecord[] | undefined { return withRegistryRelationalPrimary((db) => (workspaceId ? db.prepare("SELECT * FROM agent_definitions WHERE workspace_id=? ORDER BY name,agent_id").all(workspaceId) : db.prepare("SELECT * FROM agent_definitions ORDER BY name,agent_id").all()).map(readAgentDefinition)); }
 export function writePrimaryAgentDefinition(value: AgentDefinitionRecord): boolean { const result = withRegistryRelationalPrimary((db) => { new RegistryRepository(db).insertAgentDefinition(value); return true; }); return result === true; }
+export function deletePrimaryAgentDefinition(agentId: string, workspaceId: string): boolean {
+  const result = withRegistryRelationalPrimary((db) => db.transaction(() => {
+    db.prepare("DELETE FROM agent_skill_allowlist WHERE agent_id=?").run(agentId);
+    db.prepare("DELETE FROM agent_skill_denylist WHERE agent_id=?").run(agentId);
+    db.prepare("DELETE FROM agent_binding_snapshots WHERE agent_id=? AND workspace_id=?").run(agentId, workspaceId);
+    db.prepare("DELETE FROM agent_versions WHERE agent_id=? AND workspace_id=?").run(agentId, workspaceId);
+    const deleted = db.prepare("DELETE FROM agent_definitions WHERE agent_id=? AND workspace_id=?").run(agentId, workspaceId) as { changes?: number };
+    return Number(deleted.changes || 0) > 0;
+  }));
+  return result === true;
+}
 export function readPrimaryAgentVersion(agentId: string, version: number, workspaceId?: string): AgentVersionRecord | null | undefined { return withRegistryRelationalPrimary((db) => { const value = db.prepare(`SELECT * FROM agent_versions WHERE agent_id=? AND version=?${workspaceId ? " AND workspace_id=?" : ""}`).get(...(workspaceId ? [agentId, version, workspaceId] : [agentId, version])); return value ? readAgentVersion(value) : null; }); }
 export function writePrimaryAgentVersion(value: AgentVersionRecord): boolean { const result = withRegistryRelationalPrimary((db) => { const repository = new RegistryRepository(db); repository.insertAgentVersion(value); repository.applyAgentSkillPolicies({ agentId: value.agent_id, version: value.version, allowed: value.skill_policy.locked_skills, denied: value.skill_policy.denied_skills }); return true; }); return result === true; }
 export function readPrimaryAgentBindingSnapshot(id: string): AgentBindingSnapshot | null | undefined { return withRegistryRelationalPrimary((db) => { const value = db.prepare("SELECT * FROM agent_binding_snapshots WHERE binding_id=?").get(id); return value ? readSnapshot(value) : null; }); }
