@@ -239,8 +239,22 @@ export function registerProposalReviewRoutes(
       });
     }
     const normalizedAssignments = req.body.assignments.map(dependencies.normalizeDagProposalAssignment);
+    const rebaselineNodeIds = new Set<string>();
     const proposal = updateDagProposal(sessionId, proposalId, (current) => {
-      const byNode = new Map(normalizedAssignments.map((assignment) => [assignment.node_id, assignment]));
+      const previousByNode = new Map(current.assignments.map((item) => [item.node_id, item]));
+      const sanitizedAssignments = normalizedAssignments.map((assignment) => {
+        const previous = previousByNode.get(assignment.node_id);
+        const targetChanged = !previous
+          || previous.agent_id !== assignment.agent_id
+          || previous.provider !== assignment.provider
+          || previous.model !== assignment.model
+          || JSON.stringify(previous.model_requirement || null) !== JSON.stringify(assignment.model_requirement || null)
+          || previous.metadata?.agent_version !== assignment.metadata?.agent_version;
+        if (!targetChanged) return assignment;
+        rebaselineNodeIds.add(assignment.node_id);
+        return { ...assignment, resolved_route: null };
+      });
+      const byNode = new Map(sanitizedAssignments.map((assignment) => [assignment.node_id, assignment]));
       const dagDefinition = current.dag_definition ? normalizeDagDefinition({
         ...current.dag_definition,
         revision: current.dag_definition.revision + 1,
@@ -259,11 +273,10 @@ export function registerProposalReviewRoutes(
           const modelRequirement = modelRequirementForAssignmentEdit({
             node,
             incoming: assignment,
-            previous: current.assignments.find((item) => item.node_id === node.node_id),
+            previous: previousByNode.get(node.node_id),
           });
-          return {
+          const nextNode = {
             ...node,
-            ...(modelRequirement ? { model_requirement: modelRequirement } : {}),
             agent_selector: node.agent_selector ? {
               ...node.agent_selector,
               agent_id: assignment.agent_id,
@@ -278,10 +291,13 @@ export function registerProposalReviewRoutes(
               allowed_tools_explicit: assignment.metadata.allowed_tools_explicit === true,
             },
           };
+          if (modelRequirement) nextNode.model_requirement = modelRequirement;
+          else delete nextNode.model_requirement;
+          return nextNode;
         }),
       }, { allowUnassignedAgentSelectors: true }) : null;
       const { last_confirmation_error: _lastConfirmationError, ...metadata } = current.metadata;
-      return { ...current, assignments: normalizedAssignments, dag_definition: dagDefinition, metadata };
+      return { ...current, assignments: sanitizedAssignments, dag_definition: dagDefinition, metadata };
     });
     if (!proposal) {
       return res.status(404).json({
@@ -293,6 +309,7 @@ export function registerProposalReviewRoutes(
       proposal,
       workspaceId: session.workspace_id || "default",
       availableToolNames: getConversationCapabilityToolNames(session.workspace_id || "default"),
+      rebaseline: rebaselineNodeIds,
     });
     return res.json({ proposal: refreshed.proposal, capability_plan: refreshed.plan });
   });

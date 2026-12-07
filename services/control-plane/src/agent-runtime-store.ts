@@ -33,6 +33,7 @@ import { nowIso, slugify } from "./utils.js";
 import { listPrimaryAgentRuns, readPrimaryAgentRun, writePrimaryAgentRun } from "./relational/workflow/primary-store.js";
 import {
   deletePrimaryAgentDefinition,
+  hasPrimaryAgentBindingSnapshots,
   listPrimaryAgentDefinitions,
   listPrimaryModelDeployments,
   readPrimaryAgentDefinition,
@@ -801,6 +802,14 @@ export function upsertAgentDefinition(input: {
   return { definition, version };
 }
 
+function hasAgentBindingSnapshots(agentId: string, workspaceId: string): boolean {
+  if (hasPrimaryAgentBindingSnapshots(agentId, workspaceId)) return true;
+  return storage().listJsonFiles(AGENT_BINDING_SNAPSHOTS_DIR).some((filePath) => {
+    const snapshot = read<AgentBindingSnapshot>(filePath);
+    return snapshot?.agent_id === agentId && (snapshot.workspace_id || "default") === workspaceId;
+  });
+}
+
 export function pruneTaskScopedAgents(input: {
   workspaceId?: string;
   activeSessionIds: ReadonlySet<string>;
@@ -828,8 +837,8 @@ export function pruneTaskScopedAgents(input: {
     if (!Number.isFinite(referenceTimestamp)) continue;
     const ageMs = nowMs - referenceTimestamp;
 
-    if (ageMs >= deleteAfterMs) {
-      deletePrimaryAgentDefinition(definition.agent_id, workspaceId);
+    if (ageMs >= deleteAfterMs && !hasAgentBindingSnapshots(definition.agent_id, workspaceId)) {
+      deletePrimaryAgentDefinition(definition.agent_id, workspaceId, { preserveBindingSnapshots: true });
       const versionDir = path.join(AGENT_VERSIONS_DIR, encodeURIComponent(definition.agent_id));
       const versionFiles = new Set<string>(storage().listJsonFiles(versionDir));
       for (let v = 1; v <= Math.max(definition.latest_version, 1); v += 1) {

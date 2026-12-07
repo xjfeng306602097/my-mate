@@ -321,13 +321,13 @@ function assertValid(record: ProviderConnectionRecord): void {
   }
 }
 
-export function listProviderConnections(status?: RegistryStatus): ProviderConnectionRecord[] {
-  const workspaceId = getActiveWorkspaceId();
+export function listProviderConnections(status?: RegistryStatus, explicitWorkspaceId?: string): ProviderConnectionRecord[] {
+  const workspaceId = explicitWorkspaceId?.trim() || getActiveWorkspaceId();
   const relational = listPrimaryProviders(workspaceId || undefined);
   if (relational !== undefined) return relational.map(normalizeRecord).filter((item) => !status || item.status === status);
   return getJsonStorageBackend().listJsonFiles(PROVIDER_CONNECTIONS_DIR)
     .map((file) => readAndMigrateRecord(file))
-    .filter((item) => !workspaceId || item.workspace_id === workspaceId)
+    .filter((item) => !workspaceId || (item.workspace_id || "default") === workspaceId)
     .filter((item) => !status || item.status === status)
     .sort((left, right) => left.connection_id.localeCompare(right.connection_id));
 }

@@ -43,12 +43,84 @@ function proposalRoutingContext(sessionId: string) {
   };
 }
 
-function assignmentsWithRoutes(assignments: DagProposalRecord["assignments"], plan: AgentCapabilityPlanRecord | null): DagProposalRecord["assignments"] {
+function assignmentModelRequirementSignature(requirement: AgentRequirement["model_requirement"] | null | undefined): string {
+  if (!requirement) return "none";
+  return JSON.stringify({
+    mode: requirement.mode,
+    model: requirement.model || null,
+    provider_connection_id: requirement.provider_connection_id || null,
+    minimum_context_window: requirement.minimum_context_window ?? null,
+    minimum_output_tokens: requirement.minimum_output_tokens ?? null,
+  });
+}
+
+function hasAssignmentRouteTargetChanged(
+  assignment: DagProposalRecord["assignments"][number],
+  requirement: AgentRequirement | undefined,
+): boolean {
+  const existingRoute = assignment.resolved_route;
+  if (!existingRoute) return false;
+  if (!requirement?.model_requirement) return true;
+  if (assignmentModelRequirementSignature(requirement.model_requirement) !== assignmentModelRequirementSignature(existingRoute.requirement)) {
+    return true;
+  }
+  const previousAgentId = typeof assignment.metadata?.resolved_route_agent_id === "string"
+    ? assignment.metadata.resolved_route_agent_id.trim()
+    : null;
+  if (previousAgentId && assignment.agent_id && previousAgentId !== assignment.agent_id) {
+    return true;
+  }
+  const previousAgentVersion = typeof assignment.metadata?.resolved_route_agent_version === "number"
+    ? assignment.metadata.resolved_route_agent_version
+    : null;
+  const currentAgentVersion = typeof assignment.metadata?.agent_version === "number"
+    ? assignment.metadata.agent_version
+    : null;
+  if (previousAgentVersion !== null && currentAgentVersion !== null && previousAgentVersion !== currentAgentVersion) {
+    return true;
+  }
+  if (assignment.provider && assignment.provider !== existingRoute.provider_connection_id) {
+    return true;
+  }
+  if (assignment.model && assignment.model !== existingRoute.model) {
+    return true;
+  }
+  return false;
+}
+
+function assignmentsWithRoutes(
+  assignments: DagProposalRecord["assignments"],
+  plan: AgentCapabilityPlanRecord | null,
+  rebaselineNodeIds?: ReadonlySet<string> | boolean,
+): DagProposalRecord["assignments"] {
   if (!plan) return assignments;
   return assignments.map((assignment) => {
     const requirement = plan.requirements.find((item) => item.node_id === assignment.node_id);
-    if (!requirement?.model_requirement) return assignment;
-    return { ...assignment, model_requirement: requirement.model_requirement, resolved_route: assignment.resolved_route || plan.selected_bindings[requirement.requirement_id]?.resolved_route || null };
+    const rebaseline = rebaselineNodeIds === true
+      || (rebaselineNodeIds instanceof Set && rebaselineNodeIds.has(assignment.node_id))
+      || hasAssignmentRouteTargetChanged(assignment, requirement);
+    if (!requirement?.model_requirement) {
+      if (!assignment.resolved_route && !assignment.model_requirement) return assignment;
+      const { resolved_route_agent_id: _a, resolved_route_agent_version: _v, ...restMeta } = assignment.metadata || {};
+      return { ...assignment, model_requirement: null, resolved_route: null, metadata: restMeta };
+    }
+    const selected = plan.selected_bindings[requirement.requirement_id] || null;
+    const nextRoute = rebaseline
+      ? (selected?.resolved_route || null)
+      : (assignment.resolved_route || selected?.resolved_route || null);
+    const nextMeta = nextRoute && selected
+      ? {
+          ...(assignment.metadata || {}),
+          resolved_route_agent_id: selected.agent_id,
+          resolved_route_agent_version: selected.agent_version,
+        }
+      : (assignment.metadata || {});
+    return {
+      ...assignment,
+      model_requirement: requirement.model_requirement,
+      resolved_route: nextRoute,
+      metadata: nextMeta,
+    };
   });
 }
 
@@ -341,6 +413,7 @@ export function refreshDagProposalCapabilityPlan(input: {
   workspaceId?: string;
   availableToolNames?: Iterable<string>;
   createdAt?: string;
+  rebaseline?: boolean | ReadonlySet<string>;
 }): { proposal: DagProposalRecord; plan: AgentCapabilityPlanRecord | null } {
   if (!input.proposal.dag_definition) {
     return { proposal: input.proposal, plan: null };
@@ -368,9 +441,17 @@ export function refreshDagProposalCapabilityPlan(input: {
     additionalGaps: [...proposalWebToolGaps(input.proposal.dag_definition), ...proposalFileCapabilityGaps(input.proposal.dag_definition)],
     createdAt: timestamp,
   });
+  const rebaselineNodes = new Set<string>();
   for (const assignment of input.proposal.assignments) {
-    if (!assignment.resolved_route) continue;
     const requirement = plan.requirements.find((item) => item.node_id === assignment.node_id);
+    const shouldRebaseline = input.rebaseline === true
+      || (input.rebaseline instanceof Set && input.rebaseline.has(assignment.node_id))
+      || hasAssignmentRouteTargetChanged(assignment, requirement);
+    if (shouldRebaseline) {
+      rebaselineNodes.add(assignment.node_id);
+      continue;
+    }
+    if (!assignment.resolved_route) continue;
     const nextRoute = requirement ? plan.selected_bindings[requirement.requirement_id]?.resolved_route : null;
     if (!requirement || !nextRoute || (nextRoute.provider_connection_id === assignment.resolved_route.provider_connection_id
       && nextRoute.model === assignment.resolved_route.model
@@ -396,7 +477,7 @@ export function refreshDagProposalCapabilityPlan(input: {
   }
   const proposal = updateDagProposal(input.proposal.session_id, input.proposal.proposal_id, (current) => ({
     ...current,
-    assignments: assignmentsWithRoutes(current.assignments, plan),
+    assignments: assignmentsWithRoutes(current.assignments, plan, input.rebaseline === true ? true : rebaselineNodes),
     warnings: [...new Set(warnings)],
     metadata: {
       ...current.metadata,

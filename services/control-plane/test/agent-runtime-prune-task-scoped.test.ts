@@ -2,12 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { resetTestRoot } from "./helpers.js";
 import {
+  createAgentBindingSnapshot,
   getAgentDefinition,
   getPublishedAgentVersion,
   listAgentDefinitions,
   pruneTaskScopedAgents,
   upsertAgentDefinition,
 } from "../src/agent-runtime-store.js";
+import { deletePrimaryAgentDefinition } from "../src/relational/registry/primary-store.js";
+import { recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
+import { runTaskScopedAgentMaintenance } from "../src/startup-migrations.js";
 
 test("pruneTaskScopedAgents preserves regular, active-session, and referenced agents while archiving and deleting stale orphans", () => {
   resetTestRoot();
@@ -109,4 +113,70 @@ test("pruneTaskScopedAgents preserves regular, active-session, and referenced ag
   assert.ok(getAgentDefinition(regular.definition.agent_id, "default"));
   assert.ok(getAgentDefinition(activeSessionAgent.definition.agent_id, "default"));
   assert.ok(getAgentDefinition(referencedAgent.definition.agent_id, "default"));
+});
+
+test("deletePrimaryAgentDefinition rejects wrong workspace and runTaskScopedAgentMaintenance preserves snapshot-bound agents", () => {
+  resetTestRoot();
+  upsertProviderConnection({
+    connection_id: "prune-conn",
+    name: "Prune Conn",
+    agent_runtime: "codex",
+    protocol: "openai-compatible",
+    base_url: "http://127.0.0.1:19890/v1",
+    models: ["prune-model"],
+    default_model: "prune-model",
+    api_key: "fake-local-test-key",
+    status: "active",
+    metadata: {},
+  });
+  recordProviderConnectionVerification("prune-conn", {
+    status: "verified",
+    tested_at: new Date().toISOString(),
+    model: "prune-model",
+    duration_ms: 1,
+    detail: "ok",
+    capabilities: { generation: true, tool_definitions: true, tool_continuation: true },
+  });
+
+  const boundOrphan = upsertAgentDefinition({
+    workspaceId: "default",
+    agentId: "task-agent-with-snapshot",
+    name: "Snapshot Bound Orphan",
+    metadata: { task_scoped: true, task_session_id: "sess-historical" },
+    version: {
+      role: "worker",
+      model_policy: { routing_mode: "pinned", deployment_id: null, provider_connection_id: "prune-conn", model: "prune-model", allow_runtime_override: false },
+    },
+  });
+  // Persist a historical binding snapshot referencing this agent
+  createAgentBindingSnapshot({
+    workspaceId: "default",
+    agentId: boundOrphan.definition.agent_id,
+    providerConnectionId: "prune-conn",
+    model: "prune-model",
+  });
+
+  // Wrong workspace delete must return false and leave the agent intact
+  assert.equal(deletePrimaryAgentDefinition(boundOrphan.definition.agent_id, "wrong-workspace"), false);
+  assert.ok(getAgentDefinition(boundOrphan.definition.agent_id, "default"));
+
+  const createdMs = Date.parse(boundOrphan.definition.updated_at);
+  const dayMs = 24 * 60 * 60 * 1000;
+
+  // Even past deleteAfterMs, an agent with historical binding snapshots is archived (disabled) instead of hard-deleted
+  const maintenance = runTaskScopedAgentMaintenance({
+    workspaceId: "default",
+    nowMs: createdMs + 10 * dayMs,
+    force: true,
+  });
+  assert.equal(maintenance.skipped, false);
+  assert.equal(maintenance.deleted.includes(boundOrphan.definition.agent_id), false);
+  assert.ok(getAgentDefinition(boundOrphan.definition.agent_id, "default"));
+
+  // Immediate second call without force is throttled
+  const throttled = runTaskScopedAgentMaintenance({
+    workspaceId: "default",
+    nowMs: createdMs + 10 * dayMs + 1_000,
+  });
+  assert.equal(throttled.skipped, true);
 });

@@ -202,7 +202,11 @@ export function resolveAgentRoute(input: {
     if (pinned && requestedModel && policy?.model && candidates.some((candidate) => candidate.model !== policy.model)) return blocked("pinned_model_conflict", candidates);
     const eligible = candidates.filter((candidate) => candidate.eligible && (!pinned || !policy?.model || candidate.model === policy.model));
     if (!eligible.length) {
-      const reasons = candidates.length ? [...new Set(candidates.flatMap((candidate) => candidate.reasons))].concat(pinned && requestedModel && policy?.model && requestedModel !== policy.model ? ["pinned_model_conflict"] : []) : ["model_unavailable"];
+      const reasons = candidates.length
+        ? [...new Set(candidates.flatMap((candidate) => candidate.reasons))].concat(
+            pinned && requestedModel && policy?.model && requestedModel !== policy.model ? ["pinned_model_conflict"] : [],
+          )
+        : [pinned && requestedModel && policy?.model && requestedModel !== policy.model ? "pinned_model_conflict" : "provider_model_unavailable"];
       return { status: "blocked", route: null, reasons, issues: reasons, candidates };
     }
     // A task's chosen connection breaks ties; an arbitrary catalog order never does.
@@ -248,7 +252,7 @@ export function resolveAgentRoute(input: {
       if (resolution.status === "resolved" || resolution.status === "ambiguous") return resolution;
       primaryBlocked ??= resolution;
     }
-    return primaryBlocked || blocked("model_unavailable");
+    return primaryBlocked || blocked("provider_model_unavailable");
   }
   return evaluateSingleTarget(model, connectionId);
 }
@@ -257,14 +261,18 @@ const MODEL_SELECTION_SIGNAL_PATTERN = /(?:(?:^|[^a-z0-9_])(?:gpt|o\d|claude|son
 const MODEL_SELECTION_STOPWORDS = new Set([
   "default", "local", "custom", "primary", "agent", "chat", "task", "main", "test",
 ]);
+const PURE_ASCII_MODEL_TOKEN = /^[a-z0-9._-]+$/i;
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
 
 export function hasWorkspaceModelSelectionSignal(userText: string, workspaceId = "default"): boolean {
   if (!userText || !userText.trim()) return false;
   if (MODEL_SELECTION_SIGNAL_PATTERN.test(userText)) return true;
   const normalizedWorkspaceId = workspaceId.trim() || "default";
-  if (getActiveWorkspaceId() && getActiveWorkspaceId() !== normalizedWorkspaceId) return false;
   const lowerText = userText.toLowerCase();
-  const connections = listProviderConnections("active").filter(
+  const connections = listProviderConnections("active", normalizedWorkspaceId).filter(
     (connection) => (connection.workspace_id || "default") === normalizedWorkspaceId,
   );
   for (const connection of connections) {
@@ -281,7 +289,12 @@ export function hasWorkspaceModelSelectionSignal(userText: string, workspaceId =
     for (const rawTerm of terms) {
       const token = String(rawTerm || "").trim().toLowerCase();
       if (token.length < 3 || MODEL_SELECTION_STOPWORDS.has(token)) continue;
-      if (lowerText.includes(token)) return true;
+      if (PURE_ASCII_MODEL_TOKEN.test(token)) {
+        const boundary = new RegExp(`(?:^|[^a-z0-9_])${escapeRegexLiteral(token)}(?:$|[^a-z0-9_])`, "i");
+        if (boundary.test(lowerText)) return true;
+      } else if (lowerText.includes(token)) {
+        return true;
+      }
     }
   }
   return false;

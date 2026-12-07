@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { resolveAgentCapabilities } from "../src/agent-capability-resolver.js";
 import { createAgentBindingSnapshot, upsertAgentDefinition } from "../src/agent-runtime-store.js";
-import { buildProposalAgentRequirements, createDagProposal } from "../src/dag-proposal-store.js";
+import { buildProposalAgentRequirements, createDagProposal, refreshDagProposalCapabilityPlan, updateDagProposal } from "../src/dag-proposal-store.js";
 import { compileDagProposalToAgentDag, normalizeDagDefinition } from "../src/orchestration-protocol.js";
 import { getProviderConnection, recordProviderConnectionVerification, upsertProviderConnection } from "../src/provider-connection-store.js";
 import { normalizeModelRequirement } from "../src/provider-model-resolution.js";
@@ -69,5 +69,56 @@ test("compiler rejects request configuration drift after review", () => {
   const proposal = createDagProposal({ missionId: session.session_id, sessionId: session.session_id, orchestratorAgentId: parent.agent_id, sourceMessageId: null, sourceRevision: null, sourceOption: null, title: dag.title, summary: dag.objective, missionSpecContract: null, plannerContext: { provider_id: null, model: null, orchestrator_agent_id: parent.agent_id, system_prompt_summary: null, fallback_used: false, fallback_reason: null }, dagDraft: {}, routeCompare: null, dagDefinition: dag, assignments: [{ ...assignment(dag.nodes[0]!.node_id), resolved_route: reviewed.resolved_route }] });
   const changed = upsertProviderConnection({ ...getProviderConnection("route-contract")!, base_url: "http://127.0.0.1:19995/v1" });
   for (const model of changed.models) recordProviderConnectionVerification(changed.connection_id, { status: "verified", tested_at: new Date().toISOString(), model, duration_ms: 1, detail: "reverified", capabilities: { generation: true, tool_definitions: true, tool_continuation: true } });
+  const passiveRefresh = refreshDagProposalCapabilityPlan({ proposal, workspaceId: "default" });
+  assert.equal(passiveRefresh.plan?.gaps.some((gap) => gap.gap_id === `capability_gap_route_changed_${dag.nodes[0]!.node_id}`), true);
   assert.throws(() => compileDagProposalToAgentDag({ workspaceId: "default", proposal, orchestratorBinding: parent, createdBy: "test" }), (error: unknown) => (error as { code?: string }).code === "agent_model_route_changed");
+});
+
+test("active draft revision re-baselines resolved_route and compiles cleanly without false route-change drift", () => {
+  const parent = seed();
+  const session = createSession({ title: "Draft revision", provider_connection_id: parent.provider_connection_id, model: parent.model, agent_id: parent.agent_id });
+  const dag = definition();
+  const initialProposal = createDagProposal({
+    missionId: session.session_id,
+    sessionId: session.session_id,
+    orchestratorAgentId: parent.agent_id,
+    sourceMessageId: null,
+    sourceRevision: null,
+    sourceOption: null,
+    title: dag.title,
+    summary: dag.objective,
+    missionSpecContract: null,
+    plannerContext: { provider_id: null, model: null, orchestrator_agent_id: parent.agent_id, system_prompt_summary: null, fallback_used: false, fallback_reason: null },
+    dagDraft: {},
+    routeCompare: null,
+    dagDefinition: dag,
+    assignments: dag.nodes.map((node) => assignment(node.node_id)),
+  });
+  assert.equal(initialProposal.assignments[0]?.resolved_route?.model, "main-model");
+
+  // Actively revise node 0 from main-model to small-model while the proposal is editable
+  const revisedNode0 = {
+    ...initialProposal.dag_definition!.nodes[0]!,
+    model_requirement: normalizeModelRequirement({ mode: "exact", model: "small-model" })!,
+  };
+  const edited = updateDagProposal(session.session_id, initialProposal.proposal_id, (current) => ({
+    ...current,
+    dag_definition: {
+      ...current.dag_definition!,
+      revision: current.dag_definition!.revision + 1,
+      nodes: [revisedNode0, ...current.dag_definition!.nodes.slice(1)],
+    },
+  }))!;
+  const refreshed = refreshDagProposalCapabilityPlan({ proposal: edited, workspaceId: "default" });
+  assert.equal(refreshed.plan?.status, "ready", JSON.stringify(refreshed.plan?.gaps));
+  assert.equal(refreshed.plan?.gaps.some((gap) => gap.gap_id.startsWith("capability_gap_route_changed_")), false);
+  assert.equal(refreshed.proposal.assignments[0]?.resolved_route?.model, "small-model");
+
+  const compiled = compileDagProposalToAgentDag({
+    workspaceId: "default",
+    proposal: refreshed.proposal,
+    orchestratorBinding: parent,
+    createdBy: "test",
+  });
+  assert.equal(compiled.nodes[0]?.binding_snapshot.model, "small-model");
 });

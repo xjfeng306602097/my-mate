@@ -7,6 +7,8 @@ import { recordProviderCircuitFailure, resetProviderCircuitBreakersForTest } fro
 import { hasWorkspaceModelSelectionSignal, normalizeModelRequirement, resolveAgentRoute, searchProviderModels } from "../src/provider-model-resolution.js";
 import type { AgentVersionRecord, ProviderModelCapability } from "../src/types.js";
 import { buildProviderDagProposalContext } from "../src/planner-invocation-context.js";
+import { resolveAgentCapabilities } from "../src/agent-capability-resolver.js";
+import { upsertAgentDefinition } from "../src/agent-runtime-store.js";
 import { createSession } from "../src/session-store.js";
 
 function seed(id: string, models = ["route-model"], options: { workspace?: string; capabilities?: Partial<Record<ProviderModelCapability, boolean>>; verified?: boolean; credential?: boolean; context?: number; metadata?: Record<string, unknown> } = {}) {
@@ -291,4 +293,110 @@ test("hasWorkspaceModelSelectionSignal matches dynamic workspace catalog and ign
   // Short words (< 3 chars) and stopwords must not falsely trigger
   assert.equal(hasWorkspaceModelSelectionSignal("please check ai and ok status", "default"), false);
   assert.equal(hasWorkspaceModelSelectionSignal("run the default local chat task for main agent", "default"), false);
+
+  // Pure ASCII short aliases must respect word boundaries (no substring false positives)
+  upsertProviderConnection({
+    connection_id: "short-alias-conn",
+    name: "ShortAlias",
+    agent_runtime: "codex",
+    provider: "custom-short",
+    protocol: "openai-compatible",
+    base_url: "http://127.0.0.1:19878/v1",
+    models: ["nebula-v3"],
+    default_model: "nebula-v3",
+    api_key: "fake-local-test-key",
+    status: "active",
+    metadata: { model_aliases: { pro: "nebula-v3", code: "nebula-v3" } },
+  });
+  assert.equal(hasWorkspaceModelSelectionSignal("provide a plan and decode payload", "default"), false);
+  assert.equal(hasWorkspaceModelSelectionSignal("use pro for this run", "default"), true);
+  assert.equal(hasWorkspaceModelSelectionSignal("切换code执行", "default"), true);
+
+  // Non-focused workspace signal is not short-circuited by getActiveWorkspaceId()
+  seed("other-ws-conn", ["other-ws-model"], { workspace: "other" });
+  runWithSystemWorkspaceContext("default", () => {
+    assert.equal(hasWorkspaceModelSelectionSignal("请用other-ws-model处理", "other"), true);
+    assert.equal(hasWorkspaceModelSelectionSignal("请用other-ws-model处理", "default"), false);
+  });
+});
+
+test("empty candidate set returns provider_model_unavailable and pinned mismatch returns pinned_model_conflict", () => {
+  resetTestRoot();
+  seed("pinned-conn", ["pinned-model"]);
+  const missing = resolveAgentRoute({
+    workspaceId: "default",
+    requirement: { mode: "exact", model: "nonexistent-model" },
+  });
+  assert.equal(missing.status, "blocked");
+  assert.deepEqual(missing.reasons, ["provider_model_unavailable"]);
+
+  const pinnedMismatch = resolveAgentRoute({
+    workspaceId: "default",
+    agentVersion: policy("pinned", "pinned-conn", "pinned-model"),
+    requirement: { mode: "exact", model: "nonexistent-model" },
+  });
+  assert.equal(pinnedMismatch.status, "blocked");
+  assert.deepEqual(pinnedMismatch.reasons, ["pinned_model_conflict"]);
+});
+
+test("resolveAgentCapabilities ranks direct preferred-model match above fallback candidate regardless of alphabetical order", () => {
+  resetTestRoot();
+  seed("default-conn", ["default-model"]);
+  seed("preferred-conn", ["target-model"]);
+  seed("broken-conn", ["broken-model"], { verified: false });
+
+  // Agent A is alphabetically first, inherits defaultRoute (or degrades via preferred)
+  upsertAgentDefinition({
+    workspaceId: "default",
+    agentId: "alpha-fallback-worker",
+    name: "Alpha Fallback Worker",
+    version: {
+      role: "worker",
+      model_policy: { routing_mode: "inherit", deployment_id: null, provider_connection_id: null, model: null, allow_runtime_override: true },
+      tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 4 },
+    },
+  });
+  // Agent B is alphabetically later, directly matches target-model via pinned/preferred policy
+  upsertAgentDefinition({
+    workspaceId: "default",
+    agentId: "zeta-direct-worker",
+    name: "Zeta Direct Worker",
+    version: {
+      role: "worker",
+      model_policy: { routing_mode: "preferred", deployment_id: null, provider_connection_id: "preferred-conn", model: "target-model", allow_runtime_override: true },
+      tool_policy: { allowed_tools: [], denied_tools: [], max_tool_rounds: 4 },
+    },
+  });
+
+  // Request broken-model as preferred -> Alpha degrades to defaultRoute (Tier 1, -8), Zeta degrades to its own policy target-model (Tier 2, -4)
+  const plan = resolveAgentCapabilities({
+    workspaceId: "default",
+    missionId: "tier-mission",
+    sessionId: "tier-session",
+    missionRevisionId: "rev-1",
+    defaultRoute: { provider_connection_id: "default-conn", model: "default-model" },
+    requirements: [{
+      requirement_id: "req-tier",
+      node_id: "node-tier",
+      role: "worker",
+      capability_tags: [],
+      required_skills: [],
+      required_tools: [],
+      required_tools_explicit: true,
+      model_constraints: { provider_connection_id: null, model: null, minimum_context_window: null },
+      model_requirement: normalizeModelRequirement({ mode: "preferred", model: "broken-model" })!,
+      permission_policy: { workspace_read: false, workspace_write: false, autonomy_ceiling: null },
+      isolation_requirement: "auto",
+      memory_policy: { enabled: false, write_mode: "disabled" },
+      input_contract: {},
+      output_contract: {},
+      preferred_agent_id: null,
+      preferred_agent_version: null,
+    }],
+  });
+  const ranked = plan.candidates["req-tier"]!;
+  const zeta = ranked.find((item) => item.agent_id === "zeta-direct-worker")!;
+  const alpha = ranked.find((item) => item.agent_id === "alpha-fallback-worker")!;
+  assert.equal(plan.selected_bindings["req-tier"]?.agent_id, "zeta-direct-worker");
+  assert.ok(zeta.score > alpha.score, `Expected Zeta (${zeta.score}) > Alpha (${alpha.score})`);
 });

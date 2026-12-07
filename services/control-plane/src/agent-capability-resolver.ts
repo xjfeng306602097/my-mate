@@ -22,7 +22,8 @@ import type {
   AgentTaskRecord,
 } from "./types.js";
 import { normalizeModelRequirement, resolveAgentRoute } from "./provider-model-resolution.js";
-import { nowIso } from "./utils.js";
+import { getProviderConnection } from "./provider-connection-store.js";
+import { isPlainObject, nowIso } from "./utils.js";
 import { agentRolesCompatible } from "./agent-role-policy.js";
 import { isAgentAvailableForRealTask } from "./test-fixture-policy.js";
 import { effectiveAgentTaskTools } from "./agent-task-file-contract.js";
@@ -83,7 +84,7 @@ function candidateFor(input: {
   defaultRoute?: { provider_connection_id: string; model: string } | null;
   orchestratorBinding?: AgentBindingSnapshot;
   parentTasks?: AgentTaskRecord[];
-}): AgentCapabilityCandidate {
+}): { candidate: AgentCapabilityCandidate; routeMatchTier: 0 | 1 | 2 | 3 } {
   const candidateRole = input.requirement.node_id && input.version.role === "orchestrator"
     && (input.requirement.role === "worker" || input.requirement.role === "specialist")
     ? input.requirement.role : input.version.role;
@@ -165,6 +166,43 @@ function candidateFor(input: {
     issues.push(`Required ${input.requirement.isolation_requirement} isolation is unavailable.`);
   }
   const roleMatches = agentRolesCompatible(input.requirement.role, candidateRole);
+  let routeMatchTier: 0 | 1 | 2 | 3 = 0;
+  if (route?.status === "resolved" && route.route) {
+    const resolved = route.route;
+    const requestedModel = effectiveRequirement?.model || null;
+    const requestedConn = effectiveRequirement?.provider_connection_id || null;
+    const connection = getProviderConnection(resolved.provider_connection_id);
+    const aliases = isPlainObject(connection?.metadata?.model_aliases)
+      ? connection!.metadata.model_aliases as Record<string, unknown>
+      : null;
+    const matchesRequestedModel = requestedModel !== null && (
+      resolved.model === requestedModel
+      || (aliases !== null && Object.hasOwn(aliases, requestedModel) && aliases[requestedModel] === resolved.model)
+    );
+    const matchesRequestedConn = !requestedConn || resolved.provider_connection_id === requestedConn;
+    const matchesPolicyModel = Boolean(input.version.model_policy.model)
+      && resolved.model === input.version.model_policy.model
+      && (!input.version.model_policy.provider_connection_id
+        || resolved.provider_connection_id === input.version.model_policy.provider_connection_id);
+    if ((requestedModel ? matchesRequestedModel : Boolean(requestedConn)) && matchesRequestedConn) {
+      routeMatchTier = 3;
+    } else if (matchesPolicyModel) {
+      routeMatchTier = 2;
+    } else {
+      routeMatchTier = 1;
+    }
+  } else if (!effectiveRequirement && readiness.state === "ready") {
+    const matchesPolicyModel = Boolean(input.version.model_policy.model)
+      && readiness.model === input.version.model_policy.model
+      && (!input.version.model_policy.provider_connection_id
+        || readiness.provider_connection_id === input.version.model_policy.provider_connection_id);
+    routeMatchTier = matchesPolicyModel ? 2 : 1;
+  }
+  const preferredModelDegradationPenalty = effectiveRequirement?.mode === "preferred"
+    && Boolean(effectiveRequirement.model)
+    && route?.status === "resolved"
+    ? (routeMatchTier === 2 ? 4 : routeMatchTier === 1 ? 8 : 0)
+    : 0;
   const score = Math.max(
     0,
     100
@@ -172,29 +210,33 @@ function candidateFor(input: {
       - missingCapabilities.length * 15
       - missingSkills.length * 20
       - missingTools.length * 15
-      - issues.length * 10,
+      - issues.length * 10
+      - preferredModelDegradationPenalty,
   );
   return {
-    ...(route?.route ? { resolved_route: route.route } : {}),
-    agent_id: input.agentId,
-    agent_version: input.version.version,
-    agent_name: input.agentName,
-    role: candidateRole,
-    score,
-    readiness:
-      readiness.state === "ready" &&
-      roleMatches &&
-      missingCapabilities.length === 0 &&
-      missingSkills.length === 0 &&
-      missingTools.length === 0 &&
-      issues.length === 0
-        ? "ready"
-        : "blocked",
-    matched_capabilities: matchedCapabilities,
-    missing_capabilities: missingCapabilities,
-    missing_skills: [...new Set([...missingSkills, ...readiness.missing_skills])],
-    missing_tools: [...new Set([...missingTools, ...readiness.missing_tools])],
-    issues: [...new Set(issues)],
+    routeMatchTier,
+    candidate: {
+      ...(route?.route ? { resolved_route: route.route } : {}),
+      agent_id: input.agentId,
+      agent_version: input.version.version,
+      agent_name: input.agentName,
+      role: candidateRole,
+      score,
+      readiness:
+        readiness.state === "ready" &&
+        roleMatches &&
+        missingCapabilities.length === 0 &&
+        missingSkills.length === 0 &&
+        missingTools.length === 0 &&
+        issues.length === 0
+          ? "ready"
+          : "blocked",
+      matched_capabilities: matchedCapabilities,
+      missing_capabilities: missingCapabilities,
+      missing_skills: [...new Set([...missingSkills, ...readiness.missing_skills])],
+      missing_tools: [...new Set([...missingTools, ...readiness.missing_tools])],
+      issues: [...new Set(issues)],
+    },
   };
 }
 
@@ -279,8 +321,11 @@ export function resolveAgentCapabilities(input: {
           ? candidateFor({ requirement, agentId: definition.agent_id, agentName: definition.name, definitionMetadata: definition.metadata, version, availableToolNames, defaultRoute: input.defaultRoute, orchestratorBinding, parentTasks: input.parentTasks })
           : null;
       })
-      .filter((candidate): candidate is AgentCapabilityCandidate => !!candidate)
-      .sort((left, right) => right.score - left.score || left.agent_name.localeCompare(right.agent_name));
+      .filter((entry): entry is { candidate: AgentCapabilityCandidate; routeMatchTier: 0 | 1 | 2 | 3 } => !!entry)
+      .sort((left, right) => right.candidate.score - left.candidate.score
+        || right.routeMatchTier - left.routeMatchTier
+        || left.candidate.agent_name.localeCompare(right.candidate.agent_name))
+      .map((entry) => entry.candidate);
     candidates[requirement.requirement_id] = ranked;
     const selected = ranked.find((candidate) => candidate.readiness === "ready") || null;
     selectedBindings[requirement.requirement_id] = selected

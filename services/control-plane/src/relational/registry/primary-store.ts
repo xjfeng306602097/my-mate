@@ -91,11 +91,32 @@ export function writePrimaryModelDeployment(value: ModelDeploymentRecord): boole
 export function readPrimaryAgentDefinition(id: string, workspaceId?: string): AgentDefinitionRecord | null | undefined { return withRegistryRelationalPrimary((db) => { const value = db.prepare(`SELECT * FROM agent_definitions WHERE agent_id=?${workspaceId ? " AND workspace_id=?" : ""}`).get(...(workspaceId ? [id, workspaceId] : [id])); return value ? readAgentDefinition(value) : null; }); }
 export function listPrimaryAgentDefinitions(workspaceId?: string): AgentDefinitionRecord[] | undefined { return withRegistryRelationalPrimary((db) => (workspaceId ? db.prepare("SELECT * FROM agent_definitions WHERE workspace_id=? ORDER BY name,agent_id").all(workspaceId) : db.prepare("SELECT * FROM agent_definitions ORDER BY name,agent_id").all()).map(readAgentDefinition)); }
 export function writePrimaryAgentDefinition(value: AgentDefinitionRecord): boolean { const result = withRegistryRelationalPrimary((db) => { new RegistryRepository(db).insertAgentDefinition(value); return true; }); return result === true; }
-export function deletePrimaryAgentDefinition(agentId: string, workspaceId: string): boolean {
+export function hasPrimaryAgentBindingSnapshots(agentId: string, workspaceId: string): boolean {
+  const result = withRegistryRelationalPrimary((db) =>
+    Boolean(db.prepare("SELECT 1 FROM agent_binding_snapshots WHERE agent_id=? AND workspace_id=? LIMIT 1").get(agentId, workspaceId)),
+  );
+  return result === true;
+}
+export function deletePrimaryAgentDefinition(
+  agentId: string,
+  workspaceId: string,
+  options: { preserveBindingSnapshots?: boolean } = {},
+): boolean {
+  const preserveBindingSnapshots = options.preserveBindingSnapshots !== false;
   const result = withRegistryRelationalPrimary((db) => db.transaction(() => {
+    const owned = db.prepare("SELECT 1 FROM agent_definitions WHERE agent_id=? AND workspace_id=?").get(agentId, workspaceId);
+    if (!owned) return false;
+    const foreign = db.prepare("SELECT 1 FROM agent_definitions WHERE agent_id=? AND workspace_id<>? LIMIT 1").get(agentId, workspaceId);
+    if (foreign) return false;
+    if (preserveBindingSnapshots) {
+      const hasSnapshot = db.prepare("SELECT 1 FROM agent_binding_snapshots WHERE agent_id=? AND workspace_id=? LIMIT 1").get(agentId, workspaceId);
+      if (hasSnapshot) return false;
+    }
     db.prepare("DELETE FROM agent_skill_allowlist WHERE agent_id=?").run(agentId);
     db.prepare("DELETE FROM agent_skill_denylist WHERE agent_id=?").run(agentId);
-    db.prepare("DELETE FROM agent_binding_snapshots WHERE agent_id=? AND workspace_id=?").run(agentId, workspaceId);
+    if (!preserveBindingSnapshots) {
+      db.prepare("DELETE FROM agent_binding_snapshots WHERE agent_id=? AND workspace_id=?").run(agentId, workspaceId);
+    }
     db.prepare("DELETE FROM agent_versions WHERE agent_id=? AND workspace_id=?").run(agentId, workspaceId);
     const deleted = db.prepare("DELETE FROM agent_definitions WHERE agent_id=? AND workspace_id=?").run(agentId, workspaceId) as { changes?: number };
     return Number(deleted.changes || 0) > 0;
